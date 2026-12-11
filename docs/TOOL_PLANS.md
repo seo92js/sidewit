@@ -58,6 +58,7 @@ Each plan operation contains:
 | id | Server-assigned step_1, step_2, etc.; unique within this response |
 | source | tool, generated_sql or metric; identifies provenance |
 | selected_tool | Saved Tool UUID, name snapshot and version; present only for source tool |
+| argument_sources | For source tool: each input as provided, default or omitted (bound as null) |
 | task | Question covered by a generated/metric step |
 | tool_suggestion | Suggested name/description for a generated step, when available |
 | operation | SQL dialect, statement, bound parameters and parameter types |

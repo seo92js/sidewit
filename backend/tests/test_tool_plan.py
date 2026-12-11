@@ -58,7 +58,7 @@ async def test_repeated_tool_with_distinct_inputs_returns_validated_independent_
     assert record["operations"] == body["operations"]
     assert record["source"] == "plan"
     assert record["operation"] is None
-    assert record["prompt_version"] == "tool_plan_v4"
+    assert record["prompt_version"] == "tool_plan_v5"
     draft = await client.post("/api/v1/tools/draft", json={"generation_id": body["generation_id"]})
     assert draft.status_code == 409
     assert draft.json()["error"] == "plan_not_draftable"
@@ -303,7 +303,7 @@ async def test_default_no_complete_match_generates_whole_question(client, contex
     assert len(provider.calls) == 2
     assert "generate: if no saved Tool fits" in provider.calls[0][0]
     record = await detail(client, response.json()["generation_id"])
-    assert record["prompt_version"].startswith("tool_plan_v4+")
+    assert record["prompt_version"].startswith("tool_plan_v5+")
 
 
 @pytest.mark.parametrize(

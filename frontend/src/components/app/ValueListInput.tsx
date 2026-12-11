@@ -13,12 +13,15 @@ export function ValueListInput({
   type,
   label,
   disabled,
+  max,
   onChange,
 }: {
   values: readonly ScalarValue[] | null | undefined;
   type: ParamType;
   label: string;
   disabled?: boolean;
+  /** Hide "Add value" once the list holds this many values. */
+  max?: number;
   onChange: (values: ScalarValue[]) => void;
 }) {
   const list = values ?? [];
@@ -45,9 +48,16 @@ export function ValueListInput({
           </Button>
         </div>
       ))}
-      <Button variant="ghost" size="xs" disabled={disabled} onClick={() => onChange([...list, ""])}>
-        <Plus /> Add value
-      </Button>
+      {(max === undefined || list.length < max) && (
+        <Button
+          variant="ghost"
+          size="xs"
+          disabled={disabled}
+          onClick={() => onChange([...list, ""])}
+        >
+          <Plus /> Add value
+        </Button>
+      )}
     </div>
   );
 }

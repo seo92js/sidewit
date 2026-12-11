@@ -40,7 +40,7 @@ The license is Apache-2.0.
 
 ### Not included in v0.1
 
-Database connections (both application databases and a Sidewit database), SQL execution, EXPLAIN, concurrent writes from multiple instances, persistent Generation history, dependent Tool chaining, Vector, RAG, API Operations, Composite Operations, multiple parameter styles, optional/default/array parameters, automatic generalization of Operation parameters into Tool inputs, Tool version history, multitenancy and official support for dialects other than PostgreSQL.
+Database connections (both application databases and a Sidewit database), SQL execution, EXPLAIN, concurrent writes from multiple instances, persistent Generation history, dependent Tool chaining, Vector, RAG, API Operations, Composite Operations, multiple parameter styles, optional/default/array parameters outside saved Tool inputs, automatic generalization of Operation parameters into Tool inputs, Tool version history, multitenancy and official support for dialects other than PostgreSQL.
 
 ---
 
@@ -229,7 +229,7 @@ created_at
    - `/tools/draft` maps Operation parameters **directly** to Tool inputs without automatic generalization.
    - Users generalize inputs in the Tool Editor, for example replacing `:start_date` with `NOW() - :days * INTERVAL '1 day'` and using a `days: integer` input. Tool statements allow `NOW()`.
 5. **Dates and times are ISO 8601 strings.** Their JSON Schema forms are `{"type":"string","format":"date"}` and `{"type":"string","format":"date-time"}`. A `date` is `YYYY-MM-DD`; a `date-time` is RFC 3339 with optional seconds: `YYYY-MM-DDThh:mm[:ss[.ffffff]]` followed by `Z` or a `±hh:mm[:ss]` offset (`T` and `Z` in either case), an absolute instant that PostgreSQL and the application read the same way. More than six fractional digits are rejected because PostgreSQL rounds them while most clients truncate. Other ISO 8601 forms (week dates, hour-only times, basic format, a space instead of `T`) are rejected as outside the contract, even where PostgreSQL reads them. The application handles type conversion.
-6. **Unsupported in v0.1:** optional parameters, defaults, arrays (IN bindings) and placeholders inside string literals.
+6. **Generated Operations use required scalar parameters only.** Saved Tool inputs may also be optional, have a default or bind an array (§4.1). An omitted optional input without a default is returned as `null`; an array input as a JSON array. The application binds them as SQL NULL and as a PostgreSQL array. Placeholders inside string literals are unsupported.
 7. **Sidewit never interpolates values into SQL strings.** Statements retain placeholders, and values are returned separately in `parameters`.
 
 ### 4.1 Tool `input_schema` constraints
@@ -239,7 +239,10 @@ created_at
   "type": "object",
   "properties": {
     "region":     { "type": "string", "description": "조회할 지역" },
-    "start_date": { "type": "string", "format": "date", "description": "조회 시작일" }
+    "start_date": { "type": "string", "format": "date", "description": "조회 시작일" },
+    "statuses":   { "type": "array", "items": { "type": "string" }, "maxItems": 10,
+                    "default": ["COMPLETED"], "description": "주문 상태" },
+    "channel":    { "type": "string", "description": "판매 채널. 생략하면 전체" }
   },
   "required": ["region", "start_date"],
   "additionalProperties": false
@@ -247,12 +250,15 @@ created_at
 ```
 
 - The top level must specify `type: object` and `additionalProperties: false`.
-- Each property `type` is `string`, `integer`, `number` or `boolean`. Only strings support `format: date | date-time`.
-- Allowed property keywords are `type`, `format`, `description` and `enum` (strings only). `default` is rejected.
-- `required` must contain every property key with no duplicates. Property names follow placeholder naming rules.
+- Each property `type` is `string`, `integer`, `number`, `boolean` or `array`. Only strings support `format: date | date-time`.
+- Scalar properties allow `type`, `format`, `description`, `enum` (strings only) and `default`.
+- Array properties allow `type`, `items`, `minItems`, `maxItems`, `description` and `default`. `items` allows `type` (a scalar type), `format` and `enum` (strings only); nested arrays and objects are rejected. `minItems` and `maxItems` are integers from 1 to 100 (defaults 1 and 100), and `minItems` must not exceed `maxItems`. Empty arrays are never valid arguments; omit an optional array instead.
+- `required` lists the required inputs once each; other properties are optional. Property names follow placeholder naming rules.
+- Only optional inputs may have a `default`. It must not be null and must satisfy the property's own type, format, enum and array bounds. When the input is compared with an enum-like field, the default must also be one of its allowed values (`value_not_allowed`, ref `properties.<name>.default`).
+- An omitted optional input takes its default. Without a default it is bound as null, so its SQL must guard every use (§7.5).
 - Violations produce `invalid_input_schema`, with the location (such as `properties.days.default`) in `ref`.
-- Mapping to `parameter_types`: `date` is `string` + `format: date`; `date-time` is `string` + `format: date-time`; other types retain their names.
-- `enum` only restricts the input domain. The checks in §7 address how SQL uses those values.
+- Mapping to `parameter_types`: `date` is `string` + `format: date`; `date-time` is `string` + `format: date-time`; an array is its item type followed by `[]` (`string[]`, `date[]`); other types retain their names.
+- `enum` (on an input or its items) only restricts the input domain. The checks in §7 address how SQL uses those values.
 - Input schemas and argument objects must contain valid Unicode strings, including nested
   descriptions, enum values and keys. Lone surrogates are rejected before persistence or output.
 
@@ -375,11 +381,13 @@ for uncovered parts, up to five operations in total. If no Tool fits, generation
 whole question as one operation. No UI toggle or API mode is needed. Explicit metric options bypass Tool selection. With no
 Tools, the selection call is skipped. Context generation policy still applies.
 
-Selection uses `tool_plan_v4` and receives saved SQL and input contracts, Context-local
+Selection uses `tool_plan_v5` and receives saved SQL and input contracts, Context-local
 reference time and clarification answers. Successful plans return `status: "ok", source:
 "plan", execution: "independent", operations: [...]`; there is no top-level operation or
 validation, even for one step. Each step contains its ID, source, operation, validation and optional metric binding.
-Saved Tool steps include Tool name/version; generated steps include their task. Generation
+Saved Tool steps include Tool name/version and `argument_sources` (§5.4); generated steps include their task.
+The model omits an optional input only when the question states no such condition, and writes
+an array input as one parameter per element with the input's name and item type. Generation
 fallback uses the same envelope with one step (`step_1`), and top-level source is
 `generated_sql` or `metric`. Source is provenance metadata, never a response-shape switch.
 There is no top-level operation, validation, tool_suggestion or metric_binding.
@@ -618,20 +626,23 @@ This refresh preserves local edits and does not automatically retry the write.
     "statement": "SELECT ... WHERE c.region = :region AND o.created_at >= :start_date ...",
     "parameters": { "region": "서울", "start_date": "2026-09-02" },
     "parameter_types": { "region": "string", "start_date": "date" }
-  }
+  },
+  "argument_sources": { "region": "provided", "start_date": "provided" }
 }
 ```
 
-Flow: retrieve Tool → check optional `expected_version` (409 `version_conflict` on mismatch) → revalidate and record the result if not valid or tied to an older Context version → return 409 `tool_invalid` if invalid → validate arguments against `input_schema` and the compared fields' `allowed_values` (422 `invalid_arguments` on failure) → assemble Operation. Allowed values per input are computed once per (Tool version, Context version) and reused. There is no LLM call, string substitution or SQL execution. `parameters` and `parameter_types` follow the order of `input_schema.required`.
+Flow: retrieve Tool → check optional `expected_version` (409 `version_conflict` on mismatch) → revalidate and record the result if not valid or tied to an older Context version → return 409 `tool_invalid` if invalid → resolve arguments: an omitted or `null` optional input takes its default, or null without one → validate the other arguments against `input_schema` (array length, then each element) and the compared fields' `allowed_values`, element by element for arrays (422 `invalid_arguments` on failure) → assemble Operation. Allowed values per input are computed once per (Tool version, Context version) and reused. There is no LLM call, string substitution or SQL execution. `parameters` and `parameter_types` contain every input: required inputs in `input_schema.required` order, then optional inputs by name.
+
+`argument_sources` reports each input as `provided`, `default` or `omitted` (bound as null), so reviewers and applications can see which optional conditions were not applied.
 
 Error responses:
 - 404 `tool_not_found`
 - 409 `tool_invalid`(`details.validation_errors`), 409 `version_conflict`
-- 422 `invalid_arguments` (`details.errors` entries contain `{code, message, ref}`): `missing_argument`, `unexpected_argument`, `argument_type_mismatch` (including date/date-time formats), `argument_not_in_enum`, `value_not_allowed` (current Context allowed-value violation)
+- 422 `invalid_arguments` (`details.errors` entries contain `{code, message, ref}`): `missing_argument` (required inputs only), `unexpected_argument`, `argument_type_mismatch` (including date/date-time formats and array length), `argument_not_in_enum`, `value_not_allowed` (current Context allowed-value violation). Array element errors use refs such as `statuses[1]`
 - Only `arguments` and `expected_version` are allowed at the request's top level. Other keys return 422 `invalid_request`.
 
 Tool and Context constraints:
-- Tool JSON Schema enums cannot weaken Context constraints. Saving, updating and revalidating check that enums are subsets of the field's `allowed_values`; conflicts produce `input_enum_conflict`. Parameters compared with multiple constrained fields use the intersection of their allowed values.
+- Tool JSON Schema enums cannot weaken Context constraints. Saving, updating and revalidating check that enums (including array `items.enum`) are subsets of the field's `allowed_values`; conflicts produce `input_enum_conflict`. Defaults are checked the same way (`value_not_allowed`). Parameters compared with multiple constrained fields use the intersection of their allowed values.
 - Manually authored Tools without enums still check current Context allowed values on invocation, including numeric and boolean inputs.
 - Invalid `input_schema` shapes are not server exceptions. `/validate` returns `valid: false` with `invalid_input_schema`; saving returns 422 `tool_validation_failed`.
 
@@ -702,7 +713,7 @@ For provider compatibility, use lists instead of objects with dynamic keys. `val
 }
 ```
 
-- `periods` (`generation/periods.py`): each entry names two declared parameters of the same type, `date` or `date-time`, used by no other entry. The server replaces their values with the half-open bounds of `kind` (`domain/period.py`, shared with metrics); a bad entry requests repair with `period_invalid`. The Validator then requires each bound to appear only as `field >= :start` and `field < :end` (flipped operands and parentheses allowed, no casts, no BETWEEN end), otherwise `period_bound_misused`. Hybrid answers keep the routes apart: a metric answer with `periods`, or a SQL answer with `period`/`date_field`, requests repair with `period_invalid` instead of dropping the period. Saved Tool calls accept the same `periods` for the pairs the Tool catalog lists as its `period_inputs` (date inputs used only as `x >= :start` and `x < :end` on the same expression); any other use returns 422 `invalid_tool_arguments`, and the planner sends relative periods for other Tools to generated tasks.
+- `periods` (`generation/periods.py`): each entry names two declared parameters of the same type, `date` or `date-time`, used by no other entry. The server replaces their values with the half-open bounds of `kind` (`domain/period.py`, shared with metrics); a bad entry requests repair with `period_invalid`. The Validator then requires each bound to appear only as `field >= :start` and `field < :end` (flipped operands and parentheses allowed, no casts, no BETWEEN end), otherwise `period_bound_misused`. Hybrid answers keep the routes apart: a metric answer with `periods`, or a SQL answer with `period`/`date_field`, requests repair with `period_invalid` instead of dropping the period. Saved Tool calls accept the same `periods` for the pairs the Tool catalog lists as its `period_inputs` (required scalar date inputs used only as `x >= :start` and `x < :end` on the same expression; optional and array inputs are never period bounds); any other use returns 422 `invalid_tool_arguments`, and the planner sends relative periods for other Tools to generated tasks.
 - Convert integer/number values **only when exactly representable** (`domain/params.exact_number`, shared by metrics and DDL CHECK values). Integral values in the bigint range become ints (`"9007199254740993"`, `"3.0"`); others become floats only when representable under the exact-number rules (`"0.1"`, `"1e30"`). Values requiring rounding, becoming infinite or using excessive exponents remain strings and trigger repair through `parameter_type_mismatch`. The server never silently rounds numbers.
 - Duplicate parameter names trigger repair with `duplicate_parameter` rather than choosing one value (a Generate conversion-stage code).
 - `request_value_literal` is also Generate-only. `generate_policy(original question + answer values)` (`validation/request_literals.py`) requests repair when a literal used as a value (an operand of any comparison form in §7.1, traced through ARRAY, ANY, VALUES, casts and subqueries, or a LIMIT/OFFSET) appears verbatim in the original question or an answer. Offered clarification questions are excluded. Numbers immediately followed by date/duration units (`1월`, `30일`, `7 days`) are period expressions, not matches. Literals matching registered constants on the same field are exempt. For Rules without conditions, values mentioned in Context descriptions or Rule prose are conservatively protected as potential constants. This does not validate semantics or Rule application and does not apply to manually authored Tools/`DEFAULT_POLICY`.
@@ -821,6 +832,9 @@ echoing the malformed input. `/validate` returns its normal HTTP 200 validation 
 | `:name` pattern inside a string literal | `placeholder_in_literal` | error |
 | Placeholder present in the statement but undeclared | `undeclared_parameter` | error |
 | Declared parameter absent from the statement | `unused_parameter` | error |
+| Optional Tool input without a default used outside a null guard: `(:x IS NULL OR <condition using :x>)` written as its own AND condition of WHERE, HAVING, JOIN ON or `FILTER (WHERE ...)`, with `:x` optionally cast in the IS NULL test (§7.5) | `optional_input_unguarded` | error |
+| Null guard tests an uncast parameter (`:x IS NULL`); drivers that send each occurrence separately cannot infer its type | `untyped_null_guard` | warning |
+| Array Tool input used other than as `field = ANY(:xs)`, `= SOME(:xs)` or `field <> ALL(:xs)` (optionally cast to an array type) or in a null guard's IS NULL test. `IN (:xs)` is rejected with a hint to use `= ANY(:xs)` | `array_input_misused` | error |
 | Value does not match its declared type (when values are supplied) | `parameter_type_mismatch` | error |
 | Parameter declarations or values contain malformed Unicode, including JSON keys and nested values | `parameter_type_mismatch` | error |
 | Expression depends on the database's current time (only when `allow_relative_time=false`) | `relative_time_function` | error |
@@ -886,7 +900,8 @@ Implemented in `validation/sql_analysis.py`.
 Tool validation (save, update, revalidation and `/validate` with `input_schema`) uses `DEFAULT_POLICY`.
 1. Check the §4.1 input-schema constraints (`invalid_input_schema`).
 2. Validate SQL using `input_schema` inputs as declared parameters. Differences between placeholder and input sets produce `undeclared_parameter` or `unused_parameter`.
-3. Compare input enums with Context allowed values (`input_enum_conflict`).
+   Optional inputs without a default must be guarded (`optional_input_unguarded`): omitting one then removes exactly its condition instead of comparing with NULL. Array inputs must be compared element-wise (`array_input_misused`).
+3. Compare input enums and defaults with Context allowed values (`input_enum_conflict`, `value_not_allowed`).
 4. Check metric-bound Tools against their contract (`metric_contract_mismatch`).
 5. `checks` begins with `input_schema`.
 
@@ -1041,7 +1056,7 @@ The UI is a React SPA with three screens. Every function is available through th
 
 **Tools**
 - List name, Context, status badge and version, with a `metric` badge for bound Tools, plus [New Tool].
-- Editor: name, description, input editor (name/type/format/description/enum) and Monaco SQL editor. Debounce `/validate` calls while editing and show errors inline. Explain that `NOW()` is allowed and validation is not a Generate-compatibility check.
+- Editor: name, description, input editor (name/type/format/list/required/default/description/enum) and Monaco SQL editor. Debounce `/validate` calls while editing and show errors inline. Explain that `NOW()` is allowed and validation is not a Generate-compatibility check.
 - Enable [Save] only after validation against the current edits and Context version. After Context changes, do not reuse an old passing verdict while revalidation is pending or failed. If the Tool changes elsewhere, notify the user without discarding edits; version conflicts return 409.
 - Metric-bound Tools have read-only SQL and input names/types; **Rebuild from contract** updates them.
 - Saved Tool names remain editable. Save validates the name and SQL and keeps the same
@@ -1060,7 +1075,7 @@ The UI is a React SPA with three screens. Every function is available through th
 
 **Implementation notes**
 - Avoid labels suggesting SQL execution, such as `Run Query` or `Execute SQL`. Use "SQL operation" or "Resolved SQL operation" together with "not executed by Sidewit".
-- Tool input lists and invocation forms follow `input_schema.required` order.
+- Tool input lists and invocation forms follow the contractual input order: `input_schema.required`, then optional inputs by name. An empty optional input is omitted; invocation results and saved Tool plan steps name omitted and defaulted inputs.
 - Bundle Monaco locally and load it lazily only on screens that display SQL.
 - Require administrator sign-in before mounting the management UI. Use the HttpOnly session
   cookie on `/api/web` routes; never store API keys or session tokens in localStorage.

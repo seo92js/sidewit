@@ -20,9 +20,10 @@ from sidewit.generation.tool_selection import (
     selection_context,
 )
 from sidewit.store import ContextRecord, Store, ToolRecord
+from sidewit.validation.input_schema import ArgumentSource
 from sidewit.validation.sql_validator import ValidationResult
 
-PROMPT_VERSION = "tool_plan_v4"
+PROMPT_VERSION = "tool_plan_v5"
 MAX_PLAN_OPERATIONS = 5
 
 
@@ -51,6 +52,8 @@ class PlannedToolOperation(BaseModel):
     operation: SqlOperation
     validation: ValidationResult
     metric_binding: MetricBinding | None = None
+    # Whether each input was provided, took its default or was omitted (bound as null).
+    argument_sources: dict[str, ArgumentSource] = {}
 
 
 class PlannedDraftOperation(BaseModel):
@@ -94,6 +97,12 @@ def plan_prompt(
         "SQL without changes. The same Tool can be called with different arguments, never "
         "duplicate identical calls. Never bypass an invalid matching Tool with a different Tool "
         "or generated task. Supply exact tool_name and typed string-encoded parameters. "
+        "Inputs missing from input_schema.required are optional: omit one only when the "
+        "question states no such condition. An omitted optional input takes its default, "
+        "or its condition is not applied at all. Never omit a condition the question states; "
+        "if no input of the Tool can express it, do not use that Tool for that part. "
+        "For an array input, add one parameter per value, all with the input's name and its "
+        "items type. "
         "Ground inputs in the original question, Context and answers. Preserve literal/enum values "
         "exactly. Never compute relative dates. For the last N days, yesterday, the last calendar "
         "week or the last calendar month, use a Tool only through one of its period_inputs: add "
@@ -128,12 +137,11 @@ def invoke_plan(
     # Publish only after ALL invocations validate. invoke() never executes SQL.
     for index, call in enumerate(selection.calls, start=1):
         try:
-            operation, validation, tool = invoke_selection(
-                call, candidates, store, context, reference_time
-            )
+            invocation, tool = invoke_selection(call, candidates, store, context, reference_time)
         except ToolSelectionError as exc:
             exc.details = {**exc.details, "step_id": f"step_{index}"}
             raise
+        operation = invocation.operation
         key = (tool.name, json.dumps(operation.parameters, sort_keys=True, allow_nan=False))
         if key in seen:
             raise ToolSelectionError(422, "invalid_tool_plan", "Duplicate Tool calls in plan.")
@@ -143,8 +151,9 @@ def invoke_plan(
                 id=f"step_{index}",
                 selected_tool=SelectedTool(id=tool.id, name=tool.name, version=tool.version),
                 operation=operation,
-                validation=validation,
+                validation=invocation.validation,
                 metric_binding=tool.metric_binding,
+                argument_sources=invocation.argument_sources,
             )
         )
     return operations

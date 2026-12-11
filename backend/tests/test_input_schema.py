@@ -3,10 +3,12 @@ import copy
 import pytest
 
 from sidewit.validation.input_schema import (
-    argument_issues,
+    input_order,
     input_schema_for,
     input_schema_issues,
+    nullable_inputs,
     parameter_types,
+    resolve_arguments,
 )
 
 SCHEMA = {
@@ -53,13 +55,12 @@ def test_empty_inputs_are_allowed():
         (lambda s: s.update(additionalProperties=True), "additionalProperties"),
         (lambda s: s.update(**{"$schema": "x"}), "$schema"),
         (lambda s: s.update(properties=[]), "properties"),
-        (lambda s: s["required"].remove("days"), "required"),
         (lambda s: s["required"].append("ghost"), "required"),
         (lambda s: s["required"].append("days"), "required"),
         (lambda s: s.update(required="days"), "required"),
         (lambda s: s["properties"]["days"].update(default=30), "properties.days.default"),
         (lambda s: s["properties"]["days"].update(minimum=1), "properties.days.minimum"),
-        (lambda s: s["properties"]["days"].update(type="array"), "properties.days.type"),
+        (lambda s: s["properties"]["days"].update(type="array"), "properties.days.items"),
         (lambda s: s["properties"]["days"].update(type="null"), "properties.days.type"),
         (lambda s: s["properties"]["days"].update(format="date"), "properties.days.format"),
         (
@@ -88,16 +89,6 @@ def test_input_names_must_be_canonical_parameter_names(name):
         "additionalProperties": False,
     }
     assert f"properties.{name}" in refs(schema)
-
-
-def test_array_inputs_are_not_supported():
-    schema = {
-        "type": "object",
-        "properties": {"ids": {"type": "array", "items": {"type": "integer"}}},
-        "required": ["ids"],
-        "additionalProperties": False,
-    }
-    assert set(refs(schema)) == {"properties.ids.items", "properties.ids.type"}
 
 
 def test_non_object_schema():
@@ -130,8 +121,8 @@ GOOD_ARGS = {
 }
 
 
-def codes(arguments):
-    return [(i.code, i.ref) for i in argument_issues(SCHEMA, arguments)]
+def codes(arguments, schema=SCHEMA):
+    return [(i.code, i.ref) for i in resolve_arguments(schema, arguments)[2]]
 
 
 def test_valid_arguments():
@@ -164,3 +155,146 @@ def test_argument_type_mismatch(name, bad):
 
 def test_argument_not_in_enum():
     assert codes(GOOD_ARGS | {"region": "대구"}) == [("argument_not_in_enum", "region")]
+
+
+# optional inputs and defaults -------------------------------------------------------------
+
+OPTIONAL = {
+    "type": "object",
+    "properties": {
+        "region": {"type": "string", "enum": ["서울", "부산"]},
+        "days": {"type": "integer", "default": 30},
+        "status": {"type": "string"},
+        "cities": {
+            "type": "array",
+            "items": {"type": "string", "enum": ["서울", "부산", "대구"]},
+            "minItems": 1,
+            "maxItems": 2,
+        },
+        "since": {"type": "array", "items": {"type": "string", "format": "date"}},
+    },
+    "required": ["region"],
+    "additionalProperties": False,
+}
+
+
+def test_optional_defaulted_and_array_inputs_are_valid():
+    assert input_schema_issues(OPTIONAL) == []
+    assert parameter_types(OPTIONAL) == {
+        "region": "string",
+        "days": "integer",
+        "status": "string",
+        "cities": "string[]",
+        "since": "date[]",
+    }
+    # Required inputs as listed, then optional inputs by name.
+    assert input_order(OPTIONAL) == ["region", "cities", "days", "since", "status"]
+    assert nullable_inputs(OPTIONAL) == {"status", "cities", "since"}
+
+
+def optional(fn):
+    schema = copy.deepcopy(OPTIONAL)
+    fn(schema)
+    return schema
+
+
+@pytest.mark.parametrize(
+    ("change", "expected_ref"),
+    [
+        (lambda s: s["properties"]["region"].update(default="서울"), "properties.region.default"),
+        (lambda s: s["properties"]["days"].update(default="30"), "properties.days.default"),
+        (lambda s: s["properties"]["days"].update(default=None), "properties.days.default"),
+        (
+            lambda s: s["properties"]["status"].update(enum=["A"], default="B"),
+            "properties.status.default",
+        ),
+        (lambda s: s["properties"]["cities"].update(default=[]), "properties.cities.default"),
+        (lambda s: s["properties"]["cities"].update(default=["제주"]), "properties.cities.default"),
+        (lambda s: s["properties"]["cities"].pop("items"), "properties.cities.items"),
+        (
+            lambda s: s["properties"]["cities"].update(items={"type": "array"}),
+            "properties.cities.items",
+        ),
+        (
+            lambda s: s["properties"]["cities"]["items"].update(minLength=1),
+            "properties.cities.items.minLength",
+        ),
+        (
+            lambda s: s["properties"]["cities"]["items"].update(enum=[1]),
+            "properties.cities.items.enum",
+        ),
+        (lambda s: s["properties"]["cities"].update(minItems=0), "properties.cities.minItems"),
+        (lambda s: s["properties"]["cities"].update(maxItems=101), "properties.cities.maxItems"),
+        (lambda s: s["properties"]["cities"].update(maxItems=True), "properties.cities.maxItems"),
+        (lambda s: s["properties"]["cities"].update(minItems=3), "properties.cities.minItems"),
+        (lambda s: s["properties"]["cities"].update(enum=["서울"]), "properties.cities.enum"),
+        (lambda s: s["properties"]["cities"].update(format="date"), "properties.cities.format"),
+        (
+            lambda s: s["properties"]["days"].update(items={"type": "string"}),
+            "properties.days.items",
+        ),
+    ],
+)
+def test_invalid_optional_and_array_inputs(change, expected_ref):
+    assert expected_ref in refs(optional(change))
+
+
+def resolved(arguments):
+    values, sources, issues = resolve_arguments(OPTIONAL, arguments)
+    assert issues == []
+    return values, sources
+
+
+def test_omitted_inputs_take_defaults_or_null_in_order():
+    values, sources = resolved({"region": "서울"})
+    assert list(values) == ["region", "cities", "days", "since", "status"]
+    assert values == {"region": "서울", "cities": None, "days": 30, "since": None, "status": None}
+    assert sources == {
+        "region": "provided",
+        "cities": "omitted",
+        "days": "default",
+        "since": "omitted",
+        "status": "omitted",
+    }
+
+
+def test_explicit_null_means_omitted_for_optional_inputs_only():
+    values, sources = resolved({"region": "서울", "days": None, "status": None})
+    assert (values["days"], sources["days"]) == (30, "default")
+    assert (values["status"], sources["status"]) == (None, "omitted")
+    assert codes({"region": None}, OPTIONAL) == [("argument_type_mismatch", "region")]
+
+
+def test_default_is_copied_per_invocation():
+    schema = optional(lambda s: s["properties"]["cities"].update(default=["서울"]))
+    first = resolve_arguments(schema, {"region": "서울"})[0]
+    first["cities"].append("부산")
+    assert resolve_arguments(schema, {"region": "서울"})[0]["cities"] == ["서울"]
+
+
+def test_array_arguments():
+    values, sources = resolved(
+        {"region": "서울", "cities": ["서울", "부산"], "since": ["2026-09-01"]}
+    )
+    assert values["cities"] == ["서울", "부산"]
+    assert sources["cities"] == "provided"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ([], [("argument_type_mismatch", "cities")]),
+        (["서울", "부산", "대구"], [("argument_type_mismatch", "cities")]),
+        ("서울", [("argument_type_mismatch", "cities")]),
+        (["서울", 1], [("argument_type_mismatch", "cities[1]")]),
+        (["제주"], [("argument_not_in_enum", "cities[0]")]),
+    ],
+)
+def test_invalid_array_arguments(value, expected):
+    assert codes({"region": "서울", "cities": value}, OPTIONAL) == expected
+
+
+def test_array_items_check_their_format():
+    assert codes({"region": "서울", "since": ["2026/09/01"]}, OPTIONAL) == [
+        ("argument_type_mismatch", "since[0]")
+    ]

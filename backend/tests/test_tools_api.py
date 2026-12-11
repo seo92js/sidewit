@@ -166,8 +166,9 @@ async def test_tool_may_use_relative_time(client, context):
             ["statement_not_allowed"],
         ),
         (
+            # start_at becomes optional without a default, and the SQL does not guard it.
             {"input_schema": SCHEMA | {"required": ["region"]}},
-            ["invalid_input_schema"],
+            ["optional_input_unguarded"],
         ),
         (
             {
@@ -276,6 +277,7 @@ async def test_invoke_returns_canonical_operation_without_llm(client, context, t
             "parameters": ARGS,
             "parameter_types": {"region": "string", "start_at": "date-time"},
         },
+        "argument_sources": {"region": "provided", "start_at": "provided"},
     }
     assert (await invoke(client)).json() == res.json(), "deterministic"
 
@@ -566,7 +568,7 @@ async def test_validate_tool_draft_with_input_schema(client, context):
         json={
             "context_id": context["id"],
             "operation": {"type": "sql", "statement": SQL},
-            "input_schema": SCHEMA | {"required": ["region"]},
+            "input_schema": SCHEMA | {"required": ["region", "start_at", "ghost"]},
         },
     )
     body = res.json()

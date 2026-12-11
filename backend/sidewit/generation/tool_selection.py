@@ -10,8 +10,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlglot.errors import SqlglotError
 
 from sidewit.domain.dialect import to_sqlglot
-from sidewit.domain.operation import SqlOperation
-from sidewit.domain.params import DATE_TYPES
+from sidewit.domain.params import DATE_TYPES, element_type, is_array_type
 from sidewit.generation.clarification import CLARIFICATION_INSTRUCTIONS
 from sidewit.generation.dto import LLMParameter, LLMPeriodBounds
 from sidewit.generation.parameters import convert_parameter
@@ -21,14 +20,14 @@ from sidewit.sql import parse_sql
 from sidewit.store import ContextRecord, Store, ToolRecord
 from sidewit.tools.service import (
     InvalidArguments,
+    Invocation,
     ToolDisabled,
     ToolInvalid,
     effective_status,
     invoke,
 )
-from sidewit.validation.input_schema import parameter_types
+from sidewit.validation.input_schema import parameter_types, required_inputs
 from sidewit.validation.periods import period_inputs
-from sidewit.validation.sql_validator import ValidationResult
 
 MAX_CATALOG_CHARS = 100_000
 
@@ -82,7 +81,13 @@ def selection_context(
 
 
 def _period_inputs(tool: ToolRecord, context: ContextRecord) -> list[tuple[str, str]]:
-    dates = [n for n, kind in parameter_types(tool.input_schema).items() if kind in DATE_TYPES]
+    # Only required scalar inputs: an optional bound may be omitted, and a period is one range.
+    required = required_inputs(tool.input_schema)
+    dates = [
+        n
+        for n, kind in parameter_types(tool.input_schema).items()
+        if kind in DATE_TYPES and n in required
+    ]
     if len(dates) < 2:
         return []
     try:
@@ -110,7 +115,7 @@ def invoke_selection(
     store: Store,
     context: ContextRecord,
     reference_time: datetime,
-) -> tuple[SqlOperation, ValidationResult, ToolRecord]:
+) -> tuple[Invocation, ToolRecord]:
     selected = next((t for t in candidates if t.name == selection.tool_name), None)
     if selected is None:
         raise ToolSelectionError(
@@ -118,17 +123,29 @@ def invoke_selection(
         )
     current = unchanged_tool(store, selected.id, selected.version)
     types = parameter_types(selected.input_schema)
-    arguments = {}
+    arguments: dict[str, Any] = {}
     for parameter in selection.parameters:
         kind = types.get(parameter.name)
-        if parameter.name in arguments or parameter.type != kind:
+        # An array input is written as one parameter per element, each with the item type.
+        array = is_array_type(kind)
+        if (
+            kind is None
+            or parameter.type != element_type(kind)
+            or (not array and parameter.name in arguments)
+        ):
             raise ToolSelectionError(
                 422,
                 "invalid_tool_arguments",
                 "Selected Tool arguments have invalid names or types.",
             )
-        arguments[parameter.name] = convert_parameter(parameter.value, parameter.type)
-    periods = bind_periods(selection.periods, types, reference_time, context.timezone)
+        value = convert_parameter(parameter.value, parameter.type)
+        if array:
+            arguments.setdefault(parameter.name, []).append(value)
+        else:
+            arguments[parameter.name] = value
+    required = set(required_inputs(selected.input_schema))
+    period_types = {name: kind for name, kind in types.items() if name in required}
+    periods = bind_periods(selection.periods, period_types, reference_time, context.timezone)
     if periods.errors:
         raise ToolSelectionError(
             422,
@@ -138,7 +155,7 @@ def invoke_selection(
         )
     arguments.update(periods.values)
     try:
-        operation, validation = invoke(
+        invocation = invoke(
             store, current, context, arguments, period_parameters=periods.parameters
         )
     except ToolDisabled as exc:
@@ -160,4 +177,4 @@ def invoke_selection(
             "Selected Tool arguments do not satisfy its contract.",
             {"tool": current.name, "errors": [issue.model_dump() for issue in exc.errors]},
         ) from exc
-    return operation, validation, current
+    return invocation, current

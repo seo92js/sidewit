@@ -153,6 +153,15 @@ Initial release candidate.
 
 ### Features
 
+- Saved Tool inputs can be optional, have a default or bind an array. Omitted optional inputs
+  take their default or bind null, and their SQL must use them only inside a null guard
+  `(CAST(:x AS text) IS NULL OR column = :x)` (`optional_input_unguarded`). Array inputs are
+  compared with `= ANY(:xs)` or `<> ALL(:xs)` (`array_input_misused`), and each element is
+  checked against Context allowed values. Invoke responses and saved Tool plan steps report
+  `argument_sources` (`provided`, `default` or `omitted`). Applications invoking such Tools
+  must bind null and arrays. Tool selection uses `tool_plan_v5`. The Tool editor and invoke
+  panel support optional, defaulted and list inputs.
+
 - Add content-free JSON request logs across REST, web and MCP, response request IDs and MCP
   tool-call/HTTP-parent correlation. Record failure codes, versions, duration and actual LLM
   calls/reported usage, including timeouts. Rotate Docker logs and document the boundary

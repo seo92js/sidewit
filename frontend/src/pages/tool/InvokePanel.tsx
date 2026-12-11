@@ -4,19 +4,36 @@ import { useState } from "react";
 import { useLocation } from "react-router";
 import { ApiError } from "@/api/client";
 import { useInvokeTool } from "@/api/queries";
-import type { Issue, Tool } from "@/api/types";
+import type { InputProperty, Issue, ScalarValue, Tool } from "@/api/types";
+import { ArgumentSourcesNote } from "@/components/app/ArgumentSourcesNote";
 import { ErrorAlert, IssueList, ValidationPanel } from "@/components/app/common";
 import { NativeSelect } from "@/components/app/NativeSelect";
+import { ValueListInput } from "@/components/app/ValueListInput";
 import { OperationView } from "@/components/app/OperationView";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { orderedInputs, paramType } from "./inputSchema";
+import { isArrayInput, itemSpec, itemType, orderedInputs, paramType } from "./inputSchema";
 
-// undefined: not entered yet. "" is a real string value (an enum may list it).
-type FieldValue = string | boolean | undefined;
+// undefined: not entered (omitted for an optional input). "" is a real string value (an enum
+// may list it). List inputs hold their elements.
+type FieldValue = string | boolean | undefined | ScalarValue[];
+
+function initialValue(prop: InputProperty, required: boolean, example: unknown): FieldValue {
+  if (isArrayInput(prop))
+    return Array.isArray(example) ? example.map((v) => v as ScalarValue) : undefined;
+  if (typeof example === "boolean") return example;
+  if (example !== undefined && example !== null) return String(example);
+  // A required boolean is a checkbox; an optional one may stay unset.
+  return required && itemType(prop) === "boolean" ? false : undefined;
+}
+
+/** "cities[1]" belongs to the "cities" input. */
+function inputRef(ref: string | null | undefined): string | undefined {
+  return ref?.replace(/\[\d+\]$/, "");
+}
 
 export function InvokePanel({
   tool,
@@ -34,21 +51,17 @@ export function InvokePanel({
     (location.state as { exampleArguments?: Record<string, unknown> } | null)?.exampleArguments ??
     {};
   const [inputErrors, setInputErrors] = useState(() => new Map<string, string>());
+  const required = new Set(tool.input_schema.required);
   const [values, setValues] = useState<Record<string, FieldValue>>(() =>
     Object.fromEntries(
-      inputs.map((name) => {
-        const v = Object.hasOwn(example, name) ? example[name] : undefined;
-        return [
-          name,
-          typeof v === "boolean"
-            ? v
-            : v === undefined
-              ? paramType(tool.input_schema.properties[name]) === "boolean"
-                ? false
-                : undefined
-              : String(v),
-        ];
-      }),
+      inputs.map((name) => [
+        name,
+        initialValue(
+          tool.input_schema.properties[name],
+          required.has(name),
+          Object.hasOwn(example, name) ? example[name] : undefined,
+        ),
+      ]),
     ),
   );
 
@@ -65,11 +78,16 @@ export function InvokePanel({
             ? inputSchema.properties[name]
             : undefined;
           const value = values[name];
+          const enumValues = itemSpec(prop).enum;
           const compatible =
             previous &&
             paramType(previous) === paramType(prop) &&
-            (!prop.enum || (typeof value === "string" && prop.enum.includes(value)));
-          return [name, compatible ? value : paramType(prop) === "boolean" ? false : undefined];
+            required.has(name) === inputSchema.required.includes(name) &&
+            (!enumValues ||
+              (Array.isArray(value)
+                ? value.every((v) => enumValues.includes(String(v)))
+                : typeof value === "string" && enumValues.includes(value)));
+          return [name, compatible ? value : initialValue(prop, required.has(name), undefined)];
         }),
       ),
     );
@@ -83,10 +101,11 @@ export function InvokePanel({
   if (invoke.error instanceof ApiError && invoke.error.error === "invalid_arguments") {
     otherIssues = [];
     for (const issue of invoke.error.issues("errors")) {
-      if (issue.ref && inputs.includes(issue.ref)) {
-        const issues = fieldErrors.get(issue.ref) ?? [];
+      const input = inputRef(issue.ref);
+      if (input && inputs.includes(input)) {
+        const issues = fieldErrors.get(input) ?? [];
         issues.push(issue);
-        fieldErrors.set(issue.ref, issues);
+        fieldErrors.set(input, issues);
       } else otherIssues.push(issue);
     }
   }
@@ -97,11 +116,18 @@ export function InvokePanel({
     const args: Record<string, unknown> = {};
     const errors = new Map<string, string>();
     for (const name of inputs) {
-      const type = paramType(tool.input_schema.properties[name]);
-      const raw = values[name] ?? (type === "boolean" ? false : undefined);
-      // Every input is required; only a string input can take the empty string.
-      if (raw === undefined || (raw === "" && type !== "string")) {
-        errors.set(name, "This input is required.");
+      const prop = tool.input_schema.properties[name];
+      const type = itemType(prop);
+      const raw = values[name];
+      if (Array.isArray(raw)) {
+        if (raw.length) args[name] = raw;
+        else if (required.has(name)) errors.set(name, "Add at least one value.");
+        continue;
+      }
+      // An optional input left empty is omitted: its default applies, or it is bound as null.
+      const empty = raw === undefined || (raw === "" && (type !== "string" || !required.has(name)));
+      if (empty) {
+        if (required.has(name)) errors.set(name, "This input is required.");
         continue;
       }
       const parsed = parseScalarInput(String(raw), type);
@@ -134,6 +160,9 @@ export function InvokePanel({
         {inputs.map((name) => {
           const prop = tool.input_schema.properties[name];
           const type = paramType(prop);
+          const scalar = itemType(prop);
+          const enumValues = itemSpec(prop).enum;
+          const optional = !required.has(name);
           const value = values[name];
           const setValue = (v: FieldValue) => {
             setValues((current) => ({ ...current, [name]: v }));
@@ -150,30 +179,56 @@ export function InvokePanel({
               <Label htmlFor={id} className="flex items-baseline gap-2 text-xs">
                 <span className="font-mono">{name}</span>
                 <span className="font-mono text-muted-foreground">{type}</span>
+                {optional && (
+                  <span className="text-muted-foreground">
+                    optional
+                    {prop.default !== undefined
+                      ? ` · default ${JSON.stringify(prop.default)}`
+                      : " · omitted → NULL"}
+                  </span>
+                )}
               </Label>
               {prop.description && (
                 <p className="text-xs text-muted-foreground">{prop.description}</p>
               )}
-              {type === "boolean" ? (
+              {isArrayInput(prop) ? (
+                <ValueListInput
+                  label={`${name} value`}
+                  type={scalar}
+                  values={Array.isArray(value) ? value : []}
+                  onChange={(next) => setValue(next.length ? next : undefined)}
+                />
+              ) : scalar === "boolean" && optional ? (
+                <NativeSelect
+                  id={id}
+                  className="w-full"
+                  value={value === undefined ? "" : String(value)}
+                  onChange={(e) =>
+                    setValue(e.target.value === "" ? undefined : e.target.value === "true")
+                  }
+                >
+                  <option value="">—</option>
+                  <option value="true">true</option>
+                  <option value="false">false</option>
+                </NativeSelect>
+              ) : scalar === "boolean" ? (
                 <Checkbox
                   id={id}
                   checked={value === true}
                   onCheckedChange={(v) => setValue(v === true)}
                 />
-              ) : prop.enum ? (
+              ) : enumValues ? (
                 <NativeSelect
                   id={id}
                   className="w-full"
                   // Options are keyed by index: "" is a valid enum value, not "unselected".
-                  value={value === undefined ? "" : String(prop.enum.indexOf(String(value)))}
+                  value={value === undefined ? "" : String(enumValues.indexOf(String(value)))}
                   onChange={(e) =>
-                    setValue(
-                      e.target.value === "" ? undefined : prop.enum?.[Number(e.target.value)],
-                    )
+                    setValue(e.target.value === "" ? undefined : enumValues[Number(e.target.value)])
                   }
                 >
                   <option value="">—</option>
-                  {prop.enum.map((v, i) => (
+                  {enumValues.map((v, i) => (
                     <option key={i} value={String(i)}>
                       {v === "" ? "(empty string)" : v}
                     </option>
@@ -184,14 +239,14 @@ export function InvokePanel({
                   id={id}
                   className="font-mono"
                   type={
-                    type === "date"
+                    scalar === "date"
                       ? "date"
-                      : type === "integer" || type === "number"
+                      : scalar === "integer" || scalar === "number"
                         ? "number"
                         : "text"
                   }
-                  step={type === "number" ? "any" : undefined}
-                  placeholder={type === "date-time" ? "2026-09-02T00:00:00+09:00" : undefined}
+                  step={scalar === "number" ? "any" : undefined}
+                  placeholder={scalar === "date-time" ? "2026-09-02T00:00:00+09:00" : undefined}
                   value={String(value ?? "")}
                   onChange={(e) => setValue(e.target.value)}
                 />
@@ -233,6 +288,7 @@ export function InvokePanel({
                 current saved version.
               </p>
             )}
+            <ArgumentSourcesNote sources={invoke.data.argument_sources} />
             <OperationView operation={invoke.data.operation} />
           </div>
         )}

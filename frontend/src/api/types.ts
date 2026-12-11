@@ -3,6 +3,10 @@
 export type Dialect = "postgresql";
 export type ParamType = "string" | "integer" | "number" | "boolean" | "date" | "date-time";
 export type ScalarValue = string | number | boolean;
+/** Saved Tool inputs may bind an array of one scalar type (SPEC §4.1). */
+export type InputType = ParamType | `${ParamType}[]`;
+/** Whether a Tool input was provided, took its default or was omitted (bound as null). */
+export type ArgumentSource = "provided" | "default" | "omitted";
 
 export interface Issue {
   code: string;
@@ -164,7 +168,7 @@ export interface SqlOperation {
   dialect: Dialect;
   statement: string;
   parameters: Record<string, unknown>;
-  parameter_types: Record<string, ParamType>;
+  parameter_types: Record<string, InputType>;
 }
 
 export interface ToolSuggestion {
@@ -209,7 +213,11 @@ interface PlannedOperationBase {
 
 export type PlannedOperation = PlannedOperationBase &
   (
-    | { source: "tool"; selected_tool: { id: string; name: string; version: number } }
+    | {
+        source: "tool";
+        selected_tool: { id: string; name: string; version: number };
+        argument_sources?: Record<string, ArgumentSource>;
+      }
     | { source: "generated_sql" | "metric"; task: string; tool_suggestion?: ToolSuggestion | null }
   );
 
@@ -268,12 +276,28 @@ export interface GenerationDetail {
 }
 
 // Tool input contract (SPEC §4.1).
-export interface InputProperty {
+export interface InputItems {
   type: "string" | "integer" | "number" | "boolean";
   format?: "date" | "date-time";
-  description?: string;
   enum?: string[];
 }
+
+export interface ScalarInputProperty extends InputItems {
+  description?: string;
+  /** Optional inputs only: used when the argument is omitted. */
+  default?: ScalarValue;
+}
+
+export interface ArrayInputProperty {
+  type: "array";
+  items: InputItems;
+  minItems?: number;
+  maxItems?: number;
+  description?: string;
+  default?: ScalarValue[];
+}
+
+export type InputProperty = ScalarInputProperty | ArrayInputProperty;
 
 export interface InputSchema {
   type: "object";
@@ -348,6 +372,7 @@ export interface InvokeResult {
   tool_version: number;
   context_version: number;
   operation: SqlOperation;
+  argument_sources: Record<string, ArgumentSource>;
 }
 
 export interface ValidateRequest {

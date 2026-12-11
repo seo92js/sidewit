@@ -5,7 +5,7 @@ Nothing here calls an LLM, executes SQL or connects to an application database.
 
 import uuid
 from dataclasses import replace
-from typing import Any
+from typing import Any, NamedTuple
 
 from pydantic import BaseModel
 
@@ -17,14 +17,18 @@ from sidewit.domain.params import matches_allowed_value
 from sidewit.generation.history import GenerationRecord
 from sidewit.store import ContextRecord, Store, ToolRecord
 from sidewit.validation.input_schema import (
-    argument_issues,
+    ArgumentSource,
+    input_order,
     input_schema_for,
     input_schema_issues,
+    nullable_inputs,
     parameter_types,
+    resolve_arguments,
 )
 from sidewit.validation.metric_contract import binding_issues, metric_template
 from sidewit.validation.sql_validator import (
     DEFAULT_POLICY,
+    ValidationPolicy,
     ValidationResult,
     allowed_values_by_parameter,
     analyze_sql_operation,
@@ -80,23 +84,12 @@ def validate_tool(
         return result
     declared = parameter_types(input_schema)
     analysis = analyze_sql_operation(
-        statement, context.dialect, definition, declared, None, DEFAULT_POLICY
+        statement, context.dialect, definition, declared, None, tool_policy(input_schema)
     )
     sql = analysis.result
     errors = list(sql.errors)
     if sql.valid:
-        for name, values in analysis.parameter_allowed.items():
-            enum = input_schema["properties"].get(name, {}).get("enum", [])
-            if not values or any(
-                not any(matches_allowed_value(v, a) for a in values) for v in enum
-            ):
-                errors.append(
-                    Issue(
-                        code="input_enum_conflict",
-                        message=f"Input '{name}' conflicts with the Context's allowed values.",
-                        ref=name,
-                    )
-                )
+        errors += _allowed_value_conflicts(input_schema, analysis.parameter_allowed)
     if metric_binding is not None:
         errors += binding_issues(definition, metric_binding, statement, declared, context.dialect)
     result = ValidationResult(
@@ -106,6 +99,45 @@ def validate_tool(
         checks=["input_schema", *sql.checks, *(["metric_contract"] if metric_binding else [])],
     )
     return result
+
+
+def tool_policy(input_schema: dict[str, Any]) -> ValidationPolicy:
+    return replace(DEFAULT_POLICY, nullable_parameters=nullable_inputs(input_schema))
+
+
+def _allowed_value_conflicts(
+    input_schema: dict[str, Any], parameter_allowed: dict[str, list[Any]]
+) -> list[Issue]:
+    """Enums (on an input or its array items) and defaults cannot leave the allowed values of
+    the enum-like fields their input is compared with."""
+    issues: list[Issue] = []
+    for name, values in parameter_allowed.items():
+        prop = input_schema["properties"].get(name, {})
+        scalar = prop.get("items", {}) if prop.get("type") == "array" else prop
+        if not values or not _all_allowed(scalar.get("enum", []), values):
+            issues.append(
+                Issue(
+                    code="input_enum_conflict",
+                    message=f"Input '{name}' conflicts with the Context's allowed values.",
+                    ref=name,
+                )
+            )
+        if "default" in prop:
+            default = prop["default"]
+            if not _all_allowed(default if isinstance(default, list) else [default], values):
+                issues.append(
+                    Issue(
+                        code="value_not_allowed",
+                        message=f"Input '{name}' default is not an allowed value of the field "
+                        "it is compared with.",
+                        ref=f"properties.{name}.default",
+                    )
+                )
+    return issues
+
+
+def _all_allowed(candidates: list[Any], allowed: list[Any]) -> bool:
+    return all(any(matches_allowed_value(v, a) for a in allowed) for v in candidates)
 
 
 def tool_binding(tool: ToolRecord) -> MetricBinding | None:
@@ -160,6 +192,12 @@ def is_current(tool: ToolRecord, context: ContextRecord) -> bool:
     return tool.status == "valid" and tool.context_version == context.version
 
 
+class Invocation(NamedTuple):
+    operation: SqlOperation
+    validation: ValidationResult
+    argument_sources: dict[str, ArgumentSource]
+
+
 def invoke(
     store: Store,
     tool: ToolRecord,
@@ -167,7 +205,7 @@ def invoke(
     arguments: dict[str, Any],
     *,
     period_parameters: tuple[tuple[str, str], ...] = (),
-) -> tuple[SqlOperation, ValidationResult]:
+) -> Invocation:
     if not tool.enabled:
         raise ToolDisabled("Tool is disabled.")
     definition = store.definition(context)
@@ -183,30 +221,32 @@ def invoke(
     if not result.valid:
         raise ToolInvalid(result.errors)
 
-    issues = argument_issues(tool.input_schema, arguments)
+    values, sources, issues = resolve_arguments(tool.input_schema, arguments)
     if issues:
         raise InvalidArguments(issues)
     # A cached structural verdict cannot decide values after CAST or other wrappers.
     # Reuse the validator with actual inputs; no PostgreSQL planning or LLM call here.
+    types = parameter_types(tool.input_schema)
     issues = parameter_value_issues(
         tool.operation["statement"],
         context.dialect,
         definition,
-        parameter_types(tool.input_schema),
-        arguments,
+        types,
+        values,
         period_parameters,
+        nullable_inputs(tool.input_schema),
     )
     if issues:
         raise InvalidArguments(issues)
     # Input order is contractual; file serialization sorts object keys.
-    order = tool.input_schema["required"]
-    types = parameter_types(tool.input_schema)
-    return SqlOperation(
+    order = input_order(tool.input_schema)
+    operation = SqlOperation(
         dialect=context.dialect,
         statement=tool.operation["statement"],
-        parameters={name: arguments[name] for name in order},
+        parameters={name: values[name] for name in order},
         parameter_types={name: types[name] for name in order},
-    ), result
+    )
+    return Invocation(operation, result, {name: sources[name] for name in order})
 
 
 def draft_from_generation(

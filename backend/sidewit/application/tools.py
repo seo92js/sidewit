@@ -10,6 +10,7 @@ from sidewit.errors import SidewitError
 from sidewit.observability import annotate
 from sidewit.store import ContextRecord, Store, ToolRecord
 from sidewit.tools.service import InvalidArguments, ToolDisabled, ToolInvalid, invoke
+from sidewit.validation.input_schema import ArgumentSource
 from sidewit.validation.sql_validator import ValidationResult
 
 
@@ -27,6 +28,8 @@ class InvokeResult(BaseModel):
     tool_version: int
     context_version: int
     operation: SqlOperation
+    # Whether each input was provided, took its default or was omitted (bound as null).
+    argument_sources: dict[str, ArgumentSource]
 
 
 def get_context(store: Store, context_id: uuid.UUID) -> ContextRecord:
@@ -61,7 +64,7 @@ def invoke_tool(tool_id: uuid.UUID, body: InvokeRequest, store: Store) -> Invoke
     if body.expected_version is not None:
         check_tool_version(tool, body.expected_version)
     try:
-        operation, validation = invoke(store, tool, context, body.arguments)
+        invocation = invoke(store, tool, context, body.arguments)
     except ToolDisabled as e:
         raise SidewitError(
             409, "tool_disabled", "Tool is disabled. Enable it before invoking."
@@ -83,9 +86,10 @@ def invoke_tool(tool_id: uuid.UUID, body: InvokeRequest, store: Store) -> Invoke
     annotate(operation_count=1)
     return InvokeResult(
         tool_id=tool.id,
-        validation=validation,
+        validation=invocation.validation,
         tool=tool.name,
         tool_version=tool.version,
         context_version=context.version,
-        operation=operation,
+        operation=invocation.operation,
+        argument_sources=invocation.argument_sources,
     )
