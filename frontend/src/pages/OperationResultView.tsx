@@ -1,5 +1,6 @@
 import { Link } from "react-router";
 import type { GenerateOk } from "@/api/types";
+import { ArgumentSourcesNote } from "@/components/app/ArgumentSourcesNote";
 import { CopyButton, ValidationPanel } from "@/components/app/common";
 import { OperationView } from "@/components/app/OperationView";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -62,6 +63,7 @@ export function OperationResultView({
                   ` · date basis: ${step.metric_binding.time_field}`}
               </p>
             )}
+            {step.source === "tool" && <ArgumentSourcesNote sources={step.argument_sources} />}
             <OperationView operation={step.operation} />
             <ValidationPanel
               result={step.validation}

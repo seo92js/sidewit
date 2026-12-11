@@ -5,6 +5,9 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 ParamType = Literal["string", "integer", "number", "boolean", "date", "date-time"]
+# Saved Tool inputs may also bind a PostgreSQL array of one scalar type (SPEC §4.1).
+ArrayParamType = Literal["string[]", "integer[]", "number[]", "boolean[]", "date[]", "date-time[]"]
+InputType = ParamType | ArrayParamType
 
 PARAM_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 DATE_TYPES = frozenset({"date", "date-time"})
@@ -65,7 +68,19 @@ def exact_number(text: str) -> int | float | None:
     return value
 
 
-def value_matches_type(value: Any, param_type: ParamType) -> bool:
+def element_type(param_type: str) -> str:
+    """The scalar type of an array type; scalar types are returned unchanged."""
+    return param_type.removesuffix("[]")
+
+
+def is_array_type(param_type: str | None) -> bool:
+    return isinstance(param_type, str) and param_type.endswith("[]")
+
+
+def value_matches_type(value: Any, param_type: InputType) -> bool:
+    if is_array_type(param_type):
+        scalar = element_type(param_type)
+        return isinstance(value, list) and all(value_matches_type(v, scalar) for v in value)
     match param_type:
         case "string":
             return isinstance(value, str) and valid_json_unicode(value)

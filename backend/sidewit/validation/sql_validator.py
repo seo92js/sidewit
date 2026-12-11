@@ -33,8 +33,10 @@ from sidewit.domain.metric import field_type
 from sidewit.domain.params import (
     DATE_TYPES,
     PARAM_NAME_PATTERN,
-    ParamType,
+    InputType,
+    element_type,
     exact_number,
+    is_array_type,
     matches_allowed_value,
     valid_json_unicode,
     value_matches_type,
@@ -109,6 +111,9 @@ class ValidationPolicy:
     allow_constant_parameters: bool = True
     # (start, end) parameters the server filled from a period; each is a half-open bound.
     period_parameters: tuple[tuple[str, str], ...] = ()
+    # Optional Tool inputs without a default: bound as null when omitted, so every use must
+    # sit inside a null guard `(:x IS NULL OR <condition>)` (SPEC §7.5).
+    nullable_parameters: frozenset[str] = frozenset()
 
 
 DEFAULT_POLICY = ValidationPolicy()
@@ -142,7 +147,7 @@ def validate_sql_operation(
     statement: str,
     dialect: Dialect,
     context: ContextDefinition,
-    declared_params: dict[str, ParamType],
+    declared_params: dict[str, InputType],
     values: dict[str, Any] | None = None,
     policy: ValidationPolicy = DEFAULT_POLICY,
 ) -> ValidationResult:
@@ -155,7 +160,7 @@ def analyze_sql_operation(
     statement: str,
     dialect: Dialect,
     context: ContextDefinition,
-    declared_params: dict[str, ParamType],
+    declared_params: dict[str, InputType],
     values: dict[str, Any] | None = None,
     policy: ValidationPolicy = DEFAULT_POLICY,
 ) -> OperationAnalysis:
@@ -205,16 +210,21 @@ def parameter_value_issues(
     statement: str,
     dialect: Dialect,
     context: ContextDefinition,
-    declared: dict[str, ParamType],
+    declared: dict[str, InputType],
     values: dict[str, Any],
     period_parameters: tuple[tuple[str, str], ...] = (),
+    nullable_parameters: frozenset[str] = frozenset(),
 ) -> list[Issue]:
     """Check actual inputs with the same rules as /validate.
 
     The caller has already validated the saved statement and its Context version, so only
     input-dependent failures from this pass apply to invocation.
     """
-    policy = replace(DEFAULT_POLICY, period_parameters=period_parameters)
+    policy = replace(
+        DEFAULT_POLICY,
+        period_parameters=period_parameters,
+        nullable_parameters=nullable_parameters,
+    )
     result = validate_sql_operation(statement, dialect, context, declared, values, policy)
     return [
         issue
@@ -236,7 +246,7 @@ class _Validator:
         statement: str,
         dialect: Dialect,
         context: ContextDefinition,
-        declared_params: dict[str, ParamType],
+        declared_params: dict[str, InputType],
         values: dict[str, Any] | None,
         policy: ValidationPolicy,
     ) -> None:
@@ -738,6 +748,12 @@ class _Validator:
             ):
                 self._unverifiable(field)
             return
+        if value is None:
+            return  # An omitted optional input: NULL asserts no membership.
+        for item in value if isinstance(value, list) else [value]:
+            self._report_disallowed(field, item)
+
+    def _report_disallowed(self, field: FieldRef, value: Any) -> None:
         allowed = self.allowed[field]
         if any(matches_allowed_value(value, a) for a in allowed):
             return
@@ -764,7 +780,8 @@ class _Validator:
     def _supported_casts(self, field: FieldRef, origin: ValueOrigin) -> bool:
         node = origin.expression
         if isinstance(node, exp.Placeholder):
-            source = self.declared.get(node.name, "unknown")
+            # An array input reaches the comparison element by element (`= ANY(:xs)`).
+            source = element_type(self.declared.get(node.name, "unknown"))
         elif isinstance(node, exp.Boolean):
             source = "boolean"
         elif isinstance(node, exp.Literal) and node.is_string:
@@ -796,7 +813,7 @@ class _Validator:
         casts = origin.casts
         placeholder = node if isinstance(node, exp.Placeholder) else None
         string_input = placeholder is not None and (
-            self.declared.get(placeholder.name) == "string"
+            element_type(self.declared.get(placeholder.name) or "") == "string"
             or (
                 placeholder.name not in self.declared
                 and any(self._own_enum_cast(field, to) for to in casts)
@@ -809,6 +826,13 @@ class _Validator:
             return _MISSING, placeholder, preserving
         if placeholder is not None:
             value = (self.values or {}).get(placeholder.name, _MISSING)
+            if value is None:
+                return None, placeholder, preserving
+            if isinstance(value, list):
+                items = [self._cast_chain(field, item, casts) for item in value]
+                if any(item is _MISSING for item in items):
+                    return _MISSING, placeholder, preserving
+                return items, placeholder, preserving
         elif casts:
             value = _literal_value(node)
             if isinstance(node, exp.Literal) and node.is_number or isinstance(node, exp.Neg):
@@ -816,6 +840,9 @@ class _Validator:
                 value = _MISSING if parsed is None else parsed
         else:
             value = self._literal_for(field, node)
+        return self._cast_chain(field, value, casts), placeholder, preserving
+
+    def _cast_chain(self, field: FieldRef, value: Any, casts: tuple[exp.DataType, ...]) -> Any:
         for to in casts:
             if value is _MISSING:
                 break
@@ -826,7 +853,7 @@ class _Validator:
             else:
                 cast = cast_value(value, to)
             value = _MISSING if cast is None else cast
-        return value, placeholder, preserving
+        return value
 
     def _literal_for(self, field: FieldRef, node: exp.Expression) -> Any:
         """The value a SQL literal gives `field`. PostgreSQL reads a quoted literal compared
@@ -873,6 +900,8 @@ class _Validator:
                 f"Parameter '{name}' is declared but not used in the statement.",
                 name,
             )
+        self._check_null_guards(ast)
+        self._check_array_parameters(ast)
 
         if self.values is None:
             return
@@ -882,12 +911,86 @@ class _Validator:
             value = self.values.get(name, _MISSING)
             if value is _MISSING:
                 self._error("parameter_type_mismatch", f"No value for parameter '{name}'.", name)
+            elif value is None and name in self.policy.nullable_parameters:
+                continue
             elif not value_matches_type(value, param_type):
                 self._error(
                     "parameter_type_mismatch",
                     f"Value {value!r} for '{name}' is not a valid {param_type}.",
                     name,
                 )
+
+    def _check_null_guards(self, ast: exp.Expression) -> None:
+        """An omitted optional input is null; outside a guard it would silently turn its
+        condition unknown. A guard is `(:x IS NULL OR <condition using :x>)` as a top-level
+        conjunct of WHERE, HAVING, JOIN ON or FILTER, so omission drops exactly that
+        condition."""
+        nullable = self.policy.nullable_parameters & self.declared.keys()
+        if not nullable:
+            return
+        self.checks.append("null_guards")
+        placeholders = [p for p in ast.find_all(exp.Placeholder) if p.this in nullable]
+        guards: dict[str, set[int]] = {}
+        tests: set[int] = set()
+        untyped: set[str] = set()
+        for placeholder in placeholders:
+            found = _null_test(placeholder)
+            condition = _guard_condition(found[0]) if found is not None else None
+            if condition is None or not any(
+                p.this == placeholder.this for p in condition.find_all(exp.Placeholder)
+            ):
+                continue
+            guards.setdefault(placeholder.this, set()).add(id(condition))
+            tests.add(id(placeholder))
+            if found is not None and not found[1]:
+                untyped.add(placeholder.this)
+        reported: set[str] = set()
+        for placeholder in placeholders:
+            name = placeholder.this
+            if id(placeholder) in tests or name in reported:
+                continue
+            if any(id(node) in guards.get(name, ()) for node in _ancestors(placeholder)):
+                continue
+            reported.add(name)
+            self._error(
+                "optional_input_unguarded",
+                f"Optional input ':{name}' has no default, so omitting it binds NULL. Use it only "
+                f"inside a guard such as `(CAST(:{name} AS text) IS NULL OR column = :{name})`, "
+                "written as its own AND condition of WHERE, HAVING, JOIN ON or FILTER.",
+                name,
+            )
+        for name in sorted(untyped):
+            self.warnings.append(
+                Issue(
+                    code="untyped_null_guard",
+                    message=f"Cast ':{name}' in its IS NULL test, e.g. CAST(:{name} AS text). "
+                    "Drivers that send each occurrence separately cannot infer an uncast "
+                    "parameter's type there.",
+                    ref=name,
+                )
+            )
+
+    def _check_array_parameters(self, ast: exp.Expression) -> None:
+        """Array inputs are compared element-wise only: `field = ANY(:xs)` or
+        `field <> ALL(:xs)`, optionally cast to an array type, or tested by a null guard."""
+        arrays = {name for name, kind in self.declared.items() if is_array_type(kind)}
+        if not arrays:
+            return
+        self.checks.append("array_parameters")
+        reported: set[str] = set()
+        for placeholder in ast.find_all(exp.Placeholder):
+            name = placeholder.this
+            if name not in arrays or name in reported:
+                continue
+            if _null_test(placeholder) is not None or _array_comparison(placeholder):
+                continue
+            reported.add(name)
+            hint = (
+                f"`field IN (:{name})` compares with one array value; write `field = ANY(:{name})`."
+                if isinstance(placeholder.parent, exp.In)
+                else f"Use it only as `field = ANY(:{name})` or `field <> ALL(:{name})`."
+            )
+            self._error("array_input_misused", f"Array input ':{name}' is misused. {hint}", name)
 
     # placeholder_safety ---------------------------------------------------------------
 
@@ -1098,3 +1201,77 @@ def _dedupe(issues: list[Issue]) -> list[Issue]:
             seen.add(key)
             unique.append(issue)
     return unique
+
+
+def _ancestors(node: exp.Expression) -> Iterator[exp.Expression]:
+    parent = node.parent
+    while parent is not None:
+        yield parent
+        parent = parent.parent
+
+
+def _null_test(placeholder: exp.Placeholder) -> tuple[exp.Is, bool] | None:
+    """The `:x IS NULL` or `CAST(:x AS t) IS NULL` test whose subject is this placeholder,
+    and whether the parameter is cast there."""
+    subject: exp.Expression = placeholder
+    typed = False
+    if isinstance(subject.parent, exp.Cast) and subject.arg_key == "this":
+        subject, typed = subject.parent, True
+    test = subject.parent
+    if (
+        isinstance(test, exp.Is)
+        and subject.arg_key == "this"
+        and isinstance(test.expression, exp.Null)
+    ):
+        return test, typed
+    return None
+
+
+def _guard_condition(test: exp.Is) -> exp.Expression | None:
+    """For `(<test> OR <condition>)` written as a top-level conjunct of WHERE, HAVING,
+    JOIN ON or FILTER (WHERE ...), the condition the test guards."""
+    operand: exp.Expression = test
+    while isinstance(operand.parent, exp.Paren):
+        operand = operand.parent
+    disjunction = operand.parent
+    if not isinstance(disjunction, exp.Or) or not _top_level_conjunct(disjunction):
+        return None
+    return disjunction.expression if operand is disjunction.this else disjunction.this
+
+
+def _top_level_conjunct(node: exp.Expression) -> bool:
+    while isinstance(node.parent, exp.Paren | exp.And):
+        node = node.parent
+    parent = node.parent
+    return isinstance(parent, exp.Where | exp.Having) or (
+        isinstance(parent, exp.Join) and parent.args.get("on") is node
+    )
+
+
+def _array_comparison(placeholder: exp.Placeholder) -> bool:
+    """`field = ANY(:xs)` / `= SOME(:xs)` or `field <> ALL(:xs)`, with the array optionally
+    cast to an array type."""
+    operand: exp.Expression = placeholder
+    if (
+        isinstance(operand.parent, exp.Cast)
+        and operand.arg_key == "this"
+        and operand.parent.to.is_type(exp.DataType.Type.ARRAY)
+    ):
+        operand = operand.parent
+    while isinstance(operand.parent, exp.Paren):
+        operand = operand.parent
+    quantifier = operand.parent
+    if isinstance(quantifier, exp.Any | exp.All) and operand.arg_key == "this":
+        kind = "ALL" if isinstance(quantifier, exp.All) else "ANY"
+    elif (
+        isinstance(quantifier, exp.Anonymous)
+        and quantifier.name.upper() in {"ANY", "SOME", "ALL"}
+        and len(quantifier.expressions) == 1
+    ):
+        kind = "ALL" if quantifier.name.upper() == "ALL" else "ANY"
+    else:
+        return False
+    comparison = quantifier.parent
+    if quantifier.arg_key != "expression":
+        return False
+    return isinstance(comparison, exp.EQ) if kind == "ANY" else isinstance(comparison, exp.NEQ)

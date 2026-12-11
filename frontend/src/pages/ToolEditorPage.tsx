@@ -14,7 +14,15 @@ import {
   useRefreshContract,
   validate,
 } from "@/api/queries";
-import type { InputProperty, InputSchema, MetricBinding, ParamType, Tool } from "@/api/types";
+import type {
+  InputItems,
+  InputProperty,
+  InputSchema,
+  MetricBinding,
+  ParamType,
+  ScalarValue,
+  Tool,
+} from "@/api/types";
 import {
   ErrorAlert,
   JsonBlock,
@@ -26,6 +34,7 @@ import {
 import { LazySqlEditor } from "@/components/app/LazySqlEditor";
 import { NativeSelect } from "@/components/app/NativeSelect";
 import { ValueListInput } from "@/components/app/ValueListInput";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -41,7 +50,7 @@ import {
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { placeholders } from "./tool/placeholders";
-import { orderedInputs, paramType } from "./tool/inputSchema";
+import { isArrayInput, itemSpec, itemType, orderedInputs } from "./tool/inputSchema";
 import { SavedToolStatus } from "./tool/SavedToolStatus";
 import { UnsavedChangesGuard } from "@/components/app/UnsavedChangesGuard";
 import { InvokePanel } from "./tool/InvokePanel";
@@ -51,10 +60,31 @@ const NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
 
 interface ParamRow {
   name: string;
+  /** Scalar type of the input, or of each element when `list` is set. */
   type: ParamType;
   description: string;
   /** Allowed values for string inputs, kept exactly as saved until edited. */
   enum: string[];
+  required: boolean;
+  /** Binds an array; the SQL compares it with `= ANY(:name)`. */
+  list: boolean;
+  /** Optional inputs only: one value, or the elements of a list default. */
+  defaults: ScalarValue[];
+  /** Array bounds set through the API; kept unchanged by the editor. */
+  bounds: { minItems?: number; maxItems?: number };
+}
+
+function newRow(name: string): ParamRow {
+  return {
+    name,
+    type: "string",
+    description: "",
+    enum: [],
+    required: true,
+    list: false,
+    defaults: [],
+    bounds: {},
+  };
 }
 
 interface FormState {
@@ -72,11 +102,17 @@ interface FormState {
 function rowsFromSchema(schema: InputSchema): ParamRow[] {
   return orderedInputs(schema).map((name) => {
     const prop = schema.properties[name];
+    const array = isArrayInput(prop) ? prop : null;
+    const scalarDefault = array ? undefined : (prop.default as ScalarValue | undefined);
     return {
       name,
-      type: paramType(prop),
+      type: itemType(prop),
       description: prop.description ?? "",
-      enum: prop.enum ?? [],
+      enum: itemSpec(prop).enum ?? [],
+      required: schema.required.includes(name),
+      list: array !== null,
+      defaults: array ? (array.default ?? []) : scalarDefault === undefined ? [] : [scalarDefault],
+      bounds: array ? { minItems: array.minItems, maxItems: array.maxItems } : {},
     };
   });
 }
@@ -84,18 +120,31 @@ function rowsFromSchema(schema: InputSchema): ParamRow[] {
 function schemaFromRows(rows: ParamRow[]): InputSchema {
   const properties: Record<string, InputProperty> = {};
   for (const row of rows) {
-    const prop: InputProperty =
+    const items: InputItems =
       row.type === "date" || row.type === "date-time"
         ? { type: "string", format: row.type }
         : { type: row.type };
+    if (row.type === "string" && row.enum.length) items.enum = row.enum;
+    const prop: InputProperty = row.list
+      ? {
+          type: "array",
+          items,
+          ...(row.bounds.minItems !== undefined && { minItems: row.bounds.minItems }),
+          ...(row.bounds.maxItems !== undefined && { maxItems: row.bounds.maxItems }),
+        }
+      : { ...items };
     if (row.description.trim()) prop.description = row.description.trim();
-    if (row.type === "string" && row.enum.length) prop.enum = row.enum;
+    // A scalar default with extra values is sent as a list so the server reports it.
+    if (!row.required && row.defaults.length)
+      prop.default = (
+        row.list || row.defaults.length > 1 ? row.defaults : row.defaults[0]
+      ) as never;
     properties[row.name] = prop;
   }
   return {
     type: "object",
     properties,
-    required: rows.map((r) => r.name),
+    required: rows.filter((r) => r.required).map((r) => r.name),
     additionalProperties: false,
   };
 }
@@ -498,15 +547,7 @@ function ToolForm({
                     size="xs"
                     onClick={() =>
                       set({
-                        rows: [
-                          ...form.rows,
-                          ...missing.map((n) => ({
-                            name: n,
-                            type: "string" as ParamType,
-                            description: "",
-                            enum: [],
-                          })),
-                        ],
+                        rows: [...form.rows, ...missing.map(newRow)],
                       })
                     }
                   >
@@ -517,15 +558,26 @@ function ToolForm({
             >
               Inputs (input_schema)
             </SectionTitle>
-            <p className="mb-2 text-xs text-muted-foreground">
-              v0.1: every input is required; no defaults, optional inputs or arrays. Each input must
-              appear in the SQL as <code>:name</code>.
-            </p>
+            <div className="mb-2 space-y-1 text-xs text-muted-foreground">
+              <p>
+                Each input must appear in the SQL as <code>:name</code>. An optional input takes its
+                default when omitted. Without a default it is bound as NULL, so use it only inside a
+                guard written as its own AND condition:{" "}
+                <code>(CAST(:name AS text) IS NULL OR column = :name)</code>.
+              </p>
+              <p>
+                A list input binds an array: compare it with <code>column = ANY(:name)</code> or{" "}
+                <code>column &lt;&gt; ALL(:name)</code>.
+              </p>
+            </div>
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead className="w-44">Name</TableHead>
                   <TableHead className="w-32">Type</TableHead>
+                  <TableHead className="w-16">List</TableHead>
+                  <TableHead className="w-20">Required</TableHead>
+                  <TableHead className="w-40">Default</TableHead>
                   <TableHead>Description</TableHead>
                   <TableHead className="w-40">Allowed values</TableHead>
                   <TableHead className="w-24" />
@@ -549,7 +601,9 @@ function ToolForm({
                         aria-label="Input type"
                         disabled={bound}
                         value={row.type}
-                        onChange={(e) => setRow(index, { type: e.target.value as ParamType })}
+                        onChange={(e) =>
+                          setRow(index, { type: e.target.value as ParamType, defaults: [] })
+                        }
                       >
                         {PARAM_TYPES.map((t) => (
                           <option key={t} value={t}>
@@ -557,6 +611,34 @@ function ToolForm({
                           </option>
                         ))}
                       </NativeSelect>
+                    </TableCell>
+                    <TableCell>
+                      <Checkbox
+                        aria-label="List input"
+                        disabled={bound}
+                        checked={row.list}
+                        onCheckedChange={(v) => setRow(index, { list: v === true, defaults: [] })}
+                      />
+                    </TableCell>
+                    <TableCell>
+                      <Checkbox
+                        aria-label="Required input"
+                        disabled={bound}
+                        checked={row.required}
+                        onCheckedChange={(v) =>
+                          setRow(index, { required: v === true, defaults: [] })
+                        }
+                      />
+                    </TableCell>
+                    <TableCell>
+                      <ValueListInput
+                        label="Default value"
+                        type={row.type}
+                        disabled={bound || row.required}
+                        max={row.list ? undefined : 1}
+                        values={row.defaults}
+                        onChange={(values) => setRow(index, { defaults: values })}
+                      />
                     </TableCell>
                     <TableCell>
                       <Input
@@ -615,15 +697,7 @@ function ToolForm({
               disabled={bound}
               onClick={() =>
                 set({
-                  rows: [
-                    ...form.rows,
-                    {
-                      name: `input_${form.rows.length + 1}`,
-                      type: "string",
-                      description: "",
-                      enum: [],
-                    },
-                  ],
+                  rows: [...form.rows, newRow(`input_${form.rows.length + 1}`)],
                 })
               }
             >
