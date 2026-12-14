@@ -1,7 +1,8 @@
 FROM node:24-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+# .npmrc stays out of the build context (it may hold tokens); enforce engines here instead.
+RUN npm ci --engine-strict
 COPY . .
 RUN npm run build
 

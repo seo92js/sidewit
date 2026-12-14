@@ -57,6 +57,11 @@ Initial release candidate.
 
 ### Fixes
 
+- The frontend pins Node 24 LTS (`frontend/.nvmrc`, also read by CI; `engines` with
+  `engine-strict`, also in the image build), so `npm ci` on another major version stops with
+  a clear message instead of failing tests later (Node 25+ enables Web Storage by default and
+  its global `localStorage` shadows jsdom's).
+
 - A Context whose saved Tool catalog exceeds 100,000 characters no longer fails every Generate
   with `422 tool_catalog_too_large`. The planner receives the Tools most relevant to the
   request (deterministic BM25 over words and character bigrams, no LLM call), each in full;
