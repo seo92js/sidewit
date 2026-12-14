@@ -74,7 +74,7 @@ const ERROR_HINTS: Record<string, string | ((resource: ErrorResource | undefined
   admin_session_required: "Sign in again to continue; your editor contents are preserved.",
   network_error: "Check that the API is running.",
   llm_not_configured:
-    "Configure SIDEWIT_LLM_PROVIDER, SIDEWIT_LLM_MODEL and the provider API key on the server.",
+    "Configure SIDEWIT_LLM_PROVIDER, SIDEWIT_LLM_MODEL and the provider API key (or SIDEWIT_OPENAI_BASE_URL) on the server.",
   tool_changed: "The selected Tool changed during selection. Submit the question again.",
   context_changed: "The Context changed. Generate a new request using the current Context.",
   tool_invalid: "Review the saved Tool in Tools and fix or rebuild its contract before retrying.",

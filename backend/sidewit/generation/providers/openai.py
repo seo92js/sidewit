@@ -1,3 +1,4 @@
+import httpx
 import openai
 from pydantic import ValidationError
 
@@ -7,13 +8,36 @@ from sidewit.security import redact
 TIMEOUT_SECONDS = 60
 
 
-class OpenAIProvider:
-    name = "openai"
+# Sent when an OpenAI-compatible server needs no key; the SDK requires a value.
+UNUSED_KEY = "sidewit-no-key"
+# Explicit, so the SDK never falls back to an OPENAI_BASE_URL environment variable that
+# Sidewit neither validates nor records.
+OFFICIAL_BASE_URL = "https://api.openai.com/v1"
 
-    def __init__(self, model: str, api_key: str) -> None:
+
+class OpenAIProvider:
+    """OpenAI, or any server implementing its Chat Completions API with JSON-schema
+    structured outputs (`response_format`), selected with a base URL."""
+
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None,
+        *,
+        base_url: str | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
         self.model = model
-        self._api_key = api_key
-        self.client = openai.AsyncOpenAI(api_key=api_key, timeout=TIMEOUT_SECONDS, max_retries=0)
+        # Generation records and logs tell the official API apart from a compatible server.
+        self.name = "openai-compatible" if base_url else "openai"
+        self._api_key = api_key or ""
+        self.client = openai.AsyncOpenAI(
+            api_key=api_key or UNUSED_KEY,
+            base_url=base_url or OFFICIAL_BASE_URL,
+            timeout=TIMEOUT_SECONDS,
+            max_retries=0,
+            http_client=http_client,
+        )
 
     async def generate_structured(
         self, system: str, messages: list[Message], schema: type[T]
@@ -28,7 +52,9 @@ class OpenAIProvider:
                 response_format=schema,
             )
         except (openai.OpenAIError, ValidationError) as e:
-            raise LLMError(redact(f"OpenAI request failed: {e}", [self._api_key])) from None
+            secrets = [self._api_key] if self._api_key else []
+            label = "OpenAI-compatible server" if self.name == "openai-compatible" else "OpenAI"
+            raise LLMError(redact(f"{label} request failed: {e}", secrets)) from None
 
         if not completion.choices:
             raise LLMError("OpenAI returned no completion choices.")

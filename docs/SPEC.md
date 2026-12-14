@@ -705,7 +705,8 @@ class LLMProvider(Protocol):
 ```
 
 - Implementations are `OpenAIProvider`, `GeminiProvider` and the test-only `FakeProvider`, which returns scripted responses.
-- Configuration variables: `SIDEWIT_LLM_PROVIDER`, `SIDEWIT_LLM_MODEL`, `OPENAI_API_KEY`, `GEMINI_API_KEY`.
+- Configuration variables: `SIDEWIT_LLM_PROVIDER`, `SIDEWIT_LLM_MODEL`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `SIDEWIT_OPENAI_BASE_URL`.
+- `SIDEWIT_OPENAI_BASE_URL` points provider `openai` at an OpenAI-compatible server (vLLM, Ollama, an internal gateway) that supports Chat Completions with JSON-schema `response_format`. It must be an absolute http(s) URL without credentials, query or fragment (startup fails otherwise); a trailing slash is dropped. With it, `OPENAI_API_KEY` is optional (a placeholder is sent when unset; a set key goes to that server), and Generations record provider `openai-compatible`. Without it, requests go to the official API URL explicitly, never to an `OPENAI_BASE_URL` environment variable. Request content is the same as for any provider (§3.4).
 - Code after the validator is provider-independent.
 - Previously verified configurations include OpenAI `gpt-6-luna` and Gemini `gemini-3.8-flash`/`gemini-3.1-flash-lite`. The adapter sets thinking to `low` for those two Gemini models. Provider requests time out after 60 seconds, with SDK retries disabled. Verify other models using the evaluation suites (§9); see the evaluation reports for feature-specific coverage.
 

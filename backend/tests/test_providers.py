@@ -220,3 +220,119 @@ async def test_fake_provider_scripts_responses_and_errors():
     with pytest.raises(LLMError):
         await fake.generate_structured("s", MESSAGES, LLMGenerationOutput)
     assert len(fake.calls) == 2
+
+
+# OpenAI-compatible servers -------------------------------------------------------------
+
+
+def settings(**values):
+    return Settings(_env_file=None, **values)
+
+
+def test_base_url_selects_an_openai_compatible_server_without_a_key():
+    provider = build_provider(
+        settings(
+            llm_provider="openai",
+            llm_model="local-model",
+            openai_base_url="http://ollama:11434/v1/",
+        )
+    )
+    assert isinstance(provider, OpenAIProvider)
+    assert provider.name == "openai-compatible"
+    assert str(provider.client.base_url) == "http://ollama:11434/v1/"
+    assert build_provider(settings(llm_provider="openai", llm_model="m")) is None
+    official = build_provider(settings(llm_provider="openai", llm_model="m", OPENAI_API_KEY="k"))
+    assert official.name == "openai"
+    assert str(official.client.base_url).startswith("https://api.openai.com")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ollama:11434/v1",
+        "ftp://host/v1",
+        "http://user:secret@host/v1",
+        "https://host/v1?key=secret",
+        "https://host/v1#x",
+        "http://host:99999/v1",
+        "http:///v1",
+    ],
+)
+def test_malformed_or_credential_bearing_base_urls_are_rejected(url):
+    with pytest.raises(ValueError):
+        settings(openai_base_url=url)
+
+
+def test_empty_base_url_is_unset_and_trailing_slash_is_dropped():
+    assert settings(openai_base_url="").openai_base_url is None
+    assert settings(openai_base_url=" http://h:8000/v1\n").openai_base_url == "http://h:8000/v1"
+    assert settings(openai_base_url="https://gw.internal/v1/").openai_base_url == (
+        "https://gw.internal/v1"
+    )
+
+
+async def test_compatible_server_receives_a_json_schema_chat_completion():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers.get("authorization")
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "cmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "local-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": OUTPUT.model_dump_json()},
+                    }
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+            },
+        )
+
+    provider = OpenAIProvider(
+        "local-model",
+        None,
+        base_url="http://vllm.internal:8000/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    result = await provider.generate_structured("system", MESSAGES, LLMGenerationOutput)
+    assert result.parsed == OUTPUT
+    assert (result.input_tokens, result.output_tokens) == (5, 3)
+    assert seen["url"] == "http://vllm.internal:8000/v1/chat/completions"
+    assert seen["auth"] == "Bearer sidewit-no-key"
+    assert seen["body"]["model"] == "local-model"
+    assert seen["body"]["response_format"]["type"] == "json_schema"
+    assert seen["body"]["messages"][0] == {"role": "system", "content": "system"}
+
+
+async def test_compatible_server_errors_mask_the_key_it_echoes():
+    def handler(request: httpx.Request) -> httpx.Response:
+        # A misbehaving server echoes the credential it received.
+        auth = request.headers["authorization"]
+        return httpx.Response(400, json={"error": {"message": f"bad token {auth}"}})
+
+    provider = OpenAIProvider(
+        "local-model",
+        "real-secret-key",
+        base_url="http://vllm.internal:8000/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(LLMError) as error:
+        await provider.generate_structured("system", MESSAGES, LLMGenerationOutput)
+    assert "bad token" in str(error.value)
+    assert "real-secret-key" not in str(error.value)
+    assert str(error.value).startswith("OpenAI-compatible server request failed")
+
+
+def test_official_api_ignores_an_openai_base_url_environment_variable(monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://elsewhere.invalid/v1")
+    provider = OpenAIProvider("gpt-test", "key")
+    assert str(provider.client.base_url).startswith("https://api.openai.com/v1")
+    assert provider.name == "openai"

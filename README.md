@@ -105,6 +105,21 @@ SIDEWIT_LLM_MODEL=gemini-3.1-flash-lite
 GEMINI_API_KEY=<your-gemini-api-key>
 ```
 
+```dotenv
+# OpenAI-compatible server (vLLM, Ollama, an internal gateway)
+SIDEWIT_LLM_PROVIDER=openai
+SIDEWIT_LLM_MODEL=<model-name-on-that-server>
+SIDEWIT_OPENAI_BASE_URL=http://host.docker.internal:11434/v1
+# OPENAI_API_KEY=<only if the server requires one>
+```
+
+The server must implement the Chat Completions API with JSON-schema structured outputs
+(`response_format`). Questions, Context content and Tool SQL go to that server instead of a
+cloud provider. A set `OPENAI_API_KEY` is sent to it as a Bearer token: unset or replace your
+OpenAI key first, and prefer `https://` beyond the local host. Smaller models answer differently: measure yours with the evaluation suites
+before relying on it. On Linux, `host.docker.internal` needs
+`extra_hosts: ["host.docker.internal:host-gateway"]` on the `api` service.
+
 See the [evaluation summary](evals/README.md#file-storage-acceptance-2026-10-12-kst) for real-provider integration results and known value-translation failures; list stored spellings as a field's `known_values` and map common wording with `value_aliases` to reduce them. Apply configuration changes with `docker compose up -d --wait`.
 
 | Variable | Purpose | Default |
@@ -119,6 +134,7 @@ See the [evaluation summary](evals/README.md#file-storage-acceptance-2026-10-12-
 | `SIDEWIT_ADMIN_USERNAME` | Web administrator username | `admin` |
 | `SIDEWIT_ADMIN_PASSWORD` | Web administrator password | `admin` |
 | `SIDEWIT_ADMIN_COOKIE_SECURE` | Require HTTPS for the web session cookie | `false` for local HTTP |
+| `SIDEWIT_OPENAI_BASE_URL` | OpenAI-compatible server for provider `openai`; makes `OPENAI_API_KEY` optional | Official OpenAI API |
 | `SIDEWIT_GENERATION_HISTORY` | Maximum number of recent Generations in memory | `200` |
 
 ### API authentication
