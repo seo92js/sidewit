@@ -6,7 +6,10 @@ proposing an Operation and executing it in the calling application.
 ## Development checks
 
 You need Docker for backend checks and Node.js 24 LTS with npm for frontend checks.
-From the repository root:
+`frontend/.nvmrc` pins Node 24 (`nvm use` / `fnm use` in `frontend/`; CI reads the same
+file), and `npm ci` refuses other major versions. Node 25+ enables Web Storage by default, and
+its global `localStorage` shadows jsdom's in the tests. The check runs on install only: after
+switching Node versions, run `npm ci` again. From the repository root:
 
 ```bash
 bash scripts/check-backend.sh
