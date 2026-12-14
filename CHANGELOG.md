@@ -37,6 +37,13 @@ below are relative to earlier release-candidate builds from source.
   generated SQL or metric result. Read operation, validation, metric_binding and tool_suggestion
   from each step instead of the top level. No legacy response mode is retained.
 
+### Config bundles
+
+- `sidewit export` writes a server's Contexts and Tools as YAML (one file per Tool, SQL as a
+  literal block) for Git review; `sidewit validate` runs the API's save-time checks offline
+  for CI; `sidewit import` applies a bundle through the API after validating it and checking
+  for conflicts, with `--dry-run` and opt-in `--prune`. Included in the API image.
+
 ### Distribution
 
 - Version tags publish `sidewit-api` and `sidewit-web` images to GHCR (linux/amd64 and

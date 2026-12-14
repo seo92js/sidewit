@@ -1146,3 +1146,57 @@ Sidewit uses no database. State lives in files under the data directory (`SIDEWI
 - Manual file changes take effect only after restart, and a running Sidewit may overwrite them. Stop Sidewit before editing files directly.
 - Back up by copying the directory. Restrict access because it contains Contexts with schema descriptions, business rules and allowed values.
 - Generations are not stored in this directory (§3.4).
+
+---
+
+## 12. Config bundles
+
+A config bundle keeps Contexts and saved Tools as files for review, CI and moving between
+environments. It is a directory with one subdirectory per Context:
+
+```
+<bundle>/<context-dir>/context.yaml        name, dialect, timezone, allow_generated_sql, definition
+<bundle>/<context-dir>/tools/<name>.yaml   name, description, enabled, input_schema, statement,
+                                           metric_binding (only for metric-bound Tools)
+```
+
+IDs, versions, timestamps, statuses and validation results are environment-specific and are
+not stored. Names identify Contexts (unique per server) and Tools (unique per server); a Tool
+file must be named `<name>.yaml` (`.yml` files are rejected rather than ignored, so `--prune`
+cannot delete a Tool by accident). `dialect` is required. Descriptions are compared and
+validated stripped, as the API stores them. Context directory names are derived from the
+name for readability and carry no meaning. Unknown keys, invalid YAML, invalid values,
+symlinks and a Context name in two directories fail with the file's path. Multi-line SQL is
+written as a YAML literal block (SQL containing tabs or carriage returns is quoted instead).
+
+The `sidewit` command (in the API image and the Python package):
+
+- `sidewit validate <bundle> [--strict]` runs the checks the API applies on save — Context
+  integrity, size and generation policy, then each Tool's `input_schema`, SQL validation,
+  allowed-value conflicts and metric binding against its bundled Context — with no server,
+  database or LLM. Tool names must be unique across the bundle. Tools of a Context with errors
+  are not checked. Exit 0 without errors (warnings allowed unless `--strict`), 1 with
+  findings, 2 for unreadable bundles. Findings print as `severity: path: code: message`.
+- `sidewit export <bundle> --api-url URL [--context NAME ...]` writes the server's Contexts
+  and Tools through the public API (`SIDEWIT_API_KEY` or `--api-key`). Rewriting an existing
+  bundle updates its Context and Tool files in place and removes the files of Tools that no
+  longer exist; a full export (no `--context`) also removes Contexts that no longer exist,
+  while a partial export leaves other Contexts alone. Other files are left alone, new
+  Contexts never reuse an existing directory, and a bundle with an unreadable `context.yaml`
+  is not written to.
+- `sidewit import <bundle> --api-url URL [--context NAME ...] [--dry-run] [--prune]` first
+  validates the bundle offline (any error stops it before a request), then checks for
+  conflicts before any write: a Tool name owned by another Context, or a changed
+  `metric_binding` (which cannot change in place). It then creates or updates each Context
+  (`expected_version` from the current read), re-reads that Context's Tools, and creates,
+  updates (`expected_version`), enables or disables Tools to match. Tools of a bundled
+  Context missing from the bundle are deleted only with `--prune`; Contexts missing from the
+  bundle are never changed. Each action prints as it is applied; `--dry-run` prints the same
+  actions without writing. An API error stops the import and names the request; the actions
+  printed before it stay applied. Exit 0 on success, 1
+  for findings, conflicts or API errors, 2 for usage, connection or file errors.
+
+Import uses the same validation as the UI and API, so a bundle that passes `validate`
+normally imports; the server still decides (for example after a concurrent change, which
+returns `version_conflict`).
+

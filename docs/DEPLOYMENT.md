@@ -197,7 +197,7 @@ executing.
 
 Set `SIDEWIT_DATA_PATH=/srv/sidewit-data` in your private Compose environment for the
 following example, or substitute the actual host directory. The default is `./data`.
-The Compose file builds the images locally; no published `sidewit-api` image is required.
+This works the same with locally built and published images.
 
 Back up by copying the data directory. For a consistent copy, stop the API first:
 
@@ -215,6 +215,11 @@ Tool after recovery; a successful archive extraction alone is not an application
 
 To edit files by hand, stop the API first: a running instance does not reload files and may
 overwrite them.
+
+A [config bundle](SPEC.md#12-config-bundles) (`sidewit export`) complements, but does not
+replace, a backup: it keeps Contexts and Tools by name for review and for moving them to
+another server, without IDs, versions, timestamps or Generation provenance. Import into
+another environment with `sidewit import --dry-run` first.
 
 ## Write failures
 
