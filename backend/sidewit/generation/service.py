@@ -33,7 +33,11 @@ from sidewit.generation.tool_plan import (
 from sidewit.generation.tool_plan import (
     PROMPT_VERSION as PLAN_PROMPT_VERSION,
 )
-from sidewit.generation.tool_selection import ToolSelectionError, unchanged_tool
+from sidewit.generation.tool_selection import (
+    ToolSelectionError,
+    shortlist_tools,
+    unchanged_tool,
+)
 from sidewit.observability import annotate
 from sidewit.security import redact
 from sidewit.store import ContextRecord, Store
@@ -92,6 +96,11 @@ async def generate(
         if not request.options.any()
         else []
     )
+    if candidates:
+        # Large catalogs are shortlisted by relevance; Tools left out cannot be selected.
+        enabled = len(candidates)
+        candidates = shortlist_tools(candidates, context, request)
+        record.tool_catalog = {"total": enabled, "included": [t.name for t in candidates]}
     if candidates:
         tool_prompt = plan_prompt(candidates, context, request)
         record.prompt_version = PLAN_PROMPT_VERSION

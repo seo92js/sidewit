@@ -46,6 +46,12 @@ Initial release candidate.
 
 ### Fixes
 
+- A Context whose saved Tool catalog exceeds 100,000 characters no longer fails every Generate
+  with `422 tool_catalog_too_large`. The planner receives the Tools most relevant to the
+  request (deterministic BM25 over words and character bigrams, no LLM call), each in full;
+  smaller catalogs are sent unchanged. Generation details add `tool_catalog` (enabled count
+  and the Tools sent). The `tool_catalog_too_large` error code is removed.
+
 - Questions no saved Tool covers no longer fail intermittently with `422 invalid_tool_plan`
   when the model chooses the generation route but restates the question in
   `generated_tasks`. Those tasks are ignored on that route and the original question is
