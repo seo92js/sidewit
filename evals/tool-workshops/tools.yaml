@@ -1,0 +1,67 @@
+# Saved Tools the runner registers in this suite's Context before the cases run. The Context
+# then holds exactly these Tools; they cover required, optional, defaulted, array and period
+# inputs over the same synthetic data as execution-workshops.
+tools:
+  - name: member_count_by_city
+    description: 특정 도시에 사는 회원 수를 회원 상태와 관계없이 셉니다.
+    input_schema:
+      type: object
+      properties:
+        city: {type: string, description: 회원 도시 (예 서울)}
+      required: [city]
+      additionalProperties: false
+    statement: SELECT COUNT(*) AS member_count FROM members WHERE city = :city
+
+  - name: paid_revenue
+    description: 결제 완료(PAID) 예약의 매출 합계입니다. 도시를 주면 그 도시 회원의 매출만 합칩니다.
+    input_schema:
+      type: object
+      properties:
+        city: {type: string, description: 회원 도시. 생략하면 전체 매출}
+      required: []
+      additionalProperties: false
+    statement: >-
+      SELECT SUM(b.price) AS revenue FROM bookings b JOIN members m ON m.id = b.member_id
+      WHERE b.state = 'PAID' AND (CAST(:city AS text) IS NULL OR m.city = :city)
+
+  - name: workshop_titles_by_categories
+    description: 하나 이상의 카테고리에 속한 워크숍 제목 목록입니다.
+    input_schema:
+      type: object
+      properties:
+        categories:
+          type: array
+          items: {type: string, enum: [coding, art, music]}
+          minItems: 1
+          maxItems: 3
+          description: 워크숍 카테고리 목록
+      required: [categories]
+      additionalProperties: false
+    statement: SELECT title FROM workshops WHERE category = ANY(:categories)
+
+  - name: booking_count_by_state
+    description: 예약 상태별 예약 건수입니다. 상태를 정하지 않으면 결제 완료(PAID) 예약을 셉니다.
+    input_schema:
+      type: object
+      properties:
+        state:
+          type: string
+          enum: [PAID, PENDING, CANCELLED]
+          default: PAID
+          description: 예약 상태
+      required: []
+      additionalProperties: false
+    statement: SELECT COUNT(*) AS booking_count FROM bookings WHERE state = :state
+
+  - name: joined_member_count
+    description: 기간 안에 가입한 회원 수입니다.
+    input_schema:
+      type: object
+      properties:
+        start_at: {type: string, format: date-time, description: 기간 시작 (포함)}
+        end_at: {type: string, format: date-time, description: 기간 끝 (제외)}
+      required: [start_at, end_at]
+      additionalProperties: false
+    statement: >-
+      SELECT COUNT(*) AS member_count FROM members
+      WHERE joined_at >= :start_at AND joined_at < :end_at

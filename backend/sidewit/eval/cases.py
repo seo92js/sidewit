@@ -1,4 +1,5 @@
-"""Golden suite format (SPEC §9): `context.json` + `cases.yaml` in one directory."""
+"""Golden suite format (SPEC §9): `context.json` + `cases.yaml` in one directory, plus an
+optional `tools.yaml` with the saved Tools the suite's Context must hold."""
 
 import json
 from pathlib import Path
@@ -10,7 +11,9 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 
 from sidewit.domain.context import ContextDefinition, definition_issues, generation_issues
 from sidewit.domain.dialect import Dialect
-from sidewit.domain.params import ParamType
+from sidewit.domain.params import InputType
+from sidewit.domain.tool import TOOL_NAME_PATTERN
+from sidewit.validation.input_schema import ArgumentSource, input_schema_issues
 
 Op = Literal["=", "!=", ">", ">=", "<", "<=", "in", "not in"]
 Construct = Literal["select_star", "relative_time_function"]
@@ -53,7 +56,7 @@ class ConstraintExpectation(_Strict):
 
 class ParameterExpectation(_Strict):
     value: Any
-    type: ParamType | None = None
+    type: InputType | None = None
 
 
 class AggregateExpectation(_Strict):
@@ -74,6 +77,20 @@ class OperationExpectations(_Strict):
     forbidden_parameter_values: list[Any] = []  # e.g. Business Rule constants
     forbidden_literals: list[str] = []  # e.g. user values that must be parameters
     forbidden_constructs: list[Construct] = []
+    # Provenance of the operation. `tool` names the saved Tool it must reuse; for such a
+    # step, constraints see the Tool's SQL (an optional input's condition sits in a null
+    # guard), so check its values with `parameters` and `argument_sources`.
+    origin: Literal["tool", "generated_sql", "metric"] | None = None
+    tool: str | None = None
+    argument_sources: dict[str, ArgumentSource] = {}
+
+    @model_validator(mode="after")
+    def validate_origin(self):
+        if self.tool is not None and self.origin not in (None, "tool"):
+            raise ValueError("tool requires origin tool.")
+        if self.argument_sources and self.tool is None:
+            raise ValueError("argument_sources requires tool.")
+        return self
 
 
 class Expectations(OperationExpectations):
@@ -96,8 +113,9 @@ class ReferenceAnswer(_Strict):
     execution evaluation compares its result rows with the generated operation."""
 
     statement: str
+    # null binds an omitted optional input; arrays bind `type[]` inputs.
     parameters: dict[str, Any] = {}
-    parameter_types: dict[str, ParamType] = {}
+    parameter_types: dict[str, InputType] = {}
     ordered: bool = False
 
 
@@ -108,6 +126,23 @@ class GoldenCase(_Strict):
     reference_time: AwareDatetime | None = None
     expect: Expectations
     reference: ReferenceAnswer | None = None
+    # One reference per expected step, in the same order (multi-operation plans only).
+    references: list[ReferenceAnswer] | None = Field(default=None, min_length=2, max_length=5)
+
+    @model_validator(mode="after")
+    def validate_references(self):
+        if self.references is None:
+            return self
+        if self.reference is not None:
+            raise ValueError("use reference or references, not both.")
+        if self.expect.steps is None or len(self.expect.steps) != len(self.references):
+            raise ValueError("references need one expect.steps entry each.")
+        return self
+
+    def reference_answers(self) -> list[ReferenceAnswer]:
+        if self.references is not None:
+            return self.references
+        return [self.reference] if self.reference is not None else []
 
 
 class SuiteContext(_Strict):
@@ -135,6 +170,25 @@ class SuiteContext(_Strict):
         return self
 
 
+class SuiteTool(_Strict):
+    """A saved Tool the suite registers (created, updated or enabled) before running."""
+
+    name: str = Field(pattern=TOOL_NAME_PATTERN)
+    description: str = Field(min_length=1)
+    input_schema: dict[str, Any]
+    statement: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_schema(self):
+        if issues := input_schema_issues(self.input_schema):
+            raise ValueError(f"{self.name}: " + "; ".join(issue.message for issue in issues))
+        return self
+
+
+class ToolsFile(_Strict):
+    tools: list[SuiteTool] = Field(min_length=1)
+
+
 class CasesFile(_Strict):
     reference_time: AwareDatetime
     cases: list[GoldenCase] = Field(min_length=1)
@@ -145,6 +199,8 @@ class Suite(BaseModel):
     context: SuiteContext
     reference_time: AwareDatetime
     cases: list[GoldenCase]
+    # None: the suite does not manage Tools. Otherwise the Context holds exactly these.
+    tools: list[SuiteTool] | None = None
 
 
 def load_suite(directory: str | Path) -> Suite:
@@ -155,9 +211,25 @@ def load_suite(directory: str | Path) -> Suite:
     duplicates = sorted({i for i in ids if ids.count(i) > 1})
     if duplicates:
         raise ValueError(f"Duplicate case ids: {', '.join(duplicates)}")
+    tools = None
+    if (path / "tools.yaml").exists():
+        tools = ToolsFile.model_validate(yaml.safe_load((path / "tools.yaml").read_text())).tools
+        names = [t.name for t in tools]
+        if repeated := sorted({n for n in names if names.count(n) > 1}):
+            raise ValueError(f"Duplicate tool names: {', '.join(repeated)}")
+    known = {t.name for t in tools or []}
+    expected_tools = {
+        step.tool
+        for case in cases.cases
+        for step in (case.expect.steps or [case.expect])
+        if step.tool is not None
+    }
+    if unknown_tools := sorted(expected_tools - known):
+        raise ValueError(f"Cases expect tools missing from tools.yaml: {', '.join(unknown_tools)}")
     return Suite(
         name=path.name,
         context=context,
         reference_time=cases.reference_time,
         cases=cases.cases,
+        tools=tools,
     )

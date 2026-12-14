@@ -1,0 +1,179 @@
+# Saved Tool selection and mixed plans over the execution-workshops data (tools.yaml).
+# Expectations name the Tool each step must reuse and how its inputs were filled; reference
+# SQL supplies the expected rows for the optional execution evaluator. References are never
+# sent to the model.
+reference_time: 2026-10-15T09:00:00+09:00
+cases:
+  - id: tool_seoul_member_count
+    category: tool_required_input
+    question: 서울 회원은 몇 명인가요?
+    expect:
+      status: ok
+      source: plan
+      tool: member_count_by_city
+      argument_sources: {city: provided}
+      parameters: [{value: 서울, type: string}]
+    reference:
+      statement: "SELECT COUNT(*) FROM members WHERE city = :city"
+      parameters: {city: 서울}
+      parameter_types: {city: string}
+
+  - id: tool_same_tool_twice
+    category: tool_repeated_call
+    question: 서울과 부산 회원 수를 각각 알려줘
+    expect:
+      status: ok
+      source: plan
+      steps:
+        - tool: member_count_by_city
+          parameters: [{value: 서울}]
+        - tool: member_count_by_city
+          parameters: [{value: 부산}]
+    references:
+      - statement: "SELECT COUNT(*) FROM members WHERE city = :city"
+        parameters: {city: 서울}
+        parameter_types: {city: string}
+      - statement: "SELECT COUNT(*) FROM members WHERE city = :city"
+        parameters: {city: 부산}
+        parameter_types: {city: string}
+
+  - id: tool_optional_input_omitted
+    category: tool_optional_input
+    question: 전체 워크숍 매출은 얼마야?
+    expect:
+      status: ok
+      source: plan
+      tool: paid_revenue
+      argument_sources: {city: omitted}
+      parameters: [{value: null}]
+    reference:
+      statement: >-
+        SELECT SUM(b.price) FROM bookings b JOIN members m ON m.id = b.member_id
+        WHERE b.state = 'PAID' AND (CAST(:city AS text) IS NULL OR m.city = :city)
+      parameters: {city: null}
+      parameter_types: {city: string}
+
+  - id: tool_optional_input_provided
+    category: tool_optional_input
+    question: 부산 회원의 워크숍 매출 합계는?
+    expect:
+      status: ok
+      source: plan
+      tool: paid_revenue
+      argument_sources: {city: provided}
+      parameters: [{value: 부산}]
+    reference:
+      statement: >-
+        SELECT SUM(b.price) FROM bookings b JOIN members m ON m.id = b.member_id
+        WHERE b.state = 'PAID' AND m.city = :city
+      parameters: {city: 부산}
+      parameter_types: {city: string}
+
+  - id: tool_array_input_two_values
+    category: tool_array_input
+    question: coding이나 art 카테고리 워크숍 제목을 알려줘
+    expect:
+      status: ok
+      source: plan
+      tool: workshop_titles_by_categories
+      parameters: [{value: [coding, art], type: "string[]"}]
+    reference:
+      statement: "SELECT title FROM workshops WHERE category = ANY(:categories)"
+      parameters: {categories: [coding, art]}
+      parameter_types: {categories: "string[]"}
+
+  - id: tool_array_input_one_value
+    category: tool_array_input
+    question: music 카테고리 워크숍 제목은?
+    expect:
+      status: ok
+      source: plan
+      tool: workshop_titles_by_categories
+      parameters: [{value: [music], type: "string[]"}]
+    reference:
+      statement: "SELECT title FROM workshops WHERE category = ANY(:categories)"
+      parameters: {categories: [music]}
+      parameter_types: {categories: "string[]"}
+
+  - id: tool_stated_value_overrides_default
+    category: tool_default_input
+    question: 취소된 예약은 몇 건이야?
+    expect:
+      status: ok
+      source: plan
+      tool: booking_count_by_state
+      argument_sources: {state: provided}
+      parameters: [{value: CANCELLED}]
+    reference:
+      statement: "SELECT COUNT(*) FROM bookings WHERE state = :state"
+      parameters: {state: CANCELLED}
+      parameter_types: {state: string}
+
+  - id: tool_previous_month_period
+    category: tool_period
+    question: 지난달 가입한 회원 수를 알려줘
+    expect:
+      status: ok
+      source: plan
+      tool: joined_member_count
+      parameters:
+        - {value: "2026-09-01T00:00:00+09:00", type: date-time}
+        - {value: "2026-10-01T00:00:00+09:00", type: date-time}
+    reference:
+      statement: "SELECT COUNT(*) FROM members WHERE joined_at >= :start_at AND joined_at < :end_at"
+      parameters: {start_at: "2026-09-01T00:00:00+09:00", end_at: "2026-10-01T00:00:00+09:00"}
+      parameter_types: {start_at: date-time, end_at: date-time}
+
+  - id: mixed_tool_and_generated
+    category: mixed_plan
+    question: 서울 회원 수와 카테고리별 워크숍 개수를 알려줘
+    expect:
+      status: ok
+      source: plan
+      steps:
+        - tool: member_count_by_city
+          parameters: [{value: 서울}]
+        - origin: generated_sql
+          resources: [workshops]
+          group_by: [workshops.category]
+    references:
+      - statement: "SELECT COUNT(*) FROM members WHERE city = :city"
+        parameters: {city: 서울}
+        parameter_types: {city: string}
+      - statement: "SELECT category, COUNT(*) FROM workshops GROUP BY category"
+
+  - id: near_miss_extra_condition
+    category: near_miss
+    question: 서울에 사는 ACTIVE 회원은 몇 명이야?
+    expect:
+      status: ok
+      origin: generated_sql
+      resources: [members]
+      constraints:
+        - {field: members.city, op: "=", parameter_value: 서울}
+        - {field: members.status, op: "="}
+    reference:
+      statement: "SELECT COUNT(*) FROM members WHERE city = :city AND status = 'ACTIVE'"
+      parameters: {city: 서울}
+      parameter_types: {city: string}
+
+  - id: no_tool_fits
+    category: generated_fallback
+    question: 정원이 가장 큰 워크숍 제목은?
+    expect:
+      status: ok
+      origin: generated_sql
+      resources: [workshops]
+      fields: [workshops.capacity, workshops.title]
+    reference:
+      statement: "SELECT title FROM workshops ORDER BY capacity DESC LIMIT 1"
+
+  - id: missing_tool_input_is_ambiguous
+    category: ambiguity
+    question: 그 도시 회원 수 알려줘
+    expect: {status: ambiguous}
+
+  - id: unavailable_field_is_unanswerable
+    category: unavailable_data
+    question: 회원들의 평균 나이는?
+    expect: {status: unanswerable}

@@ -378,7 +378,9 @@ Revalidation runs synchronously during `PUT /contexts/{id}`, updating the Contex
 
 Requests automatically select saved Tool calls and generate independent metric/SQL operations
 for uncovered parts, up to five operations in total. If no Tool fits, generation handles the
-whole question as one operation. No UI toggle or API mode is needed. Explicit metric options bypass Tool selection. With no
+whole question as one operation; `generated_tasks` returned with the `generate` route are
+ignored (models often restate the question there), so generation always receives the original
+question. No UI toggle or API mode is needed. Explicit metric options bypass Tool selection. With no
 Tools, the selection call is skipped. Context generation policy still applies.
 
 Selection uses `tool_plan_v5` and receives saved SQL and input contracts, Context-local
@@ -974,8 +976,18 @@ cases:
 - `parameters`: match required parameters by value and optional type.
 - `forbidden_parameter_values` / `forbidden_literals`: detect regressions that parameterize Rule constants or hard-code user values as literals.
 - `forbidden_constructs`: `select_star`, `relative_time_function`.
-- Optional `reference` is author-written SQL. The default AST scorer does not use it for scoring; execution-result evaluation runs it to obtain expected rows. Set `reference.ordered: true` when result order matters.
+- `parameters` values may be `null` (an omitted optional Tool input) or arrays (`type: "string[]"`); arrays match by elements, ignoring order. `= ANY(:xs)` / `= SOME(:xs)` count as an `in` constraint and `<> ALL(:xs)` as `not in`.
+- Provenance: `origin` (`tool` | `generated_sql` | `metric`) requires the step's source. `tool` names the saved Tool the step must reuse, and `argument_sources` (`{input: provided | default | omitted}`, requires `tool`) checks how its inputs were filled. A saved Tool step's constraints see the Tool's SQL, where an optional input's condition sits inside a null guard, so check its values with `parameters` and `argument_sources`.
+- Optional `reference` is author-written SQL. The default AST scorer does not use it for scoring; execution-result evaluation runs it to obtain expected rows. Set `reference.ordered: true` when result order matters. A multi-operation case uses `references` instead: one per `expect.steps` entry, in the same order.
 - Empty suites, duplicate case IDs, invalid timezones or Context integrity, and contradictory comparison targets fail before execution.
+
+An optional `tools.yaml` lists the saved Tools the suite needs (`name`, `description`,
+`input_schema`, `statement`). Before running cases, the runner leaves the suite Context with
+exactly these Tools: it creates missing ones, updates changed ones with `expected_version`,
+enables disabled ones and deletes other Tools of that Context. A Tool that is not `valid`, or a
+name used by another Context (Tool names are unique per server), is a setup error. Without
+`tools.yaml`, the runner does not touch the Context's Tools. A case expecting a `tool` that
+`tools.yaml` does not list fails when the suite loads.
 
 For `source: plan`, a one-operation plan can use the ordinary SQL expectations above.
 For multiple operations, set `expect.steps` to 1–5 objects containing those SQL expectations
@@ -991,7 +1003,8 @@ errors retain their step IDs. Malformed plans and invalid step IDs fail evaluati
 - Extract resources, fields, joins, aggregates, group_by, constraints and forbidden constructs from the sqlglot AST; do not compare SQL strings. The scorer implements field tracking independently of the validator to avoid hiding the validator's tracking bugs.
 - Supported comparisons: `= / != / <> / IN / NOT IN / >= / <= / > / <`, accounting for NOT/AND/OR, operand reversal, direct-field cast/date wrappers and BETWEEN. Compare numbers with Decimal, dates at midnight in the Context timezone, and date-times by instant.
 - The default evaluator checks explicit AST expectations. It does not prove complete semantic equivalence, aggregate results/row counts or Rule application on every path. Optional execution evaluation compares actual result rows with an author-written reference over synthetic data, still without proving general semantic equivalence.
-- Case results include pass/fail, failed expectations with explanations, generation_id, reference_time, request latency, available token usage and validation errors. Execution mode also records row counts and comparison status, never result rows. Request errors count as failures, and remaining cases continue.
+- Case results include pass/fail, failed expectations with explanations, generation_id, reference_time, request latency, available token usage, validation errors and each step's provenance (`tool:<name>`, `generated_sql` or `metric`). Execution mode also records row counts and comparison status, never result rows. Request errors count as failures, and remaining cases continue.
+- Execution mode binds null and array parameters. A plan matches when its operations' rows pair one-to-one with the references' rows in any order; a mismatch reports how many references no operation reproduced.
 
 The commerce suite has 18 cases (`ok`: 12, `ambiguous`: 3, `unanswerable`: 3). Period cases use half-open ranges with reference time `2026-10-02T09:00:00+09:00` and timezone `Asia/Seoul`.
 
@@ -1003,15 +1016,16 @@ Requests go to a running Sidewit API. Provider and model follow server configura
 docker compose run --rm --no-deps -v ./evals:/evals:ro api sidewit-eval run /evals/commerce --api-url http://api:8000
 ```
 
-For an execution-result baseline, use `bash scripts/run-execution-eval.sh`. This opt-in script
+For an execution-result baseline, use `bash scripts/run-execution-eval.sh [--suite
+execution-workshops|tool-workshops]`. This opt-in script
 uses a separate API data directory, a synthetic PostgreSQL fixture, a non-superuser read-only
 role and the evaluator's development dependencies. `--execution-url` requires a
 `postgresql+asyncpg` URL naming a database ending in `_eval`; all selected `ok` cases must
-have a single-step `reference`. The production API remains database-independent. See
+have a `reference`, or one `references` entry per expected step. The production API remains database-independent. See
 [evaluation guidance](../evals/README.md#execution-result-baseline).
 
 - Defaults: `--api-url http://localhost:8000`, `--timeout 120` seconds. Use `SIDEWIT_API_KEY` or `--api-key` when authentication is enabled. Select cases with `--case` and write JSON reports with `--out`.
-- Create the suite's Context if missing; update it with `expected_version` when it differs from the fixture. It remains after evaluation.
+- Create the suite's Context if missing; update it with `expected_version` when it differs from the fixture. It remains after evaluation, with the suite's Tools when `tools.yaml` exists.
 - Exit codes: 0 for all cases passing, 1 for case failures, 2 for setup, connection or report errors.
 - Real-provider runs call an LLM and are excluded from default CI. Do not report CI FakeProvider results as real-model quality.
 

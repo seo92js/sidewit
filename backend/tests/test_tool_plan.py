@@ -324,6 +324,31 @@ async def test_fallback_cannot_smuggle_partial_plan(client, context, fake, paylo
     assert len(provider.calls) == 1
 
 
+@pytest.mark.parametrize(
+    "tasks",
+    [["최근 30일 서울 결제 매출을 구하세요."], ["서울 매출만 구하세요.", "부산 매출"]],
+)
+async def test_fallback_ignores_restated_generated_tasks(client, context, fake, tasks):
+    """Models often restate the question under route generate; the worker still receives
+    the original question only, so a task cannot narrow or replace the request."""
+    await saved_tool(client, context)
+    selection = ToolPlanSelection.model_validate(
+        plan([], "generate").model_dump() | {"generated_tasks": tasks}
+    )
+    provider = fake(selection, ok())
+    response = await ask(client, context)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["source"] == "generated_sql"
+    assert len(body["operations"]) == 1
+    _, messages = provider.calls[1]
+    worker_input = "\n".join(str(m.content) for m in messages)
+    assert "최근 30일 서울 결제 매출" in worker_input
+    assert all(task not in worker_input for task in tasks)
+    record = await detail(client, body["generation_id"])
+    assert record["tool_selection"]["generated_tasks"] == tasks
+
+
 async def test_default_fallback_keeps_repair_budget(client, context, fake):
     await saved_tool(client, context)
     provider = fake(plan([], "generate"), ok("SELECT missing FROM customers", []), ok())

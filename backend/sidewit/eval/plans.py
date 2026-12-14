@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from sidewit.application.generate import GenerateOk
 from sidewit.eval.cases import Expectations, SuiteContext
 from sidewit.eval.scoring import Failure, score_operation
+from sidewit.generation.tool_plan import PlannedToolOperation
 
 
 def score_plan(
@@ -52,7 +53,15 @@ def score_plan(
     # one correct step from satisfying multiple expectations. At most 5! assignments.
     scores = [
         [
-            score_operation(rule, step.operation, context.definition, context.timezone, step.source)
+            score_operation(
+                rule,
+                step.operation,
+                context.definition,
+                context.timezone,
+                step.source,
+                step.selected_tool.name if isinstance(step, PlannedToolOperation) else None,
+                step.argument_sources if isinstance(step, PlannedToolOperation) else None,
+            )
             for step in plan.operations
         ]
         for rule in expected

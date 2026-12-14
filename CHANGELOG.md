@@ -35,7 +35,22 @@ Initial release candidate.
   generated SQL or metric result. Read operation, validation, metric_binding and tool_suggestion
   from each step instead of the top level. No legacy response mode is retained.
 
+### Evaluation
+
+- Golden suites can register saved Tools with an optional `tools.yaml`; the runner keeps the
+  suite Context's Tools exactly in sync. Step expectations add `tool`, `origin` and
+  `argument_sources`, and multi-operation cases can carry one `references` entry per step.
+- The execution evaluator binds null and array parameters and matches plan operations to
+  references in any order. `run-execution-eval.sh --suite tool-workshops` runs the new
+  13-case saved Tool selection suite over the execution-workshops data.
+
 ### Fixes
+
+- Questions no saved Tool covers no longer fail intermittently with `422 invalid_tool_plan`
+  when the model chooses the generation route but restates the question in
+  `generated_tasks`. Those tasks are ignored on that route and the original question is
+  generated; calls, reasons or clarifications there are still rejected. With `gpt-6-luna`
+  this affected 5 of 10 repeated runs of two tool-workshops cases.
 
 - Generation prompts `generate_v11` and `hybrid_v6` cut needless clarification questions from
   smaller models: an example where a described date settles the period, `unanswerable` limited

@@ -100,11 +100,11 @@ async def test_execution_comparison_preserves_duplicates_and_optional_order(exec
             ]
         )
         reversed_rows = _operation("SELECT value FROM items ORDER BY value DESC")
-        assert (await evaluator.compare("unordered", reversed_rows)).matched
+        assert (await evaluator.compare("unordered", [reversed_rows])).matched
         assert not (
-            await evaluator.compare("unordered", _operation("SELECT DISTINCT value FROM items"))
+            await evaluator.compare("unordered", [_operation("SELECT DISTINCT value FROM items")])
         ).matched
-        assert not (await evaluator.compare("ordered", reversed_rows)).matched
+        assert not (await evaluator.compare("ordered", [reversed_rows])).matched
 
 
 async def test_execution_uses_typed_parameters_and_blocks_writes(execution_url):
@@ -125,14 +125,16 @@ async def test_execution_uses_typed_parameters_and_blocks_writes(execution_url):
         await evaluator.prepare([case])
         same = await evaluator.compare(
             "since",
-            _operation(
-                "SELECT COUNT(*) FROM items WHERE happened_at >= :when",
-                {"when": "2026-10-02T00:00:00+09:00"},
-                {"when": "date-time"},
-            ),
+            [
+                _operation(
+                    "SELECT COUNT(*) FROM items WHERE happened_at >= :when",
+                    {"when": "2026-10-02T00:00:00+09:00"},
+                    {"when": "date-time"},
+                )
+            ],
         )
         assert same.matched and same.expected_row_count == same.actual_row_count == 1
-        write = await evaluator.compare("since", _operation("DELETE FROM items RETURNING value"))
+        write = await evaluator.compare("since", [_operation("DELETE FROM items RETURNING value")])
         assert not write.matched and write.error is not None
         assert write.error.startswith("Generated SQL failed (")
         assert "DELETE" not in write.error
@@ -141,7 +143,7 @@ async def test_execution_uses_typed_parameters_and_blocks_writes(execution_url):
 async def test_execution_limits_rows(execution_url):
     async with PostgresExecutionEvaluator(execution_url) as evaluator:
         await evaluator.prepare([_case("small", "SELECT value FROM items")])
-        result = await evaluator.compare("small", _operation("SELECT generate_series(1, 1001)"))
+        result = await evaluator.compare("small", [_operation("SELECT generate_series(1, 1001)")])
         assert result.error == "Generated SQL failed (_TooManyRows)."
 
 
@@ -157,6 +159,85 @@ async def test_execution_rejects_superuser_and_non_eval_database(database_url, e
     with pytest.raises(EvalSetupError, match="must not be a superuser"):
         async with PostgresExecutionEvaluator(superuser_url):
             pass
+
+
+def test_convert_binds_null_and_arrays_element_wise():
+    assert _convert(None, "date-time") is None
+    assert _convert(["2026-10-01T15:00:00Z"], "date-time[]") == [
+        datetime(2026, 10, 1, 15, tzinfo=UTC)
+    ]
+    with pytest.raises(ValueError, match="must be a list"):
+        _convert("coding", "string[]")
+
+
+async def test_execution_binds_omitted_optional_inputs_and_arrays(execution_url):
+    case = GoldenCase.model_validate(
+        {
+            "id": "optional",
+            "question": "fixture",
+            "category": "execution",
+            "expect": {"status": "ok"},
+            "reference": {
+                "statement": (
+                    "SELECT value FROM items WHERE (CAST(:v AS integer) IS NULL OR value = :v)"
+                ),
+                "parameters": {"v": None},
+                "parameter_types": {"v": "integer"},
+            },
+        }
+    )
+    async with PostgresExecutionEvaluator(execution_url) as evaluator:
+        await evaluator.prepare([case])
+        both = _operation(
+            "SELECT value FROM items WHERE value = ANY(:vs)", {"vs": [1, 2]}, {"vs": "integer[]"}
+        )
+        assert (await evaluator.compare("optional", [both])).matched
+        one = _operation(
+            "SELECT value FROM items WHERE value = ANY(:vs)", {"vs": [1]}, {"vs": "integer[]"}
+        )
+        assert not (await evaluator.compare("optional", [one])).matched
+
+
+async def test_execution_pairs_plan_operations_with_references_in_any_order(execution_url):
+    case = GoldenCase.model_validate(
+        {
+            "id": "plan",
+            "question": "fixture",
+            "category": "execution",
+            "expect": {"status": "ok", "source": "plan", "steps": [{}, {}]},
+            "references": [
+                {"statement": "SELECT value FROM items WHERE value = 1"},
+                {"statement": "SELECT COUNT(*) FROM items"},
+            ],
+        }
+    )
+    count = _operation("SELECT COUNT(*) FROM items")
+    ones = _operation("SELECT value FROM items WHERE value = :v", {"v": 1}, {"v": "integer"})
+    twos = _operation("SELECT value FROM items WHERE value = 2")
+    async with PostgresExecutionEvaluator(execution_url) as evaluator:
+        await evaluator.prepare([case])
+        result = await evaluator.compare("plan", [count, ones])
+        assert result.matched and result.unmatched_operations == 0
+        assert (result.expected_row_count, result.actual_row_count) == (3, 3)
+        wrong = await evaluator.compare("plan", [count, twos])
+        assert not wrong.matched and wrong.unmatched_operations == 1
+        short = await evaluator.compare("plan", [count])
+        assert short.error == "Expected 2 operations, got 1."
+
+
+async def test_execution_requires_a_reference_per_step(execution_url):
+    case = GoldenCase.model_validate(
+        {
+            "id": "plan",
+            "question": "fixture",
+            "category": "execution",
+            "expect": {"status": "ok", "source": "plan", "steps": [{}, {}]},
+            "reference": {"statement": "SELECT 1"},
+        }
+    )
+    async with PostgresExecutionEvaluator(execution_url) as evaluator:
+        with pytest.raises(EvalSetupError, match="one reference per expected step"):
+            await evaluator.prepare([case])
 
 
 def test_execution_suite_has_new_cases_and_references():

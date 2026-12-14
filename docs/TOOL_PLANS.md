@@ -5,7 +5,8 @@ SQL, or SQL compiled from registered metrics. Sidewit never executes SQL or comb
 
 Generate automatically reuses saved Tools for the parts they cover. The existing metric/SQL
 planners generate operations for any remaining parts, subject to Context policy. If no saved
-Tool fits, generation handles the whole question as a single operation. No UI toggle or API
+Tool fits, generation handles the whole question as a single operation; subquestions the model
+writes on that route are ignored, so the original question is always what is generated. No UI toggle or API
 mode is required. Steps that consume another step's result are not supported.
 
 There is one automatic selection flow; the Generate API has no mode option.

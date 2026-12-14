@@ -102,13 +102,16 @@ def render(report: SuiteReport) -> str:
     lines = [
         f"suite {report.suite} · context v{report.context_version} · "
         f"provider {report.provider} · model {report.model} · prompt {report.prompt_version}"
-        + (" · execution rows checked" if report.execution_enabled else ""),
+        + (" · execution rows checked" if report.execution_enabled else "")
+        + (f" · {len(report.tools)} saved tools" if report.tools is not None else ""),
         "",
     ]
     width = max((len(c.id) for c in report.cases), default=10)
     for case in report.cases:
         mark = "PASS" if case.passed else "FAIL"
         actual = case.actual_status + (f"/{case.actual_source}" if case.actual_source else "")
+        if case.actual_source == "plan" and case.actual_steps:
+            actual += f"[{', '.join(case.actual_steps)}]"
         status = actual if case.passed else f"{actual} (expected {case.expected_status})"
         actual_rows = case.execution.actual_row_count if case.execution else None
         rows = f"  rows={actual_rows}" if actual_rows is not None else ""

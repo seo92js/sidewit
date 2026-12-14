@@ -174,12 +174,10 @@ async def generate(
                     record.status, outcome = "ok", "ok"
                 handled = True
             elif selection.route == "generate":
-                if (
-                    selection.calls
-                    or selection.generated_tasks
-                    or selection.clarifications
-                    or selection.reason is not None
-                ):
+                # The worker answers the original question, so generated_tasks are ignored
+                # here: models often restate the whole question in them. Nothing a task says
+                # can narrow or replace the request on this route.
+                if selection.calls or selection.clarifications or selection.reason is not None:
                     raise ToolSelectionError(
                         422, "invalid_tool_plan", "Inconsistent generation fallback response."
                     )

@@ -1,5 +1,6 @@
 """Deterministic scoring of one generation against a golden case. No LLM, no SQL strings."""
 
+from dataclasses import replace
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -30,22 +31,31 @@ def score_operation(
     context: ContextDefinition,
     timezone: str,
     source: str | None = None,
+    tool: str | None = None,
+    argument_sources: dict[str, str] | None = None,
 ) -> list[Failure]:
     """Failures of an `ok` operation against `expect` (empty list: the case passes).
     `source` is the API's provenance: SQL compiled from a metric contract is re-checked with
-    the policy Generate used for it."""
+    the policy Generate used for it. `tool` and `argument_sources` describe a saved Tool step."""
+    if source == "tool":
+        # An omitted optional input binds null; its uses must sit inside a null guard.
+        nullable = frozenset(n for n, v in operation.parameters.items() if v is None)
+        policy = replace(DEFAULT_POLICY, nullable_parameters=nullable)
+    else:
+        policy = {"metric": CONTRACT_POLICY}.get(source or "", GENERATE_POLICY)
     validation = validate_sql_operation(
         operation.statement,
         operation.dialect,
         context,
         operation.parameter_types,
         operation.parameters,
-        {"metric": CONTRACT_POLICY, "tool": DEFAULT_POLICY}.get(source, GENERATE_POLICY),
+        policy,
     )
     failures = [
         Failure(expectation="validity", detail=f"{error.code}: {error.message}")
         for error in validation.errors
     ]
+    failures += _provenance_failures(expect, source, tool, argument_sources or {})
     try:
         facts = analyze(operation.statement, operation.dialect, context)
     except AnalysisError as e:
@@ -96,7 +106,12 @@ def score_operation(
             typed = f" ({param.type})" if param.type else ""
             fail("parameters", f"no parameter with value {param.value!r}{typed}")
     for forbidden in expect.forbidden_parameter_values:
-        names = [n for n, v in values.items() if _same(forbidden, v, tz)]
+        names = [
+            n
+            for n, v in values.items()
+            if _same(forbidden, v, tz)
+            or (isinstance(v, list) and any(_same(forbidden, item, tz) for item in v))
+        ]
         if names:
             fail(
                 "forbidden_parameter_values",
@@ -108,6 +123,33 @@ def score_operation(
     for construct in expect.forbidden_constructs:
         if construct in facts.constructs:
             fail("forbidden_constructs", f"{construct} is not allowed")
+    return failures
+
+
+def _provenance_failures(
+    expect: OperationExpectations,
+    source: str | None,
+    tool: str | None,
+    argument_sources: dict[str, str],
+) -> list[Failure]:
+    failures = []
+    if expect.origin is not None and source != expect.origin:
+        failures.append(
+            Failure(expectation="origin", detail=f"expected {expect.origin}, got {source}")
+        )
+    if expect.tool is not None and (source != "tool" or tool != expect.tool):
+        actual = f"saved Tool {tool}" if source == "tool" else source
+        failures.append(Failure(expectation="tool", detail=f"expected {expect.tool}, got {actual}"))
+    elif expect.tool is not None:
+        for name, expected in expect.argument_sources.items():
+            actual = argument_sources.get(name)
+            if actual != expected:
+                failures.append(
+                    Failure(
+                        expectation="argument_sources",
+                        detail=f"{name}: expected {expected}, got {actual}",
+                    )
+                )
     return failures
 
 
@@ -153,6 +195,19 @@ def _same(expected: Any, actual: Any, tz: ZoneInfo) -> bool:
         return type(expected) is type(actual) and expected == actual
     if expected is None or actual is None:
         return expected is actual
+    if isinstance(expected, list) or isinstance(actual, list):
+        # Array inputs: the same elements in any order.
+        if not (isinstance(expected, list) and isinstance(actual, list)):
+            return False
+        if len(expected) != len(actual):
+            return False
+        remaining = list(actual)
+        for item in expected:
+            match = next((i for i, other in enumerate(remaining) if _same(item, other, tz)), None)
+            if match is None:
+                return False
+            remaining.pop(match)
+        return True
     expected_instant, actual_instant = _instant(expected, tz), _instant(actual, tz)
     if expected_instant is not None or actual_instant is not None:
         return expected_instant == actual_instant
