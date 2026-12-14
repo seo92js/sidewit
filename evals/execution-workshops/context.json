@@ -20,7 +20,7 @@
         "description": "Scheduled workshops. Capacity is the maximum number of attendees.",
         "fields": [
           { "name": "id", "type": "bigint", "primary_key": true, "nullable": false },
-          { "name": "title", "type": "text", "nullable": false },
+          { "name": "title", "type": "text", "nullable": false, "known_values": ["AI 입문", "도예", "재즈", "파이썬 심화", "수채화", "기타", "데이터 분석", "사진"] },
           { "name": "category", "type": "text", "nullable": false, "allowed_values": ["coding", "art", "music"] },
           { "name": "capacity", "type": "integer", "nullable": false },
           { "name": "starts_at", "type": "timestamptz", "nullable": false }

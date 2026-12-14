@@ -91,6 +91,15 @@ matching bookings. This is a semantic value-extraction failure, not a database o
 error. The run reported 57,742 input and 6,030 output tokens; summed Generate request latency
 was 94.4 seconds. Results can vary across model calls. The local JSON report is ignored by Git.
 
+### Known values (2026-12-14 KST)
+
+The workshops Context now lists the eight workshop titles as `workshops.title` `known_values`
+(no alias). On `main` without them, `intro_paid_booking_count` (`AI 입문 워크숍의 PAID 예약
+건수는?`) failed **5/5**: the model bound `AI 입문 워크숍` instead of the stored `AI 입문`.
+With the titles listed it passed **5/5**, and a full execution-workshops run passed **24/24**
+with row checks (70,708 input and 5,823 output tokens). One model on exposed cases; the
+titles were added because the Context author would know them, not tuned per question.
+
 ## Suites with saved Tools
 
 A suite may add `tools.yaml`. Before the cases run, the runner leaves the suite Context with

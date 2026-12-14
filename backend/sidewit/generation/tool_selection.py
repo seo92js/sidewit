@@ -30,6 +30,7 @@ from sidewit.tools.service import (
 )
 from sidewit.validation.input_schema import parameter_types, required_inputs
 from sidewit.validation.periods import period_inputs
+from sidewit.validation.value_aliases import apply_value_aliases, with_warnings
 
 # Characters of catalog JSON sent to the planner; larger catalogs are shortlisted.
 MAX_CATALOG_CHARS = 100_000
@@ -198,6 +199,14 @@ def invoke_selection(
             {"tool": current.name, "errors": [issue.model_dump() for issue in periods.errors]},
         )
     arguments.update(periods.values)
+    # Values the model wrote take the Context's stored spelling (direct invoke does not).
+    arguments, alias_warnings = apply_value_aliases(
+        current.operation["statement"],
+        context.dialect,
+        store.definition(context),
+        types,
+        arguments,
+    )
     try:
         invocation = invoke(
             store, current, context, arguments, period_parameters=periods.parameters
@@ -221,4 +230,8 @@ def invoke_selection(
             "Selected Tool arguments do not satisfy its contract.",
             {"tool": current.name, "errors": [issue.model_dump() for issue in exc.errors]},
         ) from exc
+    if alias_warnings:
+        invocation = invocation._replace(
+            validation=with_warnings(invocation.validation, alias_warnings)
+        )
     return invocation, current

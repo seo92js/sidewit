@@ -2,6 +2,7 @@ import { Plus, Trash2 } from "lucide-react";
 import type { ContextDefinition, ContextField, Resource } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { AliasListInput } from "@/components/app/AliasListInput";
 import { ValueListInput } from "@/components/app/ValueListInput";
 import { Input } from "@/components/ui/input";
 import {
@@ -34,6 +35,13 @@ export function SchemaEditor({
         every value the field holds, spelled as stored. DDL import fills them from ENUM types and{" "}
         <code>CHECK (col IN (...))</code>. Generated SQL and Tool inputs must then use one of them
         exactly. Leave numbers, dates, ids and free text empty.
+      </p>
+      <p className="text-xs text-muted-foreground">
+        <strong>Known values</strong> are for text fields whose values are open-ended but often
+        named in questions (titles, cities): list common stored spellings so generated SQL uses
+        them; other values still work and only warn. <strong>Aliases</strong> map user wording to a
+        stored value (<code>AI 입문 워크숍 → AI 입문</code>, <code>취소 → CANCELLED</code>); values
+        Generate binds are replaced and reported as a warning.
       </p>
       {definition.resources.length === 0 && (
         <p className="text-sm text-muted-foreground">
@@ -131,6 +139,12 @@ function FieldsTable({
             >
               Allowed values (enum)
             </TableHead>
+            <TableHead
+              className="w-64"
+              title="Text fields only. Known values: common stored spellings (others may exist). Aliases: user wording → stored value, applied to values Generate binds."
+            >
+              Known values &amp; aliases
+            </TableHead>
             <TableHead className="w-8" />
           </TableRow>
         </TableHeader>
@@ -184,6 +198,29 @@ function FieldsTable({
                 />
               </TableCell>
               <TableCell>
+                {/* Text fields only; hints already present stay visible so they can be removed. */}
+                {(isTextField(field.type) ||
+                  !!field.known_values?.length ||
+                  Object.keys(field.value_aliases ?? {}).length > 0) && (
+                  <div className="space-y-2">
+                    {(!field.allowed_values?.length || !!field.known_values?.length) && (
+                      <ValueListInput
+                        label="Known value"
+                        type="string"
+                        values={field.known_values}
+                        onChange={(known) =>
+                          set(index, { ...field, known_values: known.map(String) })
+                        }
+                      />
+                    )}
+                    <AliasListInput
+                      aliases={field.value_aliases}
+                      onChange={(value_aliases) => set(index, { ...field, value_aliases })}
+                    />
+                  </div>
+                )}
+              </TableCell>
+              <TableCell>
                 <Button
                   variant="ghost"
                   size="icon-xs"
@@ -212,4 +249,9 @@ function FieldsTable({
       </Button>
     </div>
   );
+}
+
+/** Text-like types take known values and aliases (dates and times are not text). */
+function isTextField(type: string): boolean {
+  return fieldInputType(type) === "string" && !/^\s*(date|time)/i.test(type);
 }

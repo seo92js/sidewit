@@ -63,6 +63,7 @@ def render_context(definition: ContextDefinition) -> str:
             if field.allowed_values:
                 values = ", ".join(repr(v) for v in field.allowed_values)
                 line += f" Allowed values (exact): {values}."
+            line += value_hints(field)
             lines.append(line)
         undescribed_dates = [f.name for f in resource.fields if _period_candidate(f)]
         if len(undescribed_dates) > 1:
@@ -81,6 +82,18 @@ def render_context(definition: ContextDefinition) -> str:
     lines.append("## Business rules")
     lines.extend([_render_rule(r) for r in definition.rules] or ["(none)"])
     return "\n".join(lines)
+
+
+def value_hints(field: ContextField) -> str:
+    """Known values and aliases as facts on the field line (no template change)."""
+    text = ""
+    if field.known_values:
+        values = ", ".join(repr(v) for v in field.known_values)
+        text += f" Known stored values (exact spelling; others may exist): {values}."
+    if field.value_aliases:
+        pairs = ", ".join(f"{a!r} → {v!r}" for a, v in field.value_aliases.items())
+        text += f" User wording → stored value: {pairs}."
+    return text
 
 
 HYBRID_PROMPT_VERSION = "hybrid_v6"
