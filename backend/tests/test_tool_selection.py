@@ -250,17 +250,6 @@ async def test_selected_metric_tool_preserves_binding(client, metric_context, fa
     assert len(provider.calls) == 1
 
 
-async def test_catalog_over_limit_fails_before_llm_call(client, context, fake, monkeypatch):
-    await saved_tool(client, context)
-    monkeypatch.setattr("sidewit.generation.tool_selection.MAX_CATALOG_CHARS", 1)
-    provider = fake(ok())
-    response = await ask(client, context)
-    assert response.status_code == 422
-    assert response.json()["error"] == "tool_catalog_too_large"
-    assert not provider.calls
-    assert "generation_id" not in response.json()["details"]
-
-
 async def test_enum_violation_does_not_fall_back(client, context, fake):
     tool = await saved_tool(client, context)
     tool["input_schema"]["properties"]["region"]["enum"] = ["서울"]

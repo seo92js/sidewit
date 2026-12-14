@@ -10,6 +10,10 @@ writes on that route are ignored, so the original question is always what is gen
 mode is required. Steps that consume another step's result are not supported.
 
 There is one automatic selection flow; the Generate API has no mode option.
+Large catalogs are not rejected: when enabled Tools exceed the 100,000-character catalog
+budget, the planner sees the Tools most relevant to the question (deterministic lexical
+ranking, each with its full SQL). `GET /api/v1/generations/{id}` shows `tool_catalog` with the
+enabled count and the names that were sent, so a Tool that was left out is visible.
 Only enabled Tools enter the catalog. Disable a Tool without deleting its SQL using
 `PATCH /api/v1/tools/{tool_id}` with `{"expected_version": 1, "enabled": false}`.
 Direct invocation then returns `409 tool_disabled`. Re-enable with the latest version and

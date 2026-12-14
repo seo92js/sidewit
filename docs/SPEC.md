@@ -213,7 +213,7 @@ created_at
   provider/model, actual provider-call counts and reported token totals/completeness. History
   insertion does not emit a second Generation log. **Questions, SQL, parameters and raw
   exception text are never logged.** See [operational logging](OBSERVABILITY.md).
-- Questions, Context content and the same Context's saved Tool catalog are sent to the LLM Provider during generation. Sidewit does not control the provider's retention policy.
+- Questions, Context content and the same Context's saved Tool catalog (a relevance shortlist for large catalogs, §5.3) are sent to the LLM Provider during generation. Sidewit does not control the provider's retention policy.
 
 ---
 
@@ -421,10 +421,18 @@ plan_not_draftable otherwise). Use generation_id plus step_id to draft one gener
 steps return step_already_saved. Tool create accepts source_step_id alongside
 source_generation_id and preserves the selected step's metric contract.
 
-A Tool catalog exceeding 100,000 JSON characters returns 422 `tool_catalog_too_large`; it is not arbitrarily truncated.
+The catalog sent to the planner is limited to 100,000 JSON characters. When every enabled Tool
+fits, all are sent, in catalog order. Otherwise Tools are ranked by deterministic lexical
+relevance to the question and clarification answers (BM25 over whole words and character
+bigrams of each Tool's name, description, input names, input descriptions, enum values and
+SQL) and the most relevant ones that fit are sent in full, still in catalog order. No LLM call
+or embedding is used. A Tool left out cannot be selected (`invalid_tool_selection`); the
+planner never sees it and may route that part to generation instead. If no Tool fits, selection is skipped and the question
+is generated. Generation records keep `tool_catalog: {total, included}` (enabled Tool count and
+the names sent).
 Tool selection, argument and version validation failures after a model response are recorded as failed Generations, with `generation_id` included in the error details.
 The debugging detail `tool_selection` contains the unvalidated model selection, not an executable Operation. `reason` records the error code, and token counts and latency are retained.
-Selection content stays in memory; logs contain operational metadata only. Catalog size rejection before the call and Context deletion do not create Generation history records, but still have request completion events.
+Selection content stays in memory; logs contain operational metadata only. Context deletion before the call does not create a Generation history record, but still has a request completion event.
 Selection, subsequent generation and repair share the existing 90-second deadline. Attempts and token counts include selection calls.
 Dependent Tool chaining and automatic saving are not supported.
 

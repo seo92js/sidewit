@@ -56,9 +56,16 @@ class GenerationSummary(BaseModel):
     created_at: datetime
 
 
+class ToolCatalogInfo(BaseModel):
+    total: int
+    included: list[str]
+
+
 class GenerationDetail(GenerationSummary):
     # Untrusted model selection, for debugging only; never an invocable operation.
     tool_selection: dict[str, Any] | None = None
+    # Enabled Tool count and the Tools the planner saw (a shortlist for large catalogs).
+    tool_catalog: ToolCatalogInfo | None = None
     reference_time: datetime
     source: Source | Literal["plan"] | None = None  # set for ok generations
     operation: SqlOperation | None

@@ -3,19 +3,21 @@
 import json
 import uuid
 from datetime import datetime
+from functools import lru_cache
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict
 from sqlglot.errors import SqlglotError
 
-from sidewit.domain.dialect import to_sqlglot
+from sidewit.domain.dialect import Dialect, to_sqlglot
 from sidewit.domain.params import DATE_TYPES, element_type, is_array_type
 from sidewit.generation.clarification import CLARIFICATION_INSTRUCTIONS
 from sidewit.generation.dto import LLMParameter, LLMPeriodBounds
 from sidewit.generation.parameters import convert_parameter
 from sidewit.generation.periods import bind_periods
 from sidewit.generation.planners import GenerationInput
+from sidewit.generation.tool_ranking import rank
 from sidewit.sql import parse_sql
 from sidewit.store import ContextRecord, Store, ToolRecord
 from sidewit.tools.service import (
@@ -29,6 +31,7 @@ from sidewit.tools.service import (
 from sidewit.validation.input_schema import parameter_types, required_inputs
 from sidewit.validation.periods import period_inputs
 
+# Characters of catalog JSON sent to the planner; larger catalogs are shortlisted.
 MAX_CATALOG_CHARS = 100_000
 
 
@@ -48,30 +51,63 @@ class ToolSelectionError(Exception):
         self.details = details or {}
 
 
+def _catalog_entry(tool: ToolRecord, context: ContextRecord) -> dict[str, Any]:
+    return {
+        "name": tool.name,
+        "description": tool.description,
+        "input_schema": tool.input_schema,
+        "operation": tool.operation,
+        "status": effective_status(tool, context),
+        "period_inputs": [
+            {"start": start, "end": end} for start, end in _period_inputs(tool, context)
+        ],
+    }
+
+
+def _search_text(tool: ToolRecord) -> str:
+    """What a request is matched against: name, description, inputs and the saved SQL."""
+    parts = [tool.name.replace("_", " "), tool.description, tool.description]
+    properties = tool.input_schema.get("properties", {})
+    for name, prop in properties.items() if isinstance(properties, dict) else []:
+        parts.append(name.replace("_", " "))
+        if isinstance(prop, dict):
+            parts.append(str(prop.get("description", "")))
+            items = prop.get("items")
+            for spec in (prop, items if isinstance(items, dict) else {}):
+                if isinstance(spec.get("enum"), list):
+                    parts.extend(str(value) for value in spec["enum"])
+    parts.append(str(tool.operation.get("statement", "")))
+    return "\n".join(parts)
+
+
+def shortlist_tools(
+    candidates: list[ToolRecord], context: ContextRecord, request: GenerationInput
+) -> list[ToolRecord]:
+    """The Tools sent to the planner, in catalog order. All of them when the catalog fits
+    MAX_CATALOG_CHARS; otherwise the most relevant to the request that fit, each in full
+    (SQL included). A Tool left out cannot be selected; its part is generated instead."""
+    sizes = [
+        len(json.dumps(_catalog_entry(tool, context), ensure_ascii=False)) for tool in candidates
+    ]
+    # json.dumps of a list: brackets plus ", " between entries.
+    if 2 + sum(sizes) + 2 * max(len(sizes) - 1, 0) <= MAX_CATALOG_CHARS:
+        return list(candidates)
+    order = rank(request.intent, [_search_text(tool) for tool in candidates])
+    chosen: set[int] = set()
+    used = 2
+    for index in order:
+        cost = sizes[index] + (2 if chosen else 0)
+        if used + cost <= MAX_CATALOG_CHARS:
+            chosen.add(index)
+            used += cost
+    return [tool for index, tool in enumerate(candidates) if index in chosen]
+
+
 def selection_context(
     candidates: list[ToolRecord], context: ContextRecord, request: GenerationInput
 ) -> str:
-    """Bounded catalog and local reference time for plan selection."""
-    catalog = json.dumps(
-        [
-            {
-                "name": t.name,
-                "description": t.description,
-                "input_schema": t.input_schema,
-                "operation": t.operation,
-                "status": effective_status(t, context),
-                "period_inputs": [
-                    {"start": start, "end": end} for start, end in _period_inputs(t, context)
-                ],
-            }
-            for t in candidates
-        ],
-        ensure_ascii=False,
-    )
-    if len(catalog) > MAX_CATALOG_CHARS:
-        raise ToolSelectionError(
-            422, "tool_catalog_too_large", "Tool catalog exceeds selection limits."
-        )
+    """Catalog (already shortlisted) and local reference time for plan selection."""
+    catalog = json.dumps([_catalog_entry(tool, context) for tool in candidates], ensure_ascii=False)
     local_time = request.reference_time.astimezone(ZoneInfo(context.timezone)).isoformat()
     return (
         f"\nReference time: {local_time}\nTimezone: {context.timezone}"
@@ -90,11 +126,19 @@ def _period_inputs(tool: ToolRecord, context: ContextRecord) -> list[tuple[str, 
     ]
     if len(dates) < 2:
         return []
+    return list(_statement_periods(tool.operation["statement"], context.dialect, tuple(dates)))
+
+
+@lru_cache(maxsize=1024)
+def _statement_periods(
+    statement: str, dialect: Dialect, dates: tuple[str, ...]
+) -> tuple[tuple[str, str], ...]:
+    # Cached: every Generate sizes and serializes each Tool's catalog entry.
     try:
-        ast = parse_sql(tool.operation["statement"], to_sqlglot(context.dialect))[0]
+        ast = parse_sql(statement, to_sqlglot(dialect))[0]
     except (SqlglotError, RecursionError):
-        return []
-    return period_inputs(ast, dates) if ast is not None else []
+        return ()
+    return tuple(period_inputs(ast, list(dates))) if ast is not None else ()
 
 
 def unchanged_tool(

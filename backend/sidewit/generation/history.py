@@ -30,6 +30,8 @@ class GenerationRecord:
     tool_suggestion: dict[str, Any] | None = None
     validation: dict[str, Any] | None = None
     tool_selection: dict[str, Any] | None = None
+    # {"total": enabled Tools, "included": names sent to the planner}
+    tool_catalog: dict[str, Any] | None = None
     metric_binding: dict[str, Any] | None = None
     latency_ms: int = 0
     input_tokens: int | None = None

@@ -220,8 +220,9 @@ initial requests without `expected_context_version`. Rejected SQL and detailed d
 stay in temporary generation history; public generation errors contain sanitized diagnostics.
 
 Natural-language selection requires an LLM call; direct `/tools/{tool_id}/invoke` still does not.
-Selection and generation share the 90-second request deadline. Catalogs over 100,000 serialized
-characters are rejected with `tool_catalog_too_large` rather than silently truncated. New drafts are saved only when you explicitly create a Tool.
+Selection and generation share the 90-second request deadline. When the catalog exceeds 100,000
+serialized characters, the planner sees the Tools most relevant to the question (deterministic
+ranking, full SQL each); generation details list which Tools were sent. New drafts are saved only when you explicitly create a Tool.
 
 ### SQL metric contracts
 
@@ -247,7 +248,7 @@ to a database.
 - Static validation does not guarantee executability, absence of side effects, execution cost or business correctness. The application must enforce database roles and function privileges, user and tenant authorization, and time/resource limits. Prose business rules and omitted conditions are not automatically enforced.
 - One API process owns a data directory on a local filesystem. Multiple instances are not supported. Once a Generation leaves memory, it cannot be used to create a Tool draft.
 - Saved Tool inputs may be optional, defaulted or arrays; generated operations use required scalar parameters only. Tool version history is not supported. Generate has a 90-second total request budget, including repair.
-- Questions, Context content and the same Context's saved Tool catalog (including SQL and input schemas) are sent to the selected provider. Generation content stays in memory, but saved Tool SQL and Context values persist in files. Protect the data directory and backups.
+- Questions, Context content and the same Context's saved Tool catalog (including SQL and input schemas; the most relevant Tools when the catalog exceeds 100,000 characters) are sent to the selected provider. Generation content stays in memory, but saved Tool SQL and Context values persist in files. Protect the data directory and backups.
 
 The [specification](docs/SPEC.md) defines supported expressions and input limits. Future work will be driven by usage of the SQL and Tool workflow; no additional Operation types are scheduled.
 
