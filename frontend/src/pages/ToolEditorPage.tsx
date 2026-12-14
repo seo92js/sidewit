@@ -1,6 +1,6 @@
 import { ApiError } from "@/api/client";
 import { type UseQueryResult, useQuery } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, Plus, RotateCcw, Save, Trash2 } from "lucide-react";
+import { Plus, RotateCcw, Save, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import {
@@ -14,15 +14,7 @@ import {
   useRefreshContract,
   validate,
 } from "@/api/queries";
-import type {
-  InputItems,
-  InputProperty,
-  InputSchema,
-  MetricBinding,
-  ParamType,
-  ScalarValue,
-  Tool,
-} from "@/api/types";
+import type { MetricBinding, Tool } from "@/api/types";
 import {
   ErrorAlert,
   JsonBlock,
@@ -33,59 +25,20 @@ import {
 } from "@/components/app/common";
 import { LazySqlEditor } from "@/components/app/LazySqlEditor";
 import { NativeSelect } from "@/components/app/NativeSelect";
-import { ValueListInput } from "@/components/app/ValueListInput";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { placeholders } from "./tool/placeholders";
-import { isArrayInput, itemSpec, itemType, orderedInputs } from "./tool/inputSchema";
 import { SavedToolStatus } from "./tool/SavedToolStatus";
 import { UnsavedChangesGuard } from "@/components/app/UnsavedChangesGuard";
 import { InvokePanel } from "./tool/InvokePanel";
+import { InputsTable } from "./tool/InputsTable";
+import { newRow, type ParamRow, rowsFromSchema, schemaFromRows } from "./tool/paramRows";
 
-const PARAM_TYPES: ParamType[] = ["string", "integer", "number", "boolean", "date", "date-time"];
 const NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
-
-interface ParamRow {
-  name: string;
-  /** Scalar type of the input, or of each element when `list` is set. */
-  type: ParamType;
-  description: string;
-  /** Allowed values for string inputs, kept exactly as saved until edited. */
-  enum: string[];
-  required: boolean;
-  /** Binds an array; the SQL compares it with `= ANY(:name)`. */
-  list: boolean;
-  /** Optional inputs only: one value, or the elements of a list default. */
-  defaults: ScalarValue[];
-  /** Array bounds set through the API; kept unchanged by the editor. */
-  bounds: { minItems?: number; maxItems?: number };
-}
-
-function newRow(name: string): ParamRow {
-  return {
-    name,
-    type: "string",
-    description: "",
-    enum: [],
-    required: true,
-    list: false,
-    defaults: [],
-    bounds: {},
-  };
-}
 
 interface FormState {
   name: string;
@@ -97,56 +50,6 @@ interface FormState {
   sourceStepId: string | null;
   exampleArguments: Record<string, unknown>;
   metricBinding: MetricBinding | null;
-}
-
-function rowsFromSchema(schema: InputSchema): ParamRow[] {
-  return orderedInputs(schema).map((name) => {
-    const prop = schema.properties[name];
-    const array = isArrayInput(prop) ? prop : null;
-    const scalarDefault = array ? undefined : (prop.default as ScalarValue | undefined);
-    return {
-      name,
-      type: itemType(prop),
-      description: prop.description ?? "",
-      enum: itemSpec(prop).enum ?? [],
-      required: schema.required.includes(name),
-      list: array !== null,
-      defaults: array ? (array.default ?? []) : scalarDefault === undefined ? [] : [scalarDefault],
-      bounds: array ? { minItems: array.minItems, maxItems: array.maxItems } : {},
-    };
-  });
-}
-
-function schemaFromRows(rows: ParamRow[]): InputSchema {
-  const properties: Record<string, InputProperty> = {};
-  for (const row of rows) {
-    const items: InputItems =
-      row.type === "date" || row.type === "date-time"
-        ? { type: "string", format: row.type }
-        : { type: row.type };
-    if (row.type === "string" && row.enum.length) items.enum = row.enum;
-    const prop: InputProperty = row.list
-      ? {
-          type: "array",
-          items,
-          ...(row.bounds.minItems !== undefined && { minItems: row.bounds.minItems }),
-          ...(row.bounds.maxItems !== undefined && { maxItems: row.bounds.maxItems }),
-        }
-      : { ...items };
-    if (row.description.trim()) prop.description = row.description.trim();
-    // A scalar default with extra values is sent as a list so the server reports it.
-    if (!row.required && row.defaults.length)
-      prop.default = (
-        row.list || row.defaults.length > 1 ? row.defaults : row.defaults[0]
-      ) as never;
-    properties[row.name] = prop;
-  }
-  return {
-    type: "object",
-    properties,
-    required: rows.filter((r) => r.required).map((r) => r.name),
-    additionalProperties: false,
-  };
 }
 
 function useDebounced<T>(value: T, ms: number): T {
@@ -570,126 +473,13 @@ function ToolForm({
                 <code>column &lt;&gt; ALL(:name)</code>.
               </p>
             </div>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="w-44">Name</TableHead>
-                  <TableHead className="w-32">Type</TableHead>
-                  <TableHead className="w-16">List</TableHead>
-                  <TableHead className="w-20">Required</TableHead>
-                  <TableHead className="w-40">Default</TableHead>
-                  <TableHead>Description</TableHead>
-                  <TableHead className="w-40">Allowed values</TableHead>
-                  <TableHead className="w-24" />
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {form.rows.map((row, index) => (
-                  <TableRow key={index}>
-                    <TableCell>
-                      <Input
-                        className="h-7 font-mono"
-                        aria-label="Input name"
-                        disabled={bound}
-                        value={row.name}
-                        onChange={(e) => setRow(index, { name: e.target.value })}
-                      />
-                    </TableCell>
-                    <TableCell>
-                      <NativeSelect
-                        className="h-7 w-full"
-                        aria-label="Input type"
-                        disabled={bound}
-                        value={row.type}
-                        onChange={(e) =>
-                          setRow(index, { type: e.target.value as ParamType, defaults: [] })
-                        }
-                      >
-                        {PARAM_TYPES.map((t) => (
-                          <option key={t} value={t}>
-                            {t}
-                          </option>
-                        ))}
-                      </NativeSelect>
-                    </TableCell>
-                    <TableCell>
-                      <Checkbox
-                        aria-label="List input"
-                        disabled={bound}
-                        checked={row.list}
-                        onCheckedChange={(v) => setRow(index, { list: v === true, defaults: [] })}
-                      />
-                    </TableCell>
-                    <TableCell>
-                      <Checkbox
-                        aria-label="Required input"
-                        disabled={bound}
-                        checked={row.required}
-                        onCheckedChange={(v) =>
-                          setRow(index, { required: v === true, defaults: [] })
-                        }
-                      />
-                    </TableCell>
-                    <TableCell>
-                      <ValueListInput
-                        label="Default value"
-                        type={row.type}
-                        disabled={bound || row.required}
-                        max={row.list ? undefined : 1}
-                        values={row.defaults}
-                        onChange={(values) => setRow(index, { defaults: values })}
-                      />
-                    </TableCell>
-                    <TableCell>
-                      <Input
-                        className="h-7"
-                        aria-label="Input description"
-                        value={row.description}
-                        onChange={(e) => setRow(index, { description: e.target.value })}
-                      />
-                    </TableCell>
-                    <TableCell>
-                      <ValueListInput
-                        label="Allowed value"
-                        type="string"
-                        disabled={row.type !== "string"}
-                        values={row.enum}
-                        onChange={(values) => setRow(index, { enum: values.map(String) })}
-                      />
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap">
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label="Move up"
-                        disabled={bound || index === 0}
-                        onClick={() => moveRow(index, -1)}
-                      >
-                        <ArrowUp />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label="Move down"
-                        disabled={bound || index === form.rows.length - 1}
-                        onClick={() => moveRow(index, 1)}
-                      >
-                        <ArrowDown />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label="Remove input"
-                        disabled={bound}
-                        onClick={() => set({ rows: form.rows.filter((_, i) => i !== index) })}
-                      >
-                        <Trash2 />
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
+            <InputsTable
+              rows={form.rows}
+              bound={bound}
+              onChange={setRow}
+              onMove={moveRow}
+              onRemove={(index) => set({ rows: form.rows.filter((_, i) => i !== index) })}
+            />
             <Button
               variant="ghost"
               size="xs"
