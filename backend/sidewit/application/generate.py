@@ -195,7 +195,8 @@ async def _generate_operation(
         raise SidewitError(
             503,
             "llm_not_configured",
-            "Set SIDEWIT_LLM_PROVIDER, SIDEWIT_LLM_MODEL and the provider API key.",
+            "Set SIDEWIT_LLM_PROVIDER, SIDEWIT_LLM_MODEL and the provider API key "
+            "(or SIDEWIT_OPENAI_BASE_URL for an OpenAI-compatible server).",
         )
 
     request = GenerationInput(

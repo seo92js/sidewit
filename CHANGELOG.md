@@ -35,6 +35,13 @@ Initial release candidate.
   generated SQL or metric result. Read operation, validation, metric_binding and tool_suggestion
   from each step instead of the top level. No legacy response mode is retained.
 
+### Providers
+
+- `SIDEWIT_OPENAI_BASE_URL` points provider `openai` at an OpenAI-compatible server (vLLM,
+  Ollama, an internal gateway) with JSON-schema structured outputs, so questions, Context
+  and Tool SQL can stay on infrastructure you control. `OPENAI_API_KEY` becomes optional;
+  Generations record provider `openai-compatible`.
+
 ### Context values
 
 - Text fields can declare `known_values` (stored spellings of an open-ended set, such as

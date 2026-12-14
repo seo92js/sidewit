@@ -1,5 +1,6 @@
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -37,6 +38,9 @@ class Settings(BaseSettings):
     llm_model: str | None = None
     openai_api_key: SecretStr | None = Field(default=None, validation_alias="OPENAI_API_KEY")
     gemini_api_key: SecretStr | None = Field(default=None, validation_alias="GEMINI_API_KEY")
+    # OpenAI-compatible endpoint (vLLM, Ollama, an internal gateway) for provider "openai".
+    # The key is optional with a base URL; servers without authentication ignore it.
+    openai_base_url: str | None = None
 
     @field_validator(
         "api_key",
@@ -45,12 +49,32 @@ class Settings(BaseSettings):
         "llm_model",
         "openai_api_key",
         "gemini_api_key",
+        "openai_base_url",
         mode="before",
     )
     @classmethod
     def _empty_is_unset(cls, value: object) -> object:
         # docker compose passes unset variables as empty strings.
         return None if value == "" else value
+
+    @field_validator("openai_base_url")
+    @classmethod
+    def _openai_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        # urlsplit silently drops some whitespace; validate and keep the same stripped text.
+        value = value.strip()
+        parsed = urlsplit(value)
+        try:
+            _ = parsed.port  # validates the port
+        except ValueError as e:
+            raise ValueError("OpenAI base URL has an invalid port") from e
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("OpenAI base URL must be an absolute http(s) URL")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            # Credentials belong in OPENAI_API_KEY, where they are masked in errors and logs.
+            raise ValueError("OpenAI base URL must not include credentials, query or fragment")
+        return value.rstrip("/")
 
     @field_validator("admin_username", "admin_password", mode="before")
     @classmethod

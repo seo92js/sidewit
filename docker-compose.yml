@@ -22,6 +22,7 @@ services:
       SIDEWIT_LLM_PROVIDER: ${SIDEWIT_LLM_PROVIDER:-}
       SIDEWIT_LLM_MODEL: ${SIDEWIT_LLM_MODEL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      SIDEWIT_OPENAI_BASE_URL: ${SIDEWIT_OPENAI_BASE_URL:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       # Trust X-Forwarded-For only from the web proxy.
       FORWARDED_ALLOW_IPS: ${SIDEWIT_NETWORK_PREFIX:-172.30.255}.2
@@ -75,6 +76,7 @@ services:
       SIDEWIT_LLM_PROVIDER: ${SIDEWIT_LLM_PROVIDER:-}
       SIDEWIT_LLM_MODEL: ${SIDEWIT_LLM_MODEL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      SIDEWIT_OPENAI_BASE_URL: ${SIDEWIT_OPENAI_BASE_URL:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=2).read()"]
