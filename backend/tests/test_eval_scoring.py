@@ -494,16 +494,27 @@ def _all_suite_references():
     for directory in sorted(p for p in root.iterdir() if (p / "cases.yaml").exists()):
         suite = load_suite(directory)
         for case in suite.cases:
-            if case.reference is not None:
+            if case.reference_answers():
                 yield pytest.param(suite, case, id=f"{suite.name}:{case.id}")
 
 
 @pytest.mark.parametrize(("suite", "case"), list(_all_suite_references()))
 def test_every_suite_reference_satisfies_its_expectations(suite, case):
-    """Proves each authored case is satisfiable, in every suite (dev and held-out)."""
-    op = SqlOperation(dialect=suite.context.dialect, **case.reference.model_dump())
-    failures = score_operation(case.expect, op, suite.context.definition, suite.context.timezone)
-    assert failures == []
+    """Proves each authored case is satisfiable, in every suite (dev and held-out). A step
+    expected from a saved Tool is scored as that Tool's step with the expected inputs."""
+    rules = case.expect.steps or [case.expect]
+    for rule, reference in zip(rules, case.reference_answers(), strict=True):
+        op = SqlOperation(dialect=suite.context.dialect, **reference.model_dump())
+        failures = score_operation(
+            rule,
+            op,
+            suite.context.definition,
+            suite.context.timezone,
+            "tool" if rule.tool else rule.origin,
+            rule.tool,
+            rule.argument_sources,
+        )
+        assert failures == []
 
 
 @pytest.mark.parametrize(

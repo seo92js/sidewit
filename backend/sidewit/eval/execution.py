@@ -7,17 +7,19 @@ does not import it or acquire a database connection.
 from collections import Counter
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from itertools import permutations
 from typing import Any
 
 import asyncpg
 from sqlalchemy import BigInteger, Boolean, Date, DateTime, Numeric, Text, bindparam, text
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from sidewit.domain.operation import SqlOperation
-from sidewit.domain.params import ParamType
+from sidewit.domain.params import InputType, element_type, is_array_type
 from sidewit.eval.cases import GoldenCase
 from sidewit.eval.runner import EvalSetupError, ExecutionComparison
 
@@ -48,7 +50,8 @@ class PostgresExecutionEvaluator:
             )
         self._url = url
         self._engine: AsyncEngine | None = None
-        self._expected: dict[str, tuple[list[tuple[Any, ...]], bool]] = {}
+        # Per case: (rows, ordered) for each reference, in expected-step order.
+        self._expected: dict[str, list[tuple[list[tuple[Any, ...]], bool]]] = {}
 
     async def __aenter__(self):
         self._engine = create_async_engine(self._url, poolclass=NullPool)
@@ -73,55 +76,74 @@ class PostgresExecutionEvaluator:
         for case in cases:
             if case.expect.status != "ok":
                 continue
-            if case.expect.steps is not None:
-                raise EvalSetupError(
-                    "Execution evaluation currently supports single-step cases only."
-                )
-            if case.reference is None:
+            references = case.reference_answers()
+            if not references:
                 raise EvalSetupError(
                     f"Case {case.id} needs reference SQL for execution evaluation."
                 )
-            try:
-                rows = await self._rows(
-                    case.reference.statement,
-                    case.reference.parameters,
-                    case.reference.parameter_types,
-                )
-            except (SQLAlchemyError, asyncpg.PostgresError, _TooManyRows, ValueError) as e:
-                raise EvalSetupError(
-                    f"Reference SQL for {case.id} failed ({type(e).__name__})."
-                ) from e
-            self._expected[case.id] = (rows, case.reference.ordered)
+            if len(references) != len(case.expect.steps or [None]):
+                raise EvalSetupError(f"Case {case.id} needs one reference per expected step.")
+            expected = []
+            for reference in references:
+                try:
+                    rows = await self._rows(
+                        reference.statement, reference.parameters, reference.parameter_types
+                    )
+                except (SQLAlchemyError, asyncpg.PostgresError, _TooManyRows, ValueError) as e:
+                    raise EvalSetupError(
+                        f"Reference SQL for {case.id} failed ({type(e).__name__})."
+                    ) from e
+                expected.append((rows, reference.ordered))
+            self._expected[case.id] = expected
 
-    async def compare(self, case_id: str, operation: SqlOperation) -> ExecutionComparison:
-        expected, ordered = self._expected[case_id]
-        try:
-            actual = await self._rows(
-                operation.statement, operation.parameters, operation.parameter_types
-            )
-        except (SQLAlchemyError, asyncpg.PostgresError, _TooManyRows, ValueError) as e:
+    async def compare(self, case_id: str, operations: list[SqlOperation]) -> ExecutionComparison:
+        """Matches when the operations' rows can be paired one-to-one with the references'
+        rows. Independent plan steps have no required order."""
+        expected = self._expected[case_id]
+        expected_count = sum(len(rows) for rows, _ in expected)
+        if len(operations) != len(expected):
             return ExecutionComparison(
                 matched=False,
-                expected_row_count=len(expected),
-                error=f"Generated SQL failed ({type(e).__name__}).",
+                expected_row_count=expected_count,
+                error=f"Expected {len(expected)} operations, got {len(operations)}.",
             )
-        left = [_normalize_row(row) for row in expected]
-        right = [_normalize_row(row) for row in actual]
-        matched = left == right if ordered else Counter(left) == Counter(right)
+        actual = []
+        for operation in operations:
+            try:
+                actual.append(
+                    await self._rows(
+                        operation.statement, operation.parameters, operation.parameter_types
+                    )
+                )
+            except (SQLAlchemyError, asyncpg.PostgresError, _TooManyRows, ValueError) as e:
+                return ExecutionComparison(
+                    matched=False,
+                    expected_row_count=expected_count,
+                    error=f"Generated SQL failed ({type(e).__name__}).",
+                )
+        same = [
+            [_same_rows(rows, other, ordered) for other in actual] for rows, ordered in expected
+        ]
+        # At most 5! assignments; the best one reports how many references were not matched.
+        unmatched = min(
+            sum(not same[i][j] for i, j in enumerate(order))
+            for order in permutations(range(len(actual)))
+        )
         return ExecutionComparison(
-            matched=matched,
-            expected_row_count=len(expected),
-            actual_row_count=len(actual),
+            matched=unmatched == 0,
+            expected_row_count=expected_count,
+            actual_row_count=sum(len(rows) for rows in actual),
+            unmatched_operations=unmatched if len(expected) > 1 else None,
         )
 
     async def _rows(
-        self, statement: str, parameters: dict[str, Any], parameter_types: dict[str, ParamType]
+        self, statement: str, parameters: dict[str, Any], parameter_types: dict[str, InputType]
     ) -> list[tuple[Any, ...]]:
         assert self._engine is not None
         if parameters.keys() != parameter_types.keys():
             raise ValueError("Parameter values and types differ.")
         bound = text(statement).bindparams(
-            *(bindparam(name, type_=_PARAM_TYPES[kind]) for name, kind in parameter_types.items())
+            *(bindparam(name, type_=_sql_type(kind)) for name, kind in parameter_types.items())
         )
         values = {
             name: _convert(value, parameter_types[name]) for name, value in parameters.items()
@@ -143,7 +165,19 @@ async def _limited_rows(conn: AsyncConnection, statement: Any, values: dict) -> 
     return rows
 
 
-def _convert(value: Any, kind: ParamType) -> Any:
+def _sql_type(kind: InputType) -> Any:
+    scalar = _PARAM_TYPES[element_type(kind)]
+    return ARRAY(scalar) if is_array_type(kind) else scalar
+
+
+def _convert(value: Any, kind: InputType) -> Any:
+    if value is None:
+        return None  # an omitted optional input
+    if is_array_type(kind):
+        if not isinstance(value, list):
+            raise ValueError("Array parameter value must be a list.")
+        item = element_type(kind)
+        return [_convert(element, item) for element in value]
     if kind == "date":
         return date.fromisoformat(value)
     if kind == "date-time":
@@ -152,6 +186,12 @@ def _convert(value: Any, kind: ParamType) -> Any:
     if kind == "number":
         return Decimal(str(value))
     return value
+
+
+def _same_rows(expected: list[tuple], actual: list[tuple], ordered: bool) -> bool:
+    left = [_normalize_row(row) for row in expected]
+    right = [_normalize_row(row) for row in actual]
+    return left == right if ordered else Counter(left) == Counter(right)
 
 
 def _normalize_row(row: tuple[Any, ...]) -> tuple[Any, ...]:

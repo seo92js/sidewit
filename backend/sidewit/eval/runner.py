@@ -8,7 +8,7 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from sidewit.domain.operation import SqlOperation
-from sidewit.eval.cases import GoldenCase, Suite
+from sidewit.eval.cases import GoldenCase, Suite, SuiteTool
 from sidewit.eval.plans import score_plan
 from sidewit.eval.scoring import Failure
 
@@ -18,12 +18,16 @@ class ExecutionComparison(BaseModel):
     expected_row_count: int
     actual_row_count: int | None = None
     error: str | None = None
+    # Multi-operation plans: references whose rows no operation reproduced.
+    unmatched_operations: int | None = None
 
 
 class ExecutionEvaluator(Protocol):
     async def prepare(self, cases: list[GoldenCase]) -> None: ...
 
-    async def compare(self, case_id: str, operation: SqlOperation) -> ExecutionComparison: ...
+    async def compare(
+        self, case_id: str, operations: list[SqlOperation]
+    ) -> ExecutionComparison: ...
 
 
 class CaseResult(BaseModel):
@@ -37,6 +41,8 @@ class CaseResult(BaseModel):
     actual_status: str
     # ok only: metric | generated_sql | plan
     actual_source: str | None = None
+    # ok only: each step's provenance, `tool:<name>` for a saved Tool step.
+    actual_steps: list[str] = []
     generation_id: str | None
     failures: list[Failure]
     validation_errors: list[dict[str, Any]] = []
@@ -60,6 +66,8 @@ class SuiteReport(BaseModel):
     failed: int
     cases: list[CaseResult]
     execution_enabled: bool = False
+    # Saved Tools the suite registered; None when the suite does not manage Tools.
+    tools: list[str] | None = None
 
 
 class EvalSetupError(Exception):
@@ -82,6 +90,8 @@ async def run_suite(
     if execution is not None:
         await execution.prepare(cases)
     context = await _sync_context(client, suite)
+    if suite.tools is not None:
+        await _sync_tools(client, context["id"], suite.tools)
 
     results = [await _run_case(client, suite, context["id"], case, execution) for case in cases]
     meta = await _generation_meta(client, results)
@@ -100,6 +110,7 @@ async def run_suite(
         failed=len(results) - passed,
         cases=results,
         execution_enabled=execution is not None,
+        tools=[t.name for t in suite.tools] if suite.tools is not None else None,
     )
 
 
@@ -120,6 +131,51 @@ async def _sync_context(client: httpx.AsyncClient, suite: Suite) -> dict[str, An
     )
     _ensure(res, "update the suite context")
     return res.json()["context"]
+
+
+async def _sync_tools(client: httpx.AsyncClient, context_id: str, tools: list[SuiteTool]) -> None:
+    """Leaves the suite Context with exactly the fixture's Tools, all enabled and valid.
+    Tool names are unique per server, so a name used by another Context is a setup error."""
+    res = await client.get("/tools")
+    _ensure(res, "list tools")
+    existing = res.json()["items"]
+    wanted = {tool.name: tool for tool in tools}
+    for item in existing:
+        if item["name"] in wanted and item["context_id"] != context_id:
+            raise EvalSetupError(f"Tool name {item['name']} is used by another context.")
+    ours = {item["name"]: item for item in existing if item["context_id"] == context_id}
+    for name, item in ours.items():
+        if name not in wanted:
+            _ensure(await client.delete(f"/tools/{item['id']}"), f"delete tool {name}")
+
+    for tool in tools:
+        body = {
+            "description": tool.description,
+            "input_schema": tool.input_schema,
+            "operation": {"type": "sql", "statement": tool.statement},
+        }
+        item = ours.get(tool.name)
+        if item is None:
+            res = await client.post(
+                "/tools", json=body | {"context_id": context_id, "name": tool.name}
+            )
+            _ensure(res, f"create tool {tool.name}")
+            item = res.json()
+        elif any(item[key] != value for key, value in body.items()):
+            res = await client.put(
+                f"/tools/{item['id']}", json=body | {"expected_version": item["version"]}
+            )
+            _ensure(res, f"update tool {tool.name}")
+            item = res.json()
+        if not item["enabled"]:
+            res = await client.patch(
+                f"/tools/{item['id']}",
+                json={"enabled": True, "expected_version": item["version"]},
+            )
+            _ensure(res, f"enable tool {tool.name}")
+            item = res.json()
+        if item["status"] != "valid":
+            raise EvalSetupError(f"Tool {tool.name} is {item['status']} for the suite context.")
 
 
 async def _run_case(
@@ -213,6 +269,7 @@ async def _run_case(
         passed=not failures,
         actual_status=status,
         actual_source=body.get("source"),
+        actual_steps=_step_origins(body) if status == "ok" else [],
         generation_id=body["generation_id"],
         failures=failures,
         validation_errors=validation_errors,
@@ -220,20 +277,44 @@ async def _run_case(
     )
 
 
+def _step_origins(body: dict[str, Any]) -> list[str]:
+    operations = body.get("operations")
+    if not isinstance(operations, list):
+        return []
+    origins = []
+    for step in operations:
+        if not isinstance(step, dict):
+            continue
+        tool = step.get("selected_tool")
+        if step.get("source") == "tool" and isinstance(tool, dict):
+            origins.append(f"tool:{tool.get('name')}")
+        else:
+            origins.append(str(step.get("source")))
+    return origins
+
+
 async def _compare_rows(
     execution: ExecutionEvaluator, case_id: str, body: dict[str, Any], failures: list[Failure]
 ) -> ExecutionComparison | None:
     try:
-        operation = SqlOperation.model_validate(body["operations"][0]["operation"])
-    except (KeyError, IndexError, TypeError, ValidationError):
-        detail = "Response operation was malformed."
-        failures.append(Failure(expectation="execution", detail=detail))
+        operations = [SqlOperation.model_validate(step["operation"]) for step in body["operations"]]
+    except (KeyError, TypeError, ValidationError):
+        operations = []
+    if not operations:
+        failures.append(
+            Failure(expectation="execution", detail="Response operation was malformed.")
+        )
         return None
-    comparison = await execution.compare(case_id, operation)
+    comparison = await execution.compare(case_id, operations)
     if comparison.error:
         failures.append(Failure(expectation="execution", detail=comparison.error))
     elif not comparison.matched:
-        if comparison.expected_row_count == comparison.actual_row_count:
+        if comparison.unmatched_operations:
+            detail = (
+                f"{comparison.unmatched_operations} of {len(operations)} reference results "
+                "were not reproduced by any operation."
+            )
+        elif comparison.expected_row_count == comparison.actual_row_count:
             detail = f"Result values differ ({comparison.expected_row_count} rows each)."
         else:
             detail = (

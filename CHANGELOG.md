@@ -35,6 +35,15 @@ Initial release candidate.
   generated SQL or metric result. Read operation, validation, metric_binding and tool_suggestion
   from each step instead of the top level. No legacy response mode is retained.
 
+### Evaluation
+
+- Golden suites can register saved Tools with an optional `tools.yaml`; the runner keeps the
+  suite Context's Tools exactly in sync. Step expectations add `tool`, `origin` and
+  `argument_sources`, and multi-operation cases can carry one `references` entry per step.
+- The execution evaluator binds null and array parameters and matches plan operations to
+  references in any order. `run-execution-eval.sh --suite tool-workshops` runs the new
+  13-case saved Tool selection suite over the execution-workshops data.
+
 ### Fixes
 
 - Generation prompts `generate_v11` and `hybrid_v6` cut needless clarification questions from

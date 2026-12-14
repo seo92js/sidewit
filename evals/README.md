@@ -12,6 +12,7 @@ The optional execution-result suite compares rows in a disposable PostgreSQL ins
 | [`metric-library`](metric-library/cases.yaml) | **Separate-schema regression set**, metrics only: the library questions answered through registered metric contracts. | metrics only (`allow_generated_sql: false`) |
 | [`hybrid-library`](hybrid-library/cases.yaml) | **Separate-schema regression set** for hybrid routing: questions a metric answers (`source: metric`), questions none does (`source: generated_sql`), and near misses — a metric plus an extra condition — where the generated SQL must still apply the metric's fixed filters. | hybrid (`allow_generated_sql: true`) |
 | [`execution-workshops`](execution-workshops/cases.yaml) | **Execution-result baseline.** 24 new questions over synthetic workshops, bookings and check-ins. Reference SQL supplies expected rows, including duplicate-sensitive and ordered cases. | model-written SQL |
+| [`tool-workshops`](tool-workshops/cases.yaml) | **Saved Tool selection set.** 13 cases over the execution-workshops data with five saved Tools ([`tools.yaml`](tool-workshops/tools.yaml)) covering required, optional, defaulted, array and period inputs: single and repeated Tool calls, mixed plans, near misses that need new SQL, ambiguity and unavailable data. Reference SQL supplies expected rows. | saved Tools + generated SQL |
 
 Report all suite results and their exposure history when describing quality. These suites
 were initially held out from prompt tuning, but cases have since appeared in reviews and
@@ -56,6 +57,8 @@ Configure a real provider in `.env`, then run from the repository root:
 bash scripts/run-execution-eval.sh
 # Or one case while developing:
 bash scripts/run-execution-eval.sh seoul_member_count
+# The saved Tool suite over the same data:
+bash scripts/run-execution-eval.sh --suite tool-workshops
 ```
 
 The script creates a separate Compose project with a disposable Sidewit API and PostgreSQL
@@ -87,6 +90,53 @@ SQL; one produced the wrong result. For `intro_paid_booking_count`, the model bo
 matching bookings. This is a semantic value-extraction failure, not a database or evaluator
 error. The run reported 57,742 input and 6,030 output tokens; summed Generate request latency
 was 94.4 seconds. Results can vary across model calls. The local JSON report is ignored by Git.
+
+## Suites with saved Tools
+
+A suite may add `tools.yaml`. Before the cases run, the runner leaves the suite Context with
+exactly those Tools (created, updated, enabled; other Tools of that Context deleted), so
+selection always sees the same catalog. Without `tools.yaml` the Context's Tools are left alone.
+Tool names are unique per server; a name owned by another Context is a setup error.
+
+Step expectations can require provenance:
+
+```yaml
+expect:
+  status: ok
+  source: plan
+  steps:
+    - tool: member_count_by_city          # must reuse this saved Tool
+      argument_sources: {city: provided}  # provided | default | omitted
+      parameters: [{value: 서울}]
+    - origin: generated_sql               # tool | generated_sql | metric
+      group_by: [workshops.category]
+references:                               # one per step, same order (execution only)
+  - {statement: "SELECT COUNT(*) FROM members WHERE city = :city", parameters: {city: 서울}, parameter_types: {city: string}}
+  - {statement: "SELECT category, COUNT(*) FROM workshops GROUP BY category"}
+```
+
+A saved Tool step's SQL is the Tool's own, where an optional input's condition sits in a null
+guard; check its values with `parameters` and `argument_sources` rather than `constraints`.
+Array values match by elements in any order, and `null` matches an omitted optional input.
+The report lists each step's provenance (`tool:<name>`, `generated_sql`, `metric`).
+
+Run it with row checks against the same synthetic database:
+
+```bash
+bash scripts/run-execution-eval.sh --suite tool-workshops
+```
+
+### First real-provider run (2026-12-14 KST)
+
+OpenAI `gpt-6-luna` with `tool_plan_v5` passed **11/13** with row checks: every saved Tool
+case (required, repeated, optional omitted/provided, array, default override, previous-month
+period), the mixed plan, ambiguity and unavailable data. 41,290 input and 1,458 output tokens.
+
+Both failures were `422 invalid_tool_plan` on questions no saved Tool answers
+(`near_miss_extra_condition`, `no_tool_fits`). The model chose `route: generate` but also
+restated the whole question in `generated_tasks`, which the server rejects as an inconsistent
+fallback. Re-running those two cases (five runs each) failed 3/5 and 2/5. Once a Context has
+saved Tools, questions they do not cover can therefore fail intermittently with this model.
 
 ## Evaluating operation plans
 

@@ -98,8 +98,8 @@ async def test_execution_oracle_scores_rows_after_structural_validation(
         async def prepare(self, cases):
             assert [item.id for item in cases] == [case.id]
 
-        async def compare(self, case_id, operation):
-            self.calls.append((case_id, operation.statement))
+        async def compare(self, case_id, operations):
+            self.calls.append((case_id, [operation.statement for operation in operations]))
             return ExecutionComparison(matched=False, expected_row_count=1, actual_row_count=1)
 
     oracle = Oracle()
@@ -109,12 +109,12 @@ async def test_execution_oracle_scores_rows_after_structural_validation(
     assert report.cases[0].execution is not None
     assert report.cases[0].execution.matched is False
     assert [failure.expectation for failure in report.cases[0].failures] == ["execution"]
-    assert oracle.calls == [(case.id, case.reference.statement)]
+    assert oracle.calls == [(case.id, [case.reference.statement])]
 
 
 async def test_execution_malformed_operation_fails_only_that_case():
     class Oracle:
-        async def compare(self, case_id, operation):
+        async def compare(self, case_id, operations):
             raise AssertionError("must not compare a malformed operation")
 
     failures = []

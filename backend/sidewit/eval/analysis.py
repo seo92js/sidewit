@@ -264,4 +264,29 @@ def _collect(
         return {Comparison(ref, op, (literal,))}, set()
     if isinstance(other, exp.Placeholder):
         return {Comparison(ref, op, parameter=other.name)}, set()
+    # Array inputs: `= ANY(:xs)` / `= SOME(:xs)` is a membership test, `<> ALL(:xs)` its
+    # negation. SQLGlot parses SOME and ALL as anonymous functions.
+    if (array := _quantified(other)) is not None:
+        kind, operand = array
+        # Map the written operator, then apply NOT: NOT (x = ALL(:xs)) is not `not in`.
+        written = NEGATED[op] if negated else op
+        array_op = {("ANY", "="): "in", ("ALL", "!="): "not in"}.get((kind, written))
+        if array_op is not None and negated:
+            array_op = "not in" if array_op == "in" else "in"
+        while isinstance(operand, exp.Cast | exp.Paren):
+            operand = operand.this
+        if array_op is not None and isinstance(operand, exp.Placeholder):
+            return {Comparison(ref, array_op, parameter=operand.name)}, set()
     return set(), set()
+
+
+def _quantified(node: exp.Expression) -> tuple[str, exp.Expression] | None:
+    if isinstance(node, exp.Any | exp.All):
+        return ("ALL" if isinstance(node, exp.All) else "ANY"), node.this
+    if (
+        isinstance(node, exp.Anonymous)
+        and node.name.upper() in {"ANY", "SOME", "ALL"}
+        and len(node.expressions) == 1
+    ):
+        return ("ALL" if node.name.upper() == "ALL" else "ANY"), node.expressions[0]
+    return None
