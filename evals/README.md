@@ -138,6 +138,11 @@ restated the whole question in `generated_tasks`, which the server rejects as an
 fallback. Re-running those two cases (five runs each) failed 3/5 and 2/5. Once a Context has
 saved Tools, questions they do not cover can therefore fail intermittently with this model.
 
+The server now ignores `generated_tasks` on the `generate` route and generates the original
+question. After that fix the same two cases passed 5/5 each and a full run passed **13/13**
+with row checks (46,830 input and 1,898 output tokens). This is one model on exposed cases,
+not an accuracy benchmark.
+
 ## Evaluating operation plans
 
 A successful saved Tool or mixed plan returns `source: plan` and `operations`. One-operation

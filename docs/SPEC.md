@@ -378,7 +378,9 @@ Revalidation runs synchronously during `PUT /contexts/{id}`, updating the Contex
 
 Requests automatically select saved Tool calls and generate independent metric/SQL operations
 for uncovered parts, up to five operations in total. If no Tool fits, generation handles the
-whole question as one operation. No UI toggle or API mode is needed. Explicit metric options bypass Tool selection. With no
+whole question as one operation; `generated_tasks` returned with the `generate` route are
+ignored (models often restate the question there), so generation always receives the original
+question. No UI toggle or API mode is needed. Explicit metric options bypass Tool selection. With no
 Tools, the selection call is skipped. Context generation policy still applies.
 
 Selection uses `tool_plan_v5` and receives saved SQL and input contracts, Context-local

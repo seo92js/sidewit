@@ -46,6 +46,12 @@ Initial release candidate.
 
 ### Fixes
 
+- Questions no saved Tool covers no longer fail intermittently with `422 invalid_tool_plan`
+  when the model chooses the generation route but restates the question in
+  `generated_tasks`. Those tasks are ignored on that route and the original question is
+  generated; calls, reasons or clarifications there are still rejected. With `gpt-6-luna`
+  this affected 5 of 10 repeated runs of two tool-workshops cases.
+
 - Generation prompts `generate_v11` and `hybrid_v6` cut needless clarification questions from
   smaller models: an example where a described date settles the period, `unanswerable` limited
   to missing resources and fields, an explicit SQL route when no metric fits, and undescribed
