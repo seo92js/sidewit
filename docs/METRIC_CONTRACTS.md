@@ -31,7 +31,7 @@ Prose business rules are not converted into mandatory filters; put required cond
 Start the stack with a real provider configured, then run from the repository root:
 
 ```bash
-docker compose run --rm -T --no-deps -v ./examples/ecommerce:/examples:ro api python /examples/quickstart.py --metric-contracts --context-name metric_commerce --tool-name metric_revenue
+docker compose run --rm -T --no-deps -v "$PWD/examples/ecommerce:/examples:ro" api python /examples/quickstart.py --metric-contracts --context-name metric_commerce --tool-name metric_revenue
 ```
 
 This uses [metric-context.json](../examples/ecommerce/metric-context.json) and the ecommerce

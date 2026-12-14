@@ -237,14 +237,31 @@ store's in-memory Tool validation cache and parsed Context definitions.
 
 ## Upgrades
 
-This unreleased file-storage version does not automatically import the previous PostgreSQL
-metadata. Keep the old installation and its backup until Contexts and reviewed Tools have been
-exported through its API and recreated through the new API. IDs and Generation provenance are
-not preserved by that manual recreation. Do not point this version at a PostgreSQL data directory.
+Releases are tagged `vX.Y.Z` and published as `ghcr.io/seo92js/sidewit-api:X.Y.Z` and
+`ghcr.io/seo92js/sidewit-web:X.Y.Z` (also `X.Y`), for linux/amd64 and linux/arm64. Read the
+release's CHANGELOG section, especially breaking changes, then back up the data directory
+(see [backup and restore](#backup-and-restore)) and switch versions:
 
-Record the image versions you run and back up the data directory before upgrading. A newer
-image validates the existing files at startup; if it rejects them, keep the old image running
-on a copy of the backup until the files are migrated.
+```bash
+git fetch --tags && git checkout vX.Y.Z    # the Compose file matching the images
+# set SIDEWIT_VERSION=X.Y.Z in .env
+docker compose pull api web
+docker compose up -d --wait --no-build
+```
+
+Pin an exact `X.Y.Z` in production rather than `X.Y`; no `latest` tag is published. Building
+from source (`SIDEWIT_VERSION` unset, `docker compose up -d --build --wait`) remains supported.
+Do not combine `--build` with a set `SIDEWIT_VERSION`: the local build would be tagged as that
+release and replace the pulled image. Commands elsewhere in this guide that use `--build`
+assume a source build; with a release, use `docker compose up -d --wait --no-build`. A newer image validates the
+existing files at startup; if it rejects them, keep the old image running on a copy of the
+backup until the files are migrated.
+
+Installations from before 0.1.0 that stored metadata in PostgreSQL are not imported
+automatically. Keep the old installation and its backup until Contexts and reviewed Tools have
+been exported through its API and recreated through the new API. IDs and Generation provenance
+are not preserved by that manual recreation. Do not point this version at a PostgreSQL data
+directory.
 
 Earlier images ran the API as root and wrote data files as `0600`, so on Linux the files in a
 bind-mounted directory belong to root and only root can read them. The API now runs as

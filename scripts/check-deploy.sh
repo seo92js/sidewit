@@ -8,6 +8,8 @@ WORK="$(mktemp -d)"
 export SIDEWIT_NETWORK_PREFIX="${SIDEWIT_CHECK_NETWORK_PREFIX:-172.30.254}"
 export SIDEWIT_DATA_PATH="$WORK/data"
 export SIDEWIT_API_PORT=0 SIDEWIT_WEB_PORT=0
+# A tag of its own: built from source and removed on exit, never a released image.
+export SIDEWIT_VERSION="deploy-check-$$"
 if [[ "$(id -u)" != 0 ]]; then
   export SIDEWIT_UID="$(id -u)" SIDEWIT_GID="$(id -g)"
 else
@@ -20,7 +22,7 @@ if [[ "$(id -u)" == 0 ]]; then chown "$SIDEWIT_UID:$SIDEWIT_GID" "$SIDEWIT_DATA_
 compose() { docker compose --project-directory "$ROOT_DIR" -p "$PROJECT" --env-file "$WORK/env" "$@"; }
 
 cleanup() {
-  compose down -v --rmi local --remove-orphans >/dev/null 2>&1 || true
+  compose down -v --rmi all --remove-orphans >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT

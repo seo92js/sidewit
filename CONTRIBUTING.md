@@ -82,6 +82,20 @@ Publish known model failures with the release notes; do not present regression p
 as general accuracy. Confirm loopback defaults and credential/data exclusions in Git and
 Docker build contexts.
 
+To publish a release:
+
+1. Set the version in `backend/pyproject.toml` and `frontend/package.json`, and date its
+   CHANGELOG heading (`## X.Y.Z — YYYY-MM-DD`); merge that to `main`.
+2. Switch to the merged commit and check it: `git switch main && git pull --ff-only`, then
+   `bash scripts/check-release.sh vX.Y.Z`.
+3. Tag it and push the tag: `git tag -a vX.Y.Z -m "Sidewit X.Y.Z" && git push origin vX.Y.Z`.
+
+The tag runs `.github/workflows/release.yml`: it repeats the version check (the tagged commit
+must be on `main`), runs the regular checks, builds both multi-architecture images before
+pushing either to GHCR (`X.Y.Z` and `X.Y`, no `latest`) and creates the GitHub Release from the
+CHANGELOG section. Never move a published tag; fix forward with a new patch version. Make the GHCR packages public after the
+first release (package settings → visibility) so `docker compose pull` works without a login.
+
 ## Security issues
 
 Follow the [security policy](SECURITY.md) rather than posting sensitive details in a public issue.

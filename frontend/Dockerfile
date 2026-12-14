@@ -1,4 +1,5 @@
-FROM node:24-alpine AS build
+# Static assets are platform-independent: build them natively, even for a foreign target.
+FROM --platform=$BUILDPLATFORM node:24-alpine AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 # .npmrc stays out of the build context (it may hold tokens); enforce engines here instead.

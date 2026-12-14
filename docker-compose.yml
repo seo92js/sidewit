@@ -1,5 +1,8 @@
 services:
   api:
+    # Released images: set SIDEWIT_VERSION (e.g. 0.1.0), then `docker compose pull` and
+    # `up --no-build`. Unset, `up --build` builds from source and tags the image `local`.
+    image: ${SIDEWIT_IMAGE_PREFIX:-ghcr.io/seo92js/sidewit}-api:${SIDEWIT_VERSION:-local}
     build: ./backend
     restart: unless-stopped
     # Must own SIDEWIT_DATA_PATH on the host (DEPLOYMENT.md).
@@ -41,6 +44,7 @@ services:
 
   # Optional management UI; `docker compose up api` runs without it.
   web:
+    image: ${SIDEWIT_IMAGE_PREFIX:-ghcr.io/seo92js/sidewit}-web:${SIDEWIT_VERSION:-local}
     build: ./frontend
     restart: unless-stopped
     logging:

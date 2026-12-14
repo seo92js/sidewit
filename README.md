@@ -6,7 +6,7 @@ Sidewit currently supports PostgreSQL operations. It reuses saved Tools and gene
 
 Sidewit is not a database proxy: it never connects to a database or executes SQL. Generate uses an LLM and requires review. Saved Tools return the same Operation for the same contract and inputs without an LLM call. Your application decides whether and how to execute it.
 
-**Status: v0.1 release candidate.** [Quick Start](#quick-start) · [Configuration](#configuration) · [API example](#api-example) · [Limitations](#limitations-and-roadmap)
+**Status: v0.1.0.** [Quick Start](#quick-start) · [Configuration](#configuration) · [API example](#api-example) · [Limitations](#limitations-and-roadmap)
 
 ## Features
 
@@ -67,11 +67,18 @@ docker compose up -d --build --wait
 curl -fsS http://127.0.0.1:8000/api/v1/health
 ```
 
+This builds the images from source. To run a published release instead, set
+`SIDEWIT_VERSION=0.1.0` in `.env` and replace the first command with
+`docker compose pull api web && docker compose up -d --wait --no-build`
+(images `ghcr.io/seo92js/sidewit-api` and `-web`, linux/amd64 and linux/arm64). Never pass
+`--build` while `SIDEWIT_VERSION` is set: it would build the checked-out source and tag it as
+that release locally, replacing the pulled image.
+
 1. Open the UI at **http://127.0.0.1:3000** and sign in. The default web administrator is **`admin` / `admin`**; set `SIDEWIT_ADMIN_USERNAME` and `SIDEWIT_ADMIN_PASSWORD` in `.env` to change it. Interactive API documentation is at http://127.0.0.1:8000/docs.
-2. Register the example Context. This previews the DDL, adds descriptions and business rules, and saves the result without calling an LLM:
+2. Register the example Context. This previews the DDL, adds descriptions and business rules, and saves the result without calling an LLM (bind paths in `docker compose run -v` must be absolute, hence `$PWD`):
 
    ```bash
-   docker compose run --rm -T --no-deps -v ./examples/ecommerce:/examples:ro api python /examples/quickstart.py --context-only
+   docker compose run --rm -T --no-deps -v "$PWD/examples/ecommerce:/examples:ro" api python /examples/quickstart.py --context-only
    ```
 
 3. In Playground, select `ecommerce`. Use the bundled question **최근 30일 서울 지역 매출 알려줘** (“Show revenue for the Seoul region over the last 30 days”), set reference time to `2026-10-02T09:00:00+09:00`, and click **Generate operation**.
@@ -124,6 +131,8 @@ See the [evaluation summary](evals/README.md#file-storage-acceptance-2026-10-12-
 
 | Variable | Purpose | Default |
 |---|---|---|
+| `SIDEWIT_VERSION` | Published image version to run (`docker compose pull`, `up --no-build`); unset builds from source as `local` | `local` |
+| `SIDEWIT_IMAGE_PREFIX` | Image name prefix (`<prefix>-api`, `<prefix>-web`), e.g. for a mirror | `ghcr.io/seo92js/sidewit` |
 | `SIDEWIT_DATA_PATH` | Host data directory mounted at `/data` | `./data` |
 | `SIDEWIT_UID` / `SIDEWIT_GID` | Non-root user that runs the API and owns the data directory ([details](docs/DEPLOYMENT.md#data-directory-owner)) | `1000` / `1000` |
 | `SIDEWIT_API_PORT` / `SIDEWIT_WEB_PORT` | Local API / UI ports | `8000` / `3000` |
@@ -162,7 +171,7 @@ See [MCP setup and client authentication](docs/MCP.md) before connecting a remot
 The base path is `/api/v1`. This command makes real LLM calls and runs **Context → DDL import → Generate → Tool draft → Save → Invoke**:
 
 ```bash
-docker compose run --rm -T --no-deps -v ./examples/ecommerce:/examples:ro api python /examples/quickstart.py
+docker compose run --rm -T --no-deps -v "$PWD/examples/ecommerce:/examples:ro" api python /examples/quickstart.py
 ```
 
 | Step | Request | Input / result |
@@ -249,7 +258,7 @@ Register reviewed aggregates under `definition.metrics` for recurring queries. T
 Run regression evaluations against a running API with a real provider configured. External API charges apply.
 
 ```bash
-docker compose run --rm -T --no-deps -v ./evals:/evals:ro api sidewit-eval run /evals/commerce --api-url http://api:8000
+docker compose run --rm -T --no-deps -v "$PWD/evals:/evals:ro" api sidewit-eval run /evals/commerce --api-url http://api:8000
 ```
 
 The suites are **regression cases exposed during development and review**, not a general NL2SQL accuracy benchmark. FakeProvider results do not measure real-model accuracy either. See [evaluation guidance](evals/README.md) for suites and result summaries, and [contributing](CONTRIBUTING.md#development-checks) for lint, test and build commands. Development parity tests use a temporary PostgreSQL instance; the product does not need one.
