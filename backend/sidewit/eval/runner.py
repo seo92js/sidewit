@@ -32,6 +32,8 @@ class ExecutionEvaluator(Protocol):
 
 class CaseResult(BaseModel):
     id: str
+    # 1-based repetition (sidewit-eval run --repeat N).
+    run: int = 1
     category: str
     question: str
     reference_time: datetime
@@ -52,6 +54,12 @@ class CaseResult(BaseModel):
     output_tokens: int | None = None
 
 
+class CasePassRate(BaseModel):
+    id: str
+    passed: int
+    runs: int
+
+
 class SuiteReport(BaseModel):
     suite: str
     api_url: str
@@ -68,10 +76,16 @@ class SuiteReport(BaseModel):
     execution_enabled: bool = False
     # Saved Tools the suite registered; None when the suite does not manage Tools.
     tools: list[str] | None = None
+    # Each case ran this many times; total/passed/failed count runs, not cases.
+    repeat: int = 1
+    pass_rates: list[CasePassRate] = []
 
 
 class EvalSetupError(Exception):
     pass
+
+
+MAX_REPEAT = 50
 
 
 async def run_suite(
@@ -79,7 +93,10 @@ async def run_suite(
     suite: Suite,
     case_ids: list[str] | None = None,
     execution: ExecutionEvaluator | None = None,
+    repeat: int = 1,
 ) -> SuiteReport:
+    if not 1 <= repeat <= MAX_REPEAT:
+        raise EvalSetupError(f"repeat must be between 1 and {MAX_REPEAT}.")
     started = datetime.now().astimezone()
     unknown = set(case_ids or []) - {c.id for c in suite.cases}
     if unknown:
@@ -93,8 +110,17 @@ async def run_suite(
     if suite.tools is not None:
         await _sync_tools(client, context["id"], suite.tools)
 
-    results = [await _run_case(client, suite, context["id"], case, execution) for case in cases]
-    meta = await _generation_meta(client, results)
+    # Whole-suite repetitions, so each run of a case meets a similar provider state. Token
+    # counts are read right away: in-memory history may evict records during long runs.
+    results: list[CaseResult] = []
+    meta: dict[str, Any] = {}
+    for run in range(1, repeat + 1):
+        for case in cases:
+            result = await _run_case(client, suite, context["id"], case, execution)
+            result.run = run
+            record = await _generation_meta(client, [result])
+            meta = meta or record  # the report header uses the first recorded generation
+            results.append(result)
     passed = sum(r.passed for r in results)
     return SuiteReport(
         suite=suite.name,
@@ -111,6 +137,15 @@ async def run_suite(
         cases=results,
         execution_enabled=execution is not None,
         tools=[t.name for t in suite.tools] if suite.tools is not None else None,
+        repeat=repeat,
+        pass_rates=[
+            CasePassRate(
+                id=case.id,
+                passed=sum(r.passed for r in results if r.id == case.id),
+                runs=repeat,
+            )
+            for case in cases
+        ],
     )
 
 
