@@ -1,8 +1,10 @@
 # Changelog
 
-## 0.1.0 — Unreleased
+## 0.1.0 — 2026-12-14
 
-Initial release candidate.
+First release. Images: `ghcr.io/seo92js/sidewit-api:0.1.0` and
+`ghcr.io/seo92js/sidewit-web:0.1.0` (linux/amd64 and linux/arm64). The breaking changes
+below are relative to earlier release-candidate builds from source.
 
 ### Breaking changes
 
@@ -34,6 +36,14 @@ Initial release candidate.
 - Every successful `POST /generate` response now returns `operations`, even for a single
   generated SQL or metric result. Read operation, validation, metric_binding and tool_suggestion
   from each step instead of the top level. No legacy response mode is retained.
+
+### Distribution
+
+- Version tags publish `sidewit-api` and `sidewit-web` images to GHCR (linux/amd64 and
+  linux/arm64, with provenance and SBOM) and create the GitHub Release from this file. Compose
+  runs a published release with `SIDEWIT_VERSION` (`docker compose pull`, `up --no-build`);
+  building from source is unchanged. `scripts/check-release.sh` verifies the tag, versions,
+  dated CHANGELOG heading and that the commit is on `main` before anything is published.
 
 ### Providers
 

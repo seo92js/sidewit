@@ -42,7 +42,7 @@ repository root, with the stack running:
 
 ```bash
 mkdir -p eval-results
-docker compose run --rm -T --no-deps -v ./evals:/evals:ro -v ./eval-results:/results \
+docker compose run --rm -T --no-deps -v "$PWD/evals:/evals:ro" -v "$PWD/eval-results:/results" \
   api sidewit-eval run /evals/library --api-url http://api:8000 --out /results/library.json
 ```
 
@@ -90,6 +90,22 @@ SQL; one produced the wrong result. For `intro_paid_booking_count`, the model bo
 matching bookings. This is a semantic value-extraction failure, not a database or evaluator
 error. The run reported 57,742 input and 6,030 output tokens; summed Generate request latency
 was 94.4 seconds. Results can vary across model calls. The local JSON report is ignored by Git.
+
+### Release check — 0.1.0 (2026-12-14 KST)
+
+Both providers, on the release commit, with execution row checks:
+
+| Provider / model | tool-workshops | execution-workshops |
+|---|---:|---:|
+| OpenAI / `gpt-6-luna` | 13/13 | 24/24 |
+| Gemini / `gemini-3.1-flash-lite` | 13/13 (45,345 / 1,525 tokens) | 24/24 (62,388 / 3,929 tokens) |
+
+The ecommerce quickstart (DDL → Context → Generate → Tool draft → save → invoke) completed
+with both providers, binding `서울` and the server-computed 30-day period. tool-workshops
+covers saved Tools, a mixed plan, `ambiguous` and `unanswerable`. Not re-run for this
+release: commerce, library, metric-library and hybrid-library (last full runs in October and
+November above), browser click-through, and OpenAI-compatible servers other than the official
+API. One run per suite; these are exposed regression cases, not an accuracy benchmark.
 
 ### Known values (2026-12-14 KST)
 

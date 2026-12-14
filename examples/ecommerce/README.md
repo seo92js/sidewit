@@ -17,7 +17,7 @@ Sidewit does not execute the DDL or generated SQL. Start the stack with the root
 From the repository root:
 
 ```bash
-docker compose run --rm -T --no-deps -v ./examples/ecommerce:/examples:ro api python /examples/quickstart.py --context-only
+docker compose run --rm -T --no-deps -v "$PWD/examples/ecommerce:/examples:ro" api python /examples/quickstart.py --context-only
 ```
 
 This does not call an LLM. It previews the DDL, checks warnings, adds descriptions and rules,
@@ -34,7 +34,7 @@ Remember: DDL alone does not define business meaning.
 With a real provider configured:
 
 ```bash
-docker compose run --rm -T --no-deps -v ./examples/ecommerce:/examples:ro api python /examples/quickstart.py
+docker compose run --rm -T --no-deps -v "$PWD/examples/ecommerce:/examples:ro" api python /examples/quickstart.py
 ```
 
 This calls the provider and, on `ok`, saves and invokes a Tool. It returns SQL and binding values,
@@ -63,7 +63,7 @@ limitations are in the [evaluation guide](../../evals/README.md).
 ## Registered metric variant
 
 ```bash
-docker compose run --rm -T --no-deps -v ./examples/ecommerce:/examples:ro api python /examples/quickstart.py --metric-contracts --context-name metric_commerce --tool-name metric_revenue
+docker compose run --rm -T --no-deps -v "$PWD/examples/ecommerce:/examples:ro" api python /examples/quickstart.py --metric-contracts --context-name metric_commerce --tool-name metric_revenue
 ```
 
 The server compiles the aggregate, fixed status filter and period bounds from

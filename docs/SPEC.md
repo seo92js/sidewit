@@ -1028,7 +1028,7 @@ The commerce suite has 18 cases (`ok`: 12, `ambiguous`: 3, `unanswerable`: 3). P
 Requests go to a running Sidewit API. Provider and model follow server configuration.
 
 ```bash
-docker compose run --rm --no-deps -v ./evals:/evals:ro api sidewit-eval run /evals/commerce --api-url http://api:8000
+docker compose run --rm --no-deps -v "$PWD/evals:/evals:ro" api sidewit-eval run /evals/commerce --api-url http://api:8000
 ```
 
 For an execution-result baseline, use `bash scripts/run-execution-eval.sh [--suite
