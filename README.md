@@ -20,6 +20,7 @@ Sidewit is not a database proxy: it never connects to a database or executes SQL
 | SQL metric contracts | Compile registered aggregates, joins, fixed filters and periods into SQL |
 | MCP | Optional `/mcp` endpoint for discovery, generation and saved Tool invocation |
 | Management UI | Edit Contexts, review generated Operations, save and invoke Tools |
+| Config bundles | Export Contexts and Tools as YAML for Git review, validate them offline in CI, import them into another server |
 
 Use **Enable/Disable** in the Tools list or editor to keep a Tool without using it. Disabled
 Tools are excluded from automatic selection and direct invocation. Re-enabling checks the
@@ -252,6 +253,27 @@ ranking, full SQL each); generation details list which Tools were sent. New draf
 ### SQL metric contracts
 
 Register reviewed aggregates under `definition.metrics` for recurring queries. The model selects a metric, inputs and period; the server compiles the SQL. If no metric fits, the model can write SQL instead. Set `allow_generated_sql: false` on the Context to disable new model-written SQL; saved Tools can still be selected. Set `require_metric: true` on a request to bypass Tool selection and require the metric path. **Contract compilation does not prove that the model chose the right metric or values.** See [metric contracts](docs/METRIC_CONTRACTS.md) for the format, examples and Tool rebuild behavior.
+
+## Config bundles
+
+Keep reviewed SQL in Git: export a server's Contexts and Tools as YAML (one file per Tool,
+SQL as a readable block), review changes in pull requests, validate them offline in CI and
+import them into another environment.
+
+```bash
+# From a running stack (the bundle directory must be writable by SIDEWIT_UID):
+docker compose run --rm -T --no-deps -v "$PWD/sidewit-config:/bundle" api \
+  sidewit export /bundle --api-url http://api:8000
+# Offline, no server or LLM: the same checks the API runs on save.
+docker compose run --rm -T --no-deps -v "$PWD/sidewit-config:/bundle:ro" api sidewit validate /bundle
+# Apply to a server; --dry-run first, --prune also deletes Tools the bundle no longer lists.
+docker compose run --rm -T --no-deps -v "$PWD/sidewit-config:/bundle:ro" api \
+  sidewit import /bundle --api-url http://api:8000 --dry-run
+```
+
+In CI, run `sidewit validate` with the API image, e.g.
+`docker run --rm -v "$PWD/sidewit-config:/bundle:ro" ghcr.io/seo92js/sidewit-api:<version> sidewit validate /bundle`
+(or an image built from `backend/`). See the [bundle format](docs/SPEC.md#12-config-bundles).
 
 ## Evaluation and development checks
 

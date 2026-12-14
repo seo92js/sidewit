@@ -8,44 +8,19 @@ report records them. Exit code 1 if any case fails.
 
 import argparse
 import asyncio
-import math
 import os
 import sys
 from collections import Counter
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
 import yaml
 
+from sidewit.cli_args import api_url as _api_url
+from sidewit.cli_args import positive_timeout as _timeout
 from sidewit.eval.cases import load_suite
 from sidewit.eval.runner import MAX_REPEAT, CaseResult, EvalSetupError, SuiteReport, run_suite
 from sidewit.security import redact
-
-
-def _api_url(value: str) -> str:
-    try:
-        parsed = urlsplit(value)
-        # Accessing port also validates numeric syntax and range.
-        _ = parsed.port
-        url = httpx.URL(value)
-    except (httpx.InvalidURL, ValueError) as e:
-        raise argparse.ArgumentTypeError("API URL is malformed.") from e
-    if url.scheme not in {"http", "https"} or not url.host:
-        raise argparse.ArgumentTypeError("API URL must be an absolute HTTP(S) URL.")
-    if url.userinfo or url.query or url.fragment:
-        raise argparse.ArgumentTypeError("API URL must not include credentials, query or fragment.")
-    return value
-
-
-def _timeout(value: str) -> float:
-    try:
-        result = float(value)
-    except ValueError as e:
-        raise argparse.ArgumentTypeError("timeout must be a positive number") from e
-    if not math.isfinite(result) or result <= 0:
-        raise argparse.ArgumentTypeError("timeout must be a positive number")
-    return result
 
 
 def _repeat(value: str) -> int:

@@ -24,6 +24,7 @@ dependencies = [
 ]
 
 [project.scripts]
+sidewit = "sidewit.bundle.cli:main"
 sidewit-eval = "sidewit.eval.cli:main"
 
 [dependency-groups]
