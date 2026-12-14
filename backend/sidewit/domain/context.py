@@ -1,3 +1,5 @@
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -18,6 +20,8 @@ NAME_PATTERN = r"^[^.\s]+$"
 REF_PATTERN = r"^[^.\s]+\.[^.\s]+$"
 
 ScalarValue = str | int | float | bool
+MAX_KNOWN_VALUES = 200
+MAX_VALUE_ALIASES = 200
 
 
 class ContextField(BaseModel):
@@ -32,6 +36,17 @@ class ContextField(BaseModel):
     # declared by the developer). Empty: unrestricted. Values compared with the field must be
     # one of these, spelled exactly.
     allowed_values: list[ScalarValue] = []
+    # Values the text field is known to hold, spelled as stored; others may exist. Shown to
+    # the model so it binds stored spellings; an unlisted value only warns.
+    known_values: list[str] = Field(default=[], max_length=MAX_KNOWN_VALUES)
+    # User wording -> stored value (e.g. "AI 입문 워크숍" -> "AI 입문", "취소" -> "CANCELLED").
+    # Values the model binds that match an alias are replaced with its stored value.
+    value_aliases: dict[str, str] = Field(default={}, max_length=MAX_VALUE_ALIASES)
+
+
+def value_key(value: str) -> str:
+    """How aliases match: Unicode-width, case and whitespace insensitive."""
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", value)).strip().casefold()
 
 
 class Resource(BaseModel):
@@ -154,6 +169,7 @@ def definition_issues(definition: ContextDefinition) -> list[Issue]:
     for resource in definition.resources:
         for field in resource.fields:
             issues += allowed_value_issues(resource, field)
+            issues += value_hint_issues(resource, field)
 
     return issues + metric_issues(definition)
 
@@ -174,6 +190,56 @@ def allowed_value_issues(resource: Resource, field: ContextField) -> list[Issue]
                 message=f"Allowed values of '{ref}' must be {kind} values.",
                 ref=ref,
             )
+        )
+    return issues
+
+
+def value_hint_issues(resource: Resource, field: ContextField) -> list[Issue]:
+    """known_values and value_aliases must describe stored text values unambiguously."""
+    ref = f"{resource.name}.{field.name}"
+    issues: list[Issue] = []
+
+    def bad(code: str, message: str) -> None:
+        issues.append(Issue(code=code, message=message, ref=ref))
+
+    kind = field_type(field)
+    if (field.known_values or field.value_aliases) and kind not in (None, "string"):
+        bad("invalid_value_hints", f"Known values and aliases of '{ref}' need a text field.")
+        return issues
+    if field.known_values:
+        if field.allowed_values:
+            bad(
+                "invalid_known_values",
+                f"'{ref}' has allowed_values (the complete list); remove known_values.",
+            )
+        keys = [value_key(v) for v in field.known_values]
+        if any(not k for k in keys):
+            bad("invalid_known_values", f"Known values of '{ref}' must not be blank.")
+        if len(set(keys)) != len(keys):
+            bad("invalid_known_values", f"'{ref}' repeats a known value.")
+    stored = [v for v in [*field.allowed_values, *field.known_values] if isinstance(v, str)]
+    stored_keys = {value_key(v) for v in stored}
+    alias_keys = [value_key(a) for a in field.value_aliases]
+    if any(not k for k in alias_keys):
+        bad("invalid_value_aliases", f"Aliases of '{ref}' must not be blank.")
+    if len(set(alias_keys)) != len(alias_keys):
+        bad("invalid_value_aliases", f"'{ref}' repeats an alias.")
+    targets = [value_key(v) for v in field.value_aliases.values()]
+    if any(not t for t in targets):
+        bad("invalid_value_aliases", f"Aliases of '{ref}' must map to a non-blank value.")
+    if set(targets) & set(alias_keys):
+        bad("invalid_value_aliases", f"Aliases of '{ref}' must map to stored values, not aliases.")
+    if overlap := sorted(a for a in field.value_aliases if value_key(a) in stored_keys):
+        bad(
+            "invalid_value_aliases",
+            f"Aliases of '{ref}' must differ from its stored values: {', '.join(overlap)}",
+        )
+    if (field.allowed_values or field.known_values) and (
+        unknown := sorted({v for v in field.value_aliases.values() if v not in stored})
+    ):
+        bad(
+            "invalid_value_aliases",
+            f"Aliases of '{ref}' must map to its allowed or known values: {', '.join(unknown)}",
         )
     return issues
 

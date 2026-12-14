@@ -78,6 +78,10 @@ def _metric_json(definition: ContextDefinition, metric: MetricDefinition) -> dic
         field = field_for(definition, param.field)
         if field is not None and field.allowed_values:
             item["allowed_values"] = field.allowed_values
+        if field is not None and field.known_values:
+            item["known_values"] = field.known_values  # stored spellings; others may exist
+        if field is not None and field.value_aliases:
+            item["value_aliases"] = field.value_aliases  # user wording -> stored value
     data["time_field_descriptions"] = {
         ref: field.description
         for ref in metric.time_fields

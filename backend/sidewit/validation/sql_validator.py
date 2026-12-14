@@ -6,9 +6,11 @@ whether Business Rules or metric definitions were applied. Invalid SQL is report
 rewritten.
 """
 
+import difflib
 import re
 from collections.abc import Collection, Iterator
 from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from typing import Any
 
 from pydantic import BaseModel
@@ -141,6 +143,11 @@ class OperationAnalysis:
     # Placeholder -> allowed values of the enum-like field(s) it is compared with (the
     # intersection when it is compared with several). Used to constrain Tool inputs.
     parameter_allowed: dict[str, list[Any]]
+    # Placeholder -> fields it is compared with by (in)equality, its value reaching them
+    # unchanged. Used to apply Context value aliases.
+    parameter_fields: dict[str, set[tuple[str, str]]] = dataclass_field(default_factory=dict)
+    # Placeholder -> how many of its occurrences are such comparisons.
+    parameter_compared: dict[str, int] = dataclass_field(default_factory=dict)
 
 
 def validate_sql_operation(
@@ -184,7 +191,12 @@ def analyze_sql_operation(
     try:
         validator = _Validator(statement, dialect, context, declared_params, values, policy)
         result = validator.run()
-        return OperationAnalysis(result, validator.parameter_allowed)
+        return OperationAnalysis(
+            result,
+            validator.parameter_allowed,
+            validator.parameter_fields,
+            {name: len(nodes) for name, nodes in validator.parameter_nodes.items()},
+        )
     except (RecursionError, SqlComplexityError):
         # Includes type parsing and lineage analysis, not just the initial SQL parse.
         return OperationAnalysis(
@@ -297,6 +309,15 @@ class _Validator:
         self.constant_literals: set[int] = set()
         # placeholder -> allowed values of the enum-like field it is compared with.
         self.parameter_allowed: dict[str, list[Any]] = {}
+        self.parameter_fields: dict[str, set[FieldRef]] = {}
+        self.parameter_nodes: dict[str, set[int]] = {}
+        # (resource, field) -> known stored values of a text field (not exhaustive).
+        self.known: dict[FieldRef, list[str]] = {
+            (r.name, f.name): f.known_values
+            for r in context.resources
+            for f in r.fields
+            if f.known_values
+        }
         self.relations: set[tuple[str | None, str | None]] = set()
         for relation in context.relations:
             a, b = context.canonical_ref(relation.from_), context.canonical_ref(relation.to)
@@ -347,6 +368,7 @@ class _Validator:
             else:
                 self._check_allowed_values(comparisons)
                 self._check_constants(comparisons)
+                self._check_known_values(comparisons)
         if (not analyzed or self.analysis.unscoped) and (
             self.allowed or (self.constants and not self.policy.allow_constant_parameters)
         ):
@@ -676,6 +698,39 @@ class _Validator:
         for field, op, other in comparisons:
             if field in self.allowed and op in EQUALITY:
                 self._check_allowed_value(field, other)
+
+    # known values ----------------------------------------------------------------------
+
+    def _check_known_values(self, comparisons: list) -> None:
+        """Records which fields each parameter is compared with, and warns when a value
+        compared with a field that lists known values is not one of them (others may exist,
+        so this never fails validation)."""
+        for field_ref, op, other in comparisons:
+            if op not in EQUALITY or other.kind != "expression":
+                continue
+            value, placeholder, preserving = self._resolve(field_ref, other)
+            if placeholder is not None and preserving:
+                self.parameter_fields.setdefault(placeholder.name, set()).add(field_ref)
+                self.parameter_nodes.setdefault(placeholder.name, set()).add(id(placeholder))
+            known = self.known.get(field_ref)
+            if not known or value is _MISSING or value is None:
+                continue
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, str) and item not in known:
+                    close = difflib.get_close_matches(item, known, n=3, cutoff=0.5)
+                    hint = (
+                        " Close known values: " + ", ".join(repr(v) for v in close) + "."
+                        if close
+                        else ""
+                    )
+                    self.warnings.append(
+                        Issue(
+                            code="value_not_known",
+                            message=f"{item!r} is not a known value of "
+                            f"{'.'.join(field_ref)}.{hint}",
+                            ref=".".join(field_ref),
+                        )
+                    )
 
     # registered constants --------------------------------------------------------------
 

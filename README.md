@@ -12,7 +12,7 @@ Sidewit is not a database proxy: it never connects to a database or executes SQL
 
 | Feature | What it does |
 |---|---|
-| Context | Manage schemas, relations, descriptions and business rules; import DDL |
+| Context | Manage schemas, relations, descriptions, business rules, known values and value aliases; import DDL |
 | Generate | Select a matching saved Tool first; otherwise produce SQL drafts, or return `ambiguous` / `unanswerable` |
 | Tool plans | Return 1–5 independent operations, reusing saved Tools and generating uncovered parts |
 | Static validation | Check statement type, Context tables and columns, parameter contracts, and supported value policies |
@@ -105,7 +105,7 @@ SIDEWIT_LLM_MODEL=gemini-3.1-flash-lite
 GEMINI_API_KEY=<your-gemini-api-key>
 ```
 
-See the [evaluation summary](evals/README.md#file-storage-acceptance-2026-10-12-kst) for real-provider integration results and known value-translation failures. Apply configuration changes with `docker compose up -d --wait`.
+See the [evaluation summary](evals/README.md#file-storage-acceptance-2026-10-12-kst) for real-provider integration results and known value-translation failures; list stored spellings as a field's `known_values` and map common wording with `value_aliases` to reduce them. Apply configuration changes with `docker compose up -d --wait`.
 
 | Variable | Purpose | Default |
 |---|---|---|

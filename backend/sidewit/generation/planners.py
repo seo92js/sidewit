@@ -46,6 +46,7 @@ from sidewit.validation.sql_validator import (
     generate_policy,
     validate_sql_operation,
 )
+from sidewit.validation.value_aliases import apply_value_aliases, with_warnings
 
 
 class InvalidGenerateRequest(Exception):
@@ -201,19 +202,26 @@ class SqlPlanner(_PlannerBase):
         )
         parameters.update(periods.values)
 
+        statement = output.statement or ""
+        parameters, alias_warnings = apply_value_aliases(
+            statement, self.dialect, self.definition, parameter_types, parameters
+        )
         operation = SqlOperation(
             dialect=self.dialect,
-            statement=output.statement or "",
+            statement=statement,
             parameters=parameters,
             parameter_types=parameter_types,
         )
-        validation = validate_sql_operation(
-            operation.statement,
-            self.dialect,
-            self.definition,
-            operation.parameter_types,
-            operation.parameters,
-            replace(generate_policy(self.request.intent), period_parameters=periods.parameters),
+        validation = with_warnings(
+            validate_sql_operation(
+                operation.statement,
+                self.dialect,
+                self.definition,
+                operation.parameter_types,
+                operation.parameters,
+                replace(generate_policy(self.request.intent), period_parameters=periods.parameters),
+            ),
+            alias_warnings,
         )
         if duplicates or periods.errors:
             validation = validation.model_copy(
@@ -274,13 +282,24 @@ class MetricPlanner(_PlannerBase):
         # The server built this SQL from the contract; re-check it structurally anyway. User
         # values are parameters by construction, so no request-literal check is needed.
         operation = compiled.operation
-        validation = validate_sql_operation(
+        aliased, alias_warnings = apply_value_aliases(
             operation.statement,
             self.dialect,
             self.definition,
             operation.parameter_types,
             operation.parameters,
-            CONTRACT_POLICY,
+        )
+        operation = operation.model_copy(update={"parameters": aliased})
+        validation = with_warnings(
+            validate_sql_operation(
+                operation.statement,
+                self.dialect,
+                self.definition,
+                operation.parameter_types,
+                operation.parameters,
+                CONTRACT_POLICY,
+            ),
+            alias_warnings,
         )
         validation = validation.model_copy(
             update={"checks": [*validation.checks, "metric_contract"]}

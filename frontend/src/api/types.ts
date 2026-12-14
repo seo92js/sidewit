@@ -22,6 +22,10 @@ export interface ContextField {
   nullable?: boolean;
   /** Every value an enum-like field holds; generated SQL and Tool inputs must use one exactly. */
   allowed_values?: ScalarValue[];
+  /** Values a text field is known to hold, spelled as stored; others may exist. */
+  known_values?: string[];
+  /** User wording → stored value; applied to values Generate binds. */
+  value_aliases?: Record<string, string>;
 }
 
 export interface Resource {

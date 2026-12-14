@@ -26,7 +26,7 @@ from sidewit.domain.dialect import (
     user_type_identity,
 )
 from sidewit.domain.issue import Issue
-from sidewit.domain.metric import metric_issues
+from sidewit.domain.metric import field_type, metric_issues
 from sidewit.domain.params import exact_number, matches_allowed_value
 from sidewit.sql import COMPLEXITY_MESSAGE, parse_sql
 
@@ -131,6 +131,7 @@ def _import_ddl(
                     )
                 )
                 field_.allowed_values = []
+            warnings += _reconcile_value_hints(resource, field_)
     if draft.metrics:
         warnings.extend(
             Issue(code="metric_invalid", message=f"Metric {issue.ref}: {issue.message}")
@@ -416,6 +417,43 @@ def _merge_resources(
 
     merged.extend(parsed_by_name.values())
     return merged
+
+
+def _reconcile_value_hints(resource: Resource, field_: ContextField) -> list[Issue]:
+    """Keeps known values and aliases consistent with the merged type and allowed values, so
+    the preview stays savable: a complete DDL list supersedes known values, a non-text type
+    drops both, and aliases whose target is no longer stored are removed."""
+    ref = f"{resource.name}.{field_.name}"
+    if not field_.known_values and not field_.value_aliases:
+        return []
+    if field_type(field_) not in (None, "string"):
+        field_.known_values, field_.value_aliases = [], {}
+        return [
+            Issue(
+                code="value_hints_dropped",
+                message=f"Known values and aliases of '{ref}' were removed: it is not text.",
+            )
+        ]
+    found: list[Issue] = []
+    if field_.allowed_values and field_.known_values:
+        field_.known_values = []
+        found.append(
+            Issue(
+                code="value_hints_dropped",
+                message=f"Known values of '{ref}' were replaced by its DDL allowed values.",
+            )
+        )
+    stored = {v for v in [*field_.allowed_values, *field_.known_values] if isinstance(v, str)}
+    if stored and (stale := sorted(a for a, v in field_.value_aliases.items() if v not in stored)):
+        field_.value_aliases = {a: v for a, v in field_.value_aliases.items() if a not in stale}
+        found.append(
+            Issue(
+                code="value_hints_dropped",
+                message=f"Aliases of '{ref}' no longer matching a stored value were removed: "
+                + ", ".join(stale),
+            )
+        )
+    return found
 
 
 def _has_relation(relations: list[Relation], relation: Relation) -> bool:

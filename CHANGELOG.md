@@ -35,6 +35,17 @@ Initial release candidate.
   generated SQL or metric result. Read operation, validation, metric_binding and tool_suggestion
   from each step instead of the top level. No legacy response mode is retained.
 
+### Context values
+
+- Text fields can declare `known_values` (stored spellings of an open-ended set, such as
+  titles or cities) and `value_aliases` (user wording → stored value, such as
+  `AI 입문 워크숍 → AI 입문` or `취소 → CANCELLED`). Both appear on the field's line in
+  generation prompts. Values the model binds that match an alias are replaced before
+  validation (`value_alias_applied` warning) when every use of the parameter is an
+  equality with aliased fields; values outside `known_values` in generated SQL and metric
+  operations warn with close matches (`value_not_known`). Direct Tool invocation is unchanged.
+  Edit both in the Context schema editor; DDL merges drop hints that no longer fit.
+
 ### Evaluation
 
 - Golden suites can register saved Tools with an optional `tools.yaml`; the runner keeps the
