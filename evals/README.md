@@ -49,6 +49,14 @@ docker compose run --rm -T --no-deps -v "$PWD/evals:/evals:ro" -v "$PWD/eval-res
 Exit code: 0 all passed, 1 some case failed, 2 setup error. The default run executes no SQL.
 Run results are not committed to the repository.
 
+`--repeat N` runs every case N times and reports pass rates (`PASS 5/5`, `FLAKY 3/5`,
+`FAIL 0/5`, with counted failure reasons); `--markdown PATH` writes the same results as a
+table. Provider answers vary between calls, so measure prompt or model changes with 3-5 runs.
+`bash scripts/run-eval.sh --suite <name> [--repeat N] [case_id ...]` does all of this in
+disposable containers (row checks for execution-workshops and tool-workshops), and the
+manual **Real-provider evaluation** GitHub Actions workflow runs it with repository secrets
+(see [contributing](../CONTRIBUTING.md#real-provider-evaluation)).
+
 ## Execution-result baseline
 
 Configure a real provider in `.env`, then run from the repository root:
@@ -90,6 +98,30 @@ SQL; one produced the wrong result. For `intro_paid_booking_count`, the model bo
 matching bookings. This is a semantic value-extraction failure, not a database or evaluator
 error. The run reported 57,742 input and 6,030 output tokens; summed Generate request latency
 was 94.4 seconds. Results can vary across model calls. The local JSON report is ignored by Git.
+
+### Structural suites and repeats (2026-12-14 KST)
+
+First runs with `scripts/run-eval.sh`, one run per suite on the current prompts
+(`generate_v11`, `hybrid_v6`, `metric_plan_v3`):
+
+| Provider / model | commerce | library | metric-library | hybrid-library |
+|---|---:|---:|---:|---:|
+| OpenAI / `gpt-6-luna` | 18/18 | 8/9 | 9/10 | 9/9 |
+| Gemini / `gemini-3.1-flash-lite` | 15/18 | 7/9 | 10/10 | 9/9 |
+
+Repeating the failures shows which were noise:
+
+- Gemini commerce `revenue_by_region`, `total_revenue` and `order_count_excludes_cancelled`
+  (rule constants bound as parameters) passed **3/3** each on repeat; OpenAI library
+  `rentals_over_fee` (missing the `VOID` exclusion) passed **3/3**. Intermittent.
+- The `京都` value translation persists with OpenAI: hybrid-library
+  `metric_route_regional_fees` passed **3/5** (twice bound as a translation, not `京都`), and
+  metric-library `kyoto_fees_join` failed the same way. Gemini passed it **5/5**. These
+  fixture Contexts declare no `known_values` or `value_aliases` for the zone field.
+- Gemini library `members_in_sapporo` and `parcels_explicit_registered_at` failed the
+  `COUNT(*)` expectation once; not repeated yet.
+
+Single runs both hide and invent failures: compare prompt or model changes with `--repeat`.
 
 ### Release check — 0.1.0 (2026-12-14 KST)
 

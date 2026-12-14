@@ -68,6 +68,15 @@ Real evaluations are separate from automated tests. They send fixture Contexts a
 to the configured provider and incur API charges. Use only data you are authorized to send;
 never run them automatically for untrusted pull requests.
 
+Locally, `bash scripts/run-eval.sh --suite <name> [--repeat N]` runs a suite in disposable
+containers with the provider from `.env`. On GitHub, run the **Real-provider evaluation**
+workflow (Actions → Run workflow; manual only) after adding `OPENAI_API_KEY` and/or
+`GEMINI_API_KEY` as repository secrets: choose provider, model, suites and runs per case; the
+job summary shows pass rates and the reports are kept as an artifact for 30 days. The
+workflow runs on the selected branch's code, never on fork pull requests. Use `--repeat` of
+3-5 before and after a prompt or model change: single runs hide cases that pass only
+sometimes.
+
 Follow the [evaluation guide](evals/README.md). Record the model, code revision, fixture and
 prompt versions, pass/fail counts and failure explanations. Keep raw outputs outside version
 control; share sanitized summaries when relevant. FakeProvider results verify pipeline

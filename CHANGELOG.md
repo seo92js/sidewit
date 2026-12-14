@@ -65,6 +65,11 @@ below are relative to earlier release-candidate builds from source.
 
 ### Evaluation
 
+- `sidewit-eval run --repeat N` runs a suite N times and reports per-case pass rates (PASS,
+  FLAKY, FAIL with counted failure reasons); `--markdown` writes a summary table.
+  `scripts/run-eval.sh` runs any suite in disposable containers with repeats, and a manual
+  **Real-provider evaluation** GitHub Actions workflow runs suites with repository secrets,
+  posting pass rates to the job summary.
 - Golden suites can register saved Tools with an optional `tools.yaml`; the runner keeps the
   suite Context's Tools exactly in sync. Step expectations add `tool`, `origin` and
   `argument_sources`, and multi-operation cases can carry one `references` entry per step.

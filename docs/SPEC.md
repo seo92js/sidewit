@@ -1040,8 +1040,9 @@ have a `reference`, or one `references` entry per expected step. The production 
 [evaluation guidance](../evals/README.md#execution-result-baseline).
 
 - Defaults: `--api-url http://localhost:8000`, `--timeout 120` seconds. Use `SIDEWIT_API_KEY` or `--api-key` when authentication is enabled. Select cases with `--case` and write JSON reports with `--out`.
+- `--repeat N` (1-50) runs the whole selected suite N times after one Context/Tool sync. Reports keep every run (`run` on each case result; `total`/`passed`/`failed` count runs) plus `pass_rates` per case; the text output groups each case as PASS, FLAKY or FAIL with `passed/runs` and counted distinct failures. The exit code is 0 only when every run passed. `--markdown PATH` also writes a Markdown table of the same results, for pull requests or CI job summaries.
 - Create the suite's Context if missing; update it with `expected_version` when it differs from the fixture. It remains after evaluation, with the suite's Tools when `tools.yaml` exists.
-- Exit codes: 0 for all cases passing, 1 for case failures, 2 for setup, connection or report errors.
+- Exit codes: 0 when every case run passed, 1 for case failures, 2 for setup, connection or report errors.
 - Real-provider runs call an LLM and are excluded from default CI. Do not report CI FakeProvider results as real-model quality.
 
 ---

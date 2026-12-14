@@ -1,0 +1,97 @@
+name: Real-provider evaluation
+
+# Manual only: every run calls a paid LLM provider. Add OPENAI_API_KEY and/or GEMINI_API_KEY
+# as repository secrets first (Settings -> Secrets and variables -> Actions).
+on:
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: LLM provider
+        type: choice
+        options: [openai, gemini]
+        default: openai
+      model:
+        description: Model (empty = gpt-6-luna for openai, gemini-3.1-flash-lite for gemini)
+        type: string
+        default: ''
+      suites:
+        description: Space-separated suites under evals/
+        type: string
+        default: tool-workshops execution-workshops
+      repeat:
+        description: Runs per case (1-50)
+        type: number
+        default: 1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: eval-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      SIDEWIT_LLM_PROVIDER: ${{ inputs.provider }}
+      MODEL_INPUT: ${{ inputs.model }}
+      SUITES: ${{ inputs.suites }}
+      REPEAT: ${{ inputs.repeat }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check inputs and the provider key
+        env:
+          OPENAI_API_KEY: ${{ inputs.provider == 'openai' && secrets.OPENAI_API_KEY || '' }}
+          GEMINI_API_KEY: ${{ inputs.provider == 'gemini' && secrets.GEMINI_API_KEY || '' }}
+        run: |
+          case "$SIDEWIT_LLM_PROVIDER" in
+            openai) default=gpt-6-luna; key="$OPENAI_API_KEY"; name=OPENAI_API_KEY ;;
+            gemini) default=gemini-3.1-flash-lite; key="$GEMINI_API_KEY"; name=GEMINI_API_KEY ;;
+          esac
+          if [[ -z "$key" ]]; then
+            echo "::error::Add the $name repository secret to run this evaluation."
+            exit 1
+          fi
+          model="${MODEL_INPUT:-$default}"
+          if [[ ! "$model" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+            echo "::error::Invalid model name."
+            exit 1
+          fi
+          if [[ -z "${SUITES// /}" ]]; then
+            echo "::error::Choose at least one suite."
+            exit 1
+          fi
+          for suite in $SUITES; do
+            if [[ ! "$suite" =~ ^[a-z0-9-]+$ || ! -f "evals/$suite/cases.yaml" ]]; then
+              echo "::error::Unknown suite: $suite"
+              exit 1
+            fi
+          done
+          echo "SIDEWIT_LLM_MODEL=$model" >> "$GITHUB_ENV"
+      - name: Run suites
+        id: run
+        env:
+          OPENAI_API_KEY: ${{ inputs.provider == 'openai' && secrets.OPENAI_API_KEY || '' }}
+          GEMINI_API_KEY: ${{ inputs.provider == 'gemini' && secrets.GEMINI_API_KEY || '' }}
+        run: |
+          status=0
+          for suite in $SUITES; do
+            echo "::group::$suite"
+            bash scripts/run-eval.sh --suite "$suite" --repeat "$REPEAT" || status=$?
+            echo "::endgroup::"
+            if [[ "$status" -ge 2 ]]; then break; fi
+          done
+          for summary in eval-results/*.md; do
+            [[ -f "$summary" ]] && { cat "$summary"; echo; } >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$status"
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-${{ inputs.provider }}-${{ github.run_id }}
+          path: eval-results/
+          if-no-files-found: ignore
+          retention-days: 30

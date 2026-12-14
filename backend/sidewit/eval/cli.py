@@ -11,6 +11,7 @@ import asyncio
 import math
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -18,7 +19,7 @@ import httpx
 import yaml
 
 from sidewit.eval.cases import load_suite
-from sidewit.eval.runner import EvalSetupError, SuiteReport, run_suite
+from sidewit.eval.runner import MAX_REPEAT, CaseResult, EvalSetupError, SuiteReport, run_suite
 from sidewit.security import redact
 
 
@@ -47,6 +48,16 @@ def _timeout(value: str) -> float:
     return result
 
 
+def _repeat(value: str) -> int:
+    try:
+        result = int(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError("repeat must be an integer") from e
+    if not 1 <= result <= MAX_REPEAT:
+        raise argparse.ArgumentTypeError(f"repeat must be between 1 and {MAX_REPEAT}")
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sidewit-eval")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -57,6 +68,13 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--case", action="append", dest="cases", help="run only this case id")
     run.add_argument("--out", type=Path, help="write the JSON report here")
     run.add_argument("--timeout", type=_timeout, default=120.0)
+    run.add_argument(
+        "--repeat",
+        type=_repeat,
+        default=1,
+        help=f"run every case N times (1-{MAX_REPEAT}) and report pass rates",
+    )
+    run.add_argument("--markdown", type=Path, help="also write a Markdown summary here")
     run.add_argument(
         "--execution-url",
         help="compare result rows in an isolated PostgreSQL _eval database",
@@ -69,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
         report = asyncio.run(_run(args, suite, headers))
         if args.out:
             args.out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        if args.markdown:
+            args.markdown.write_text(render_markdown(report), encoding="utf-8")
     except httpx.HTTPError as e:
         print(f"error: API request failed ({type(e).__name__})", file=sys.stderr)
         return 2
@@ -83,11 +103,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 async def _run(args, suite, headers) -> SuiteReport:
+    repeat = getattr(args, "repeat", 1)
     async with httpx.AsyncClient(
         base_url=args.api_url.rstrip("/") + "/api/v1", headers=headers, timeout=args.timeout
     ) as client:
         if not getattr(args, "execution_url", None):
-            return await run_suite(client, suite, args.cases)
+            return await run_suite(client, suite, args.cases, repeat=repeat)
         try:
             from sidewit.eval.execution import PostgresExecutionEvaluator
         except ImportError as e:
@@ -95,45 +116,121 @@ async def _run(args, suite, headers) -> SuiteReport:
                 "Execution evaluation requires the backend dev dependencies."
             ) from e
         async with PostgresExecutionEvaluator(args.execution_url) as execution:
-            return await run_suite(client, suite, args.cases, execution)
+            return await run_suite(client, suite, args.cases, execution, repeat=repeat)
 
 
-def render(report: SuiteReport) -> str:
-    lines = [
+def _header(report: SuiteReport) -> str:
+    return (
         f"suite {report.suite} · context v{report.context_version} · "
         f"provider {report.provider} · model {report.model} · prompt {report.prompt_version}"
         + (" · execution rows checked" if report.execution_enabled else "")
-        + (f" · {len(report.tools)} saved tools" if report.tools is not None else ""),
-        "",
+        + (f" · {len(report.tools)} saved tools" if report.tools is not None else "")
+        + (f" · {report.repeat} runs per case" if report.repeat > 1 else "")
+    )
+
+
+def _actual(case: CaseResult) -> str:
+    actual = case.actual_status + (f"/{case.actual_source}" if case.actual_source else "")
+    if case.actual_source == "plan" and case.actual_steps:
+        actual += f"[{', '.join(case.actual_steps)}]"
+    return actual
+
+
+def _problems(case: CaseResult) -> list[str]:
+    return [f"{f.expectation}: {f.detail}" for f in case.failures] + [
+        f"validation {e.get('code')}: {e.get('message')}" for e in case.validation_errors
     ]
-    width = max((len(c.id) for c in report.cases), default=10)
-    for case in report.cases:
-        mark = "PASS" if case.passed else "FAIL"
-        actual = case.actual_status + (f"/{case.actual_source}" if case.actual_source else "")
-        if case.actual_source == "plan" and case.actual_steps:
-            actual += f"[{', '.join(case.actual_steps)}]"
-        status = actual if case.passed else f"{actual} (expected {case.expected_status})"
-        actual_rows = case.execution.actual_row_count if case.execution else None
-        rows = f"  rows={actual_rows}" if actual_rows is not None else ""
-        lines.append(f"{mark}  {case.id:<{width}}  {status}  {case.generation_id or '-'}{rows}")
-        for failure in case.failures:
-            lines.append(f"      ✗ {failure.expectation}: {failure.detail}")
-        for error in case.validation_errors:
-            lines.append(f"      ✗ validation {error.get('code')}: {error.get('message')}")
-    lines += ["", f"{report.passed}/{report.total} passed, {report.failed} failed"]
+
+
+def _tokens(report: SuiteReport) -> str | None:
     reported = [
         case
         for case in report.cases
         if case.input_tokens is not None and case.output_tokens is not None
     ]
-    if reported:
-        lines.append(
-            "reported tokens: "
-            f"input {sum(case.input_tokens or 0 for case in reported)}, "
-            f"output {sum(case.output_tokens or 0 for case in reported)} "
-            f"({len(reported)}/{report.total} cases)"
-        )
+    if not reported:
+        return None
+    return (
+        f"input {sum(case.input_tokens or 0 for case in reported)}, "
+        f"output {sum(case.output_tokens or 0 for case in reported)} "
+        f"({len(reported)}/{report.total} {'runs' if report.repeat > 1 else 'cases'})"
+    )
+
+
+def _mark(passed: int, runs: int) -> str:
+    return "PASS" if passed == runs else "FAIL" if passed == 0 else "FLAKY"
+
+
+def _grouped(report: SuiteReport) -> list[tuple[str, int, int, list[str], Counter[str]]]:
+    """(case id, passed, runs, distinct outcomes, problem counts) in case order."""
+    rows = []
+    for rate in report.pass_rates:
+        runs = [c for c in report.cases if c.id == rate.id]
+        outcomes = list(dict.fromkeys(_actual(c) for c in runs))
+        problems = Counter(p for c in runs for p in _problems(c))
+        rows.append((rate.id, rate.passed, rate.runs, outcomes, problems))
+    return rows
+
+
+def render(report: SuiteReport) -> str:
+    lines = [_header(report), ""]
+    width = max((len(c.id) for c in report.cases), default=10)
+    if report.repeat == 1:
+        for case in report.cases:
+            mark = "PASS" if case.passed else "FAIL"
+            actual = _actual(case)
+            status = actual if case.passed else f"{actual} (expected {case.expected_status})"
+            actual_rows = case.execution.actual_row_count if case.execution else None
+            rows = f"  rows={actual_rows}" if actual_rows is not None else ""
+            lines.append(f"{mark}  {case.id:<{width}}  {status}  {case.generation_id or '-'}{rows}")
+            lines += [f"      ✗ {problem}" for problem in _problems(case)]
+        lines += ["", f"{report.passed}/{report.total} passed, {report.failed} failed"]
+    else:
+        for case_id, passed, runs, outcomes, problems in _grouped(report):
+            mark = _mark(passed, runs)
+            lines.append(f"{mark:<5}  {passed}/{runs}  {case_id:<{width}}  {' | '.join(outcomes)}")
+            lines += [f"      ✗ {count}× {problem}" for problem, count in problems.most_common()]
+        stable = sum(1 for _, passed, runs, _, _ in _grouped(report) if passed == runs)
+        lines += [
+            "",
+            f"{report.passed}/{report.total} runs passed; "
+            f"{stable}/{len(report.pass_rates)} cases passed every run",
+        ]
+    if (tokens := _tokens(report)) is not None:
+        lines.append(f"reported tokens: {tokens}")
     return "\n".join(lines)
+
+
+def render_markdown(report: SuiteReport) -> str:
+    """A table for a pull request or a GitHub Actions job summary."""
+
+    def cell(text: str) -> str:
+        for raw, safe in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("|", "\\|")):
+            text = text.replace(raw, safe)
+        return " ".join(text.split())
+
+    stable = sum(1 for rate in report.pass_rates if rate.passed == rate.runs)
+    lines = [
+        f"### {report.suite}: {stable}/{len(report.pass_rates)} cases passed every run",
+        "",
+        f"`{report.provider}` · `{report.model}` · prompt `{report.prompt_version}` · "
+        f"{report.repeat} run{'s' if report.repeat > 1 else ''} per case · "
+        f"{report.passed}/{report.total} runs passed"
+        + (" · execution rows checked" if report.execution_enabled else ""),
+        "",
+        "| Result | Passed | Case | Outcomes | Most frequent problem |",
+        "|---|---:|---|---|---|",
+    ]
+    for case_id, passed, runs, outcomes, problems in _grouped(report):
+        top = problems.most_common(1)
+        problem = f"{top[0][1]}× {top[0][0]}" if top else ""
+        lines.append(
+            f"| {_mark(passed, runs)} | {passed}/{runs} | `{case_id}` | "
+            f"{cell(' / '.join(outcomes))} | {cell(problem)} |"
+        )
+    if (tokens := _tokens(report)) is not None:
+        lines += ["", f"Reported tokens: {tokens}."]
+    return "\n".join(lines) + "\n"
 
 
 if __name__ == "__main__":
