@@ -57,17 +57,6 @@ class RelativeTimeChecks(ValidatorBase):
         if not analyzed:
             return
         analysis = self.analysis
-        # Only text and parameters can carry special date words; clocks are found above.
-        if any(
-            isinstance(n, exp.Placeholder) or (isinstance(n, exp.Literal) and n.is_string)
-            for q in analysis.unscoped
-            for n in q.walk()
-        ):
-            self._error(
-                "relative_time_unverifiable",
-                "Date input in this subquery cannot be verified as independent of the database "
-                "clock; move the value out of the subquery or use an absolute parameter.",
-            )
         values = TemporalValues(analysis, temporal_fields)
         for scope in analysis.scopes:
             for node in analysis.owned(scope, exp.Expression):

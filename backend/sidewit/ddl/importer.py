@@ -16,6 +16,7 @@ from sidewit.domain.context import (
     Resource,
     ScalarValue,
     allowed_value_issues,
+    definition_issues,
 )
 from sidewit.domain.dialect import (
     Dialect,
@@ -50,6 +51,8 @@ class PendingForeignKey(BaseModel):
 class _Parsed:
     dialect: Dialect
     qualified_tables: dict[str, str] = field(default_factory=dict)
+    # Lower-cased table name -> schema of its CREATE TABLE (None: unqualified).
+    created_schemas: dict[str, str | None] = field(default_factory=dict)
     # Enum type name (as stored) -> its labels, from CREATE TYPE ... AS ENUM.
     enums: dict[tuple[str, ...], list[str]] = field(default_factory=dict)
     resources: list[Resource] = field(default_factory=list)
@@ -144,6 +147,19 @@ def _import_ddl(
             Issue(code="metric_invalid", message=f"Metric {issue.ref}: {issue.message}")
             for issue in metric_issues(draft)
         )
+    if any(rule.condition for rule in draft.rules):
+        # A condition on a removed or retyped field, or a value the new allowed_values no
+        # longer list: saving the preview would fail until the Rule is fixed.
+        warnings.extend(
+            Issue(
+                code="rule_condition_invalid",
+                message=f"Rule condition {issue.ref}: {issue.message} Fix or remove the "
+                "condition before saving.",
+                ref=issue.ref,
+            )
+            for issue in definition_issues(draft)
+            if issue.code == "invalid_rule_condition"
+        )
     return ImportResult(definition=draft, warning_details=warnings, pending_foreign_keys=pending)
 
 
@@ -216,6 +232,14 @@ def _set_primary_key(resource: Resource, table: str, columns: list[str], warning
 def _parse_create_table(schema: exp.Schema, parsed: _Parsed) -> None:
     table = schema.this
     name = _table_name(table, parsed)
+    created_in = _schema_name(table, parsed)
+    if name.lower() in parsed.created_schemas:
+        previous = parsed.created_schemas[name.lower()]
+        if previous != created_in and not {previous, created_in} <= {None, "public"}:
+            # `s1.orders` and `orders` (the default public schema) are different tables.
+            _collision(_qualified(previous, name), _qualified(created_in, name))
+    else:
+        parsed.created_schemas[name.lower()] = created_in
     if any(r.name.lower() == name.lower() for r in parsed.resources):
         parsed.warnings.append(
             Issue(
@@ -541,8 +565,9 @@ def _has_relation(relations: list[Relation], relation: Relation) -> bool:
 
 def _table_name(table: exp.Expression, parsed: _Parsed) -> str:
     name = _name(table.this, parsed) if isinstance(table, exp.Table) else table.name
-    if isinstance(table, exp.Table) and table.args.get("db") is not None:
-        qualified = f"{table.db}.{name}"
+    schema = _schema_name(table, parsed)
+    if schema is not None:
+        qualified = _qualified(schema, name)
         key = name.lower()
         previous = parsed.qualified_tables.get(key)
         if previous is None:
@@ -555,11 +580,29 @@ def _table_name(table: exp.Expression, parsed: _Parsed) -> str:
                 )
             )
         elif previous != qualified:
-            raise DdlParseError(
-                f"Tables '{previous}' and '{qualified}' collapse to the same Context name. "
-                "Import them into separate Contexts."
-            )
+            _collision(previous, qualified)
     return name
+
+
+def _schema_name(table: exp.Expression, parsed: _Parsed) -> str | None:
+    """The schema (with its database, if given) qualifying a table name, as PostgreSQL
+    resolves it: `Public.orders` is in `public`, `"Public".orders` is not."""
+    if not isinstance(table, exp.Table):
+        return None
+    parts = [table.args.get("catalog"), table.args.get("db")]
+    names = [_name(part, parsed) for part in parts if part is not None]
+    return ".".join(names) if names else None
+
+
+def _qualified(schema: str | None, name: str) -> str:
+    return name if schema is None else f"{schema}.{name}"
+
+
+def _collision(first: str, second: str) -> None:
+    raise DdlParseError(
+        f"Tables '{first}' and '{second}' collapse to the same Context name. "
+        "Import them into separate Contexts."
+    )
 
 
 def _column_name(node: exp.Expression, parsed: _Parsed) -> str:

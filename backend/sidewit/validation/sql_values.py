@@ -17,6 +17,7 @@ from sidewit.validation.sql_analysis import SqlAnalysis, selected
 @dataclass(frozen=True)
 class ValueOrigin:
     kind: Literal["expression", "database", "unknown"]
+    # For "unknown": set only for a constant used as array text ('{A,B}').
     expression: exp.Expression | None = None
     casts: tuple[exp.DataType, ...] = ()  # inner to outer
     temporal: bool = False  # Used by temporal analysis; text casts clear the result type.
@@ -95,9 +96,10 @@ class ValueAnalysis:
                 if len(target.expressions) != 1 or not unbounded_text(target.expressions[0]):
                     return [UNKNOWN]
                 target = target.expressions[0]
-            return [
-                replace(v, casts=(*v.casts, target)) for v in self.values(scope, node.this, seen)
-            ]
+                inner = self._elements(scope, node.this, seen)
+            else:
+                inner = self.values(scope, node.this, seen)
+            return [replace(v, casts=(*v.casts, target)) for v in inner]
         if isinstance(node, exp.Subquery):
             return self.values(scope, node.this, seen)
         if isinstance(node, exp.Values):
@@ -116,10 +118,12 @@ class ValueAnalysis:
                 return [UNKNOWN]
             return self.output(query, 0, seen)
         if isinstance(node, exp.Any | exp.All):
-            return self.values(scope, node.this, seen)
+            if isinstance(node.this, exp.Subquery):
+                return self.values(scope, node.this, seen)  # = ANY (SELECT ...): rows
+            return self._elements(scope, node.this, seen)
         if isinstance(node, exp.Anonymous) and node.name.upper() in {"ANY", "ALL", "SOME"}:
             if len(node.expressions) == 1:
-                return self.values(scope, node.expressions[0], seen)
+                return self._elements(scope, node.expressions[0], seen)
             return [UNKNOWN]
         if isinstance(node, exp.Array):
             return [v for e in node.expressions for v in self.values(scope, e, seen)]
@@ -150,6 +154,22 @@ class ValueAnalysis:
         # behind a derived column or a CTE.
         children = [v for e in node.iter_expressions() for v in self.values(scope, e, seen)]
         return [DATABASE if children and all(v.kind == "database" for v in children) else UNKNOWN]
+
+    def _elements(
+        self, scope: Scope, node: exp.Expression, seen: frozenset[tuple[int, int]]
+    ) -> list[ValueOrigin]:
+        """Values of the elements of `node`, an array operand (of ANY/SOME/ALL or a cast to an
+        array type). A constant there is array text ('{A,B}') that PostgreSQL decodes at run
+        time; Sidewit does not decode it, so its elements are unknown. Only the elements of an
+        ARRAY[...] or ARRAY(SELECT ...) constructor, and array parameters, are traced."""
+        return [
+            replace(value, kind="unknown")
+            if value.kind == "expression"
+            and isinstance(value.expression, exp.Literal | exp.Neg)
+            and not _constructed_element(value.expression)
+            else value
+            for value in self.values(scope, node, seen)
+        ]
 
     def source(self, source, name: str, seen: frozenset[tuple[int, int]]) -> list[ValueOrigin]:
         if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier):
@@ -198,3 +218,15 @@ class ValueAnalysis:
         if column.expression is None:
             return [UNKNOWN]
         return self.values(column.scope, column.expression, seen)
+
+
+def _constructed_element(node: exp.Expression) -> bool:
+    """Whether a constant is an element of an ARRAY[...] constructor or an output of an
+    ARRAY(SELECT ...) subquery (and so one value), not array text."""
+    child, parent = node, node.parent
+    while isinstance(parent, exp.Paren | exp.Cast | exp.Collate | exp.Alias | exp.Neg):
+        child, parent = parent, parent.parent
+    if isinstance(parent, exp.Select) and child.arg_key == "expressions":
+        while isinstance(parent, exp.Select | exp.SetOperation | exp.Subquery):
+            parent = parent.parent
+    return isinstance(parent, exp.Array)

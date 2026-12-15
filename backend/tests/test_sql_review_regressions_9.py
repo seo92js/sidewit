@@ -378,22 +378,17 @@ def test_reserved_words_remain_usable_as_output_labels_and_quoted_names():
 UNSCOPED = "SELECT id FROM orders UNION SELECT id FROM orders LIMIT (SELECT max(id) FROM orders)"
 
 
-def test_unscoped_subquery_is_not_name_checked():
+def test_unscoped_subquery_fails_closed():
+    # Its names cannot be resolved, so it is rejected even without value policies.
     plain = {"resources": [{"name": "orders", "fields": [{"name": "id", "type": "integer"}]}]}
-    result = check(UNSCOPED, definition=plain)
-    assert result.valid, result.errors
-
-
-def test_unscoped_subquery_fails_closed_for_value_policies():
-    assert codes(check(UNSCOPED)) == {"value_unverifiable"}
+    assert codes(check(UNSCOPED, definition=plain)) == {"sql_analysis_error"}
+    assert codes(check(UNSCOPED)) == {"sql_analysis_error", "value_unverifiable"}
     dated = (
         "SELECT id FROM orders UNION SELECT id FROM orders "
         "LIMIT (SELECT count(*) FROM orders WHERE paid_at >= '00:00 yesterday')"
     )
     plain = {"resources": DEFINITION["resources"]}
-    assert "relative_time_unverifiable" in codes(
-        check(dated, policy=GENERATE_POLICY, definition=plain)
-    )
+    assert not check(dated, policy=GENERATE_POLICY, definition=plain).valid
 
 
 # date-time parameters
