@@ -84,14 +84,65 @@ def test_cli_setup_and_io_errors_return_two(tmp_path, monkeypatch, capsys, kind)
     assert "fixture-secret" not in output.err
 
 
-def test_cli_report_write_error_returns_two(tmp_path, monkeypatch, capsys, report):
+@pytest.mark.parametrize("option", ["--out", "--markdown"])
+@pytest.mark.parametrize("target", ["missing-dir", "directory"])
+def test_cli_rejects_unusable_report_paths_before_running(
+    tmp_path, monkeypatch, capsys, report, option, target
+):
+    calls = []
+
     async def run(*args):
+        calls.append(args)  # a paid run must not start
         return report
 
     monkeypatch.setattr(cli, "_run", run)
     monkeypatch.setattr(cli, "load_suite", lambda path: object())
-    assert cli.main(["run", "fixture", "--out", str(tmp_path / "missing" / "report.json")]) == 2
-    assert "error:" in capsys.readouterr().err
+    path = tmp_path / "missing" / "report" if target == "missing-dir" else tmp_path
+    assert cli.main(["run", "fixture", option, str(path)]) == 2
+    assert calls == []
+    assert option in capsys.readouterr().err
+
+
+def test_cli_report_write_failure_keeps_finished_results(tmp_path, monkeypatch, capsys, report):
+    out, markdown = tmp_path / "report.json", tmp_path / "report.md"
+
+    async def run(*args):
+        out.mkdir()  # the path became unusable while the suite ran
+        return report
+
+    monkeypatch.setattr(cli, "_run", run)
+    monkeypatch.setattr(cli, "load_suite", lambda path: object())
+    code = cli.main(["run", "fixture", "--out", str(out), "--markdown", str(markdown)])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert f"could not write {out}" in captured.err
+    # The summary and the full JSON report reach stdout; the other file is still written.
+    assert "PASS  total_revenue" in captured.out
+    report_json = captured.out.split("JSON report (not written):\n", 1)[1]
+    assert json.loads(report_json)["cases"][0]["id"] == "total_revenue"
+    assert markdown.read_text().startswith("### commerce:")
+
+
+def test_cli_missing_provider_exits_two(monkeypatch, capsys, golden_suite):
+    def handler(request):
+        if request.url.path.endswith("/contexts"):
+            return httpx.Response(
+                200 if request.method == "GET" else 201,
+                json={"items": []} if request.method == "GET" else {"id": "fixture", "version": 1},
+            )
+        return httpx.Response(
+            503, json={"error": "llm_not_configured", "message": "Set SIDEWIT_LLM_PROVIDER"}
+        )
+
+    original_client = httpx.AsyncClient
+
+    def with_transport(**kwargs):
+        return original_client(**kwargs, transport=httpx.MockTransport(handler))
+
+    monkeypatch.setattr(cli.httpx, "AsyncClient", with_transport)
+    monkeypatch.setattr(cli, "load_suite", lambda path: golden_suite)
+    assert cli.main(["run", "fixture"]) == 2
+    assert "llm_not_configured" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("timeout", ["0", "-1", "nan", "inf", "bad"])

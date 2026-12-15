@@ -63,9 +63,10 @@ services:
         # Fixed: the API trusts forwarded addresses only from here.
         ipv4_address: ${SIDEWIT_NETWORK_PREFIX:-172.30.255}.2
     ports:
-      - "127.0.0.1:${SIDEWIT_WEB_PORT:-3000}:80"
+      # The image runs as a non-root user and listens on 8080.
+      - "127.0.0.1:${SIDEWIT_WEB_PORT:-3000}:8080"
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
       interval: 30s
       timeout: 3s
       retries: 3

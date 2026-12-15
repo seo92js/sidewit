@@ -24,12 +24,17 @@ retained as a dependency cache between checks.
 It also builds the Python wheel and renders all three generation prompts directly from that
 artifact to catch missing package resources.
 Tests use temporary data directories and provider fixtures, not real LLM keys.
+Arguments go to pytest unchanged, relative to `backend/`:
+`bash scripts/check-backend.sh tests/test_eval_cli.py -k "report or provider"`. A single
+argument is split on whitespace, so the one-string form `"tests/a.py tests/b.py -x"` also
+works; no shell runs on the arguments, so globs are not expanded.
 Frontend checks run Prettier, ESLint, Vitest, TypeScript and the Vite build.
 
 When changing `docker-compose.yml`, a Dockerfile or `frontend/nginx/`, also run
 `bash scripts/check-deploy.sh`. It builds both images, starts them as a separate Compose
 project (its own network prefix, ports and temporary data directory; your `.env` is not read)
-and checks health checks, restart policies, the non-root data owner and file modes, per-client
+and checks health checks, restart policies, the non-root API and web users, data file owner
+and modes, per-client
 sign-in limits through the proxy, and web caching, compression and security headers. It
 removes its containers, network and images on exit.
 The [CI workflow](.github/workflows/checks.yml) also builds both Docker images and rejects
@@ -73,7 +78,9 @@ containers with the provider from `.env`. On GitHub, run the **Real-provider eva
 workflow (Actions → Run workflow; manual only) after adding `OPENAI_API_KEY` and/or
 `GEMINI_API_KEY` as repository secrets: choose provider, model, suites and runs per case; the
 job summary shows pass rates and the reports are kept as an artifact for 30 days. The
-workflow runs on the selected branch's code, never on fork pull requests. Use `--repeat` of
+workflow runs on the selected branch's code, never on fork pull requests. It stops at the
+first setup error (exit code 2), such as an API without a configured provider, instead of
+running the remaining suites. Use `--repeat` of
 3-5 before and after a prompt or model change: single runs hide cases that pass only
 sometimes.
 

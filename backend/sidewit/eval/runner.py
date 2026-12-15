@@ -87,6 +87,11 @@ class EvalSetupError(Exception):
 
 MAX_REPEAT = 50
 
+# Generate error codes that describe the server's configuration, not a case: setup errors.
+_SETUP_ERRORS = {
+    "llm_not_configured": "Configure an LLM provider, model and key on the API server.",
+}
+
 
 async def run_suite(
     client: httpx.AsyncClient,
@@ -265,6 +270,11 @@ async def _run_case(
     if res.status_code != 200:
         details = body.get("details", {})
         error = body.get("error", f"http_{res.status_code}")
+        if isinstance(error, str) and error in _SETUP_ERRORS:
+            # Every remaining case would fail the same way without calling a provider.
+            raise EvalSetupError(
+                f"Generate returned {res.status_code} {error}. {_SETUP_ERRORS[error]}"
+            )
         return CaseResult(
             **common,
             passed=False,
