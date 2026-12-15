@@ -9,6 +9,7 @@ An application's search_path, overloads, casts and operators remain its responsi
 """
 
 import functools
+from collections.abc import Iterator
 
 import sqlglot
 from sqlglot import exp
@@ -74,13 +75,17 @@ SYNTAX: frozenset[type[exp.Func]] = frozenset(
         exp.JSONBExtractScalar,  # #>>
         exp.JSONBContainsTopKey,  # ?
         exp.ArrayContainsAll,  # @> (arrays and jsonb)
+        exp.ArrayContainedBy,  # <@
+        exp.ArrayOverlaps,  # &&
         exp.RegexpLike,  # ~, !~
+        exp.RegexpILike,  # ~*, !~*
         exp.Pow,  # ^
     }
 )
 
-# Quantifiers SQLGlot leaves as anonymous calls: x = ALL(...), x = SOME(...).
-_QUANTIFIERS = frozenset({"all", "some"})
+# Quantifiers SQLGlot leaves as anonymous calls: x = ALL(...), x = SOME(...); and the row
+# constructor ROW(a, b), which comparisons treat like (a, b).
+_QUANTIFIERS = frozenset({"all", "some", "row"})
 # PostgreSQL "column name" keywords: their parentheses are grammar (EXISTS (, ROW (, EXTRACT (),
 # never a call by name. Reserved keywords are in domain.dialect; FILTER ( is unreserved.
 _COL_NAME_KEYWORDS = frozenset(
@@ -116,6 +121,17 @@ def function_issues(ast: exp.Expression, statement: str, extensions: list[str]) 
             ),
         )
 
+    for name in _object_identifier_casts(ast):
+        issues.setdefault(
+            name,
+            Issue(
+                code="function_not_allowed",
+                message=f"Casts to '{name}' look up database objects by name, outside the "
+                "Context, and are not supported.",
+                ref=name,
+            ),
+        )
+
     for node in ast.find_all(exp.Func):
         # Schema-qualified calls can resolve to entirely different implementations.
         table = node.find_ancestor(exp.Table)
@@ -125,8 +141,9 @@ def function_issues(ast: exp.Expression, statement: str, extensions: list[str]) 
             reject(_node_name(node))
         elif isinstance(node, exp.Anonymous):
             name = _node_name(node)
-            if name not in names and name not in _QUANTIFIERS:
-                reject(name)
+            quoted = isinstance(node.this, exp.Identifier) and node.this.quoted
+            if name not in names and (name not in _QUANTIFIERS or quoted):
+                reject(name)  # "row"(x) is a function named row, not the constructor
         elif type(node) not in nodes:
             reject(_node_name(node))
 
@@ -148,6 +165,31 @@ def function_issues(ast: exp.Expression, statement: str, extensions: list[str]) 
         if name in _CALLABLE and not grammar and name not in names:
             reject(name)
     return list(issues.values())
+
+
+# Object identifier types whose input function resolves a name in the system catalogs
+# (`'pg_authid'::regclass`): existence and OIDs of objects outside the Context. `oid` itself
+# is a plain number.
+_CATALOG_LOOKUP_TYPES = frozenset(
+    """
+regclass regcollation regconfig regdictionary regnamespace regoper regoperator regproc
+regprocedure regrole regtype
+""".split()
+)
+
+
+def _object_identifier_casts(ast: exp.Expression) -> Iterator[str]:
+    for node in ast.find_all(exp.ObjectIdentifier, exp.DataType):
+        if isinstance(node, exp.ObjectIdentifier):
+            name = node.name.lower()
+        elif node.this == exp.DataType.Type.USERDEFINED and isinstance(
+            node.args.get("kind"), exp.Dot
+        ):
+            name = node.args["kind"].name.lower()  # pg_catalog.regclass
+        else:
+            continue
+        if name in _CATALOG_LOOKUP_TYPES:
+            yield name
 
 
 def _node_name(node: exp.Func) -> str:

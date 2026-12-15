@@ -93,6 +93,28 @@ below are relative to earlier release-candidate builds from source.
 
 ### Fixes
 
+- The validator closes query shapes that slipped past its checks, and now rejects SQL that
+  PostgreSQL rejects (each verified against PostgreSQL 16; revalidate saved Tools):
+  - Casts to catalog-lookup types (`'pg_authid'::regclass`, `regrole`, `regproc` and the other
+    `reg*` types) are `function_not_allowed`; they revealed objects outside the Context.
+  - Allowed values, registered constants and relative-time checks now follow column lists on
+    a CTE reference (`FROM cte AS x(region, status)`), joins inside several parentheses,
+    the equality `JOIN ... USING` / `NATURAL JOIN` implies (including a bare merged column),
+    every arm of `A UNION B UNION C`, and `ROW(...)` comparisons.
+  - Generate rejects literals PostgreSQL reads as the database clock through another
+    operand: `greatest(created_at, 'today')`, `coalesce`, `CASE`, `ARRAY[...]`, a UNION
+    column, a VALUES column, `OVERLAPS`, `created_at - 'today'`, `coalesce(max(created_at),
+    'today')`, `generate_series('yesterday', 'today', interval '1 hour')` and `'to'` joined
+    to `'day'` across a newline.
+  - `sql_parse_error`: JOIN without ON/USING, ON/USING on CROSS or NATURAL JOIN, a comma
+    inside a join, parentheses around a single FROM item, `'a' 'b'` on one line.
+    `sql_analysis_error`: a repeated WITH name, an ORDER BY/GROUP BY position outside the
+    select list, a scalar, ARRAY, IN or row-comparison subquery with the wrong number of
+    columns. `unknown_resource`: `schema.table.column`.
+  - `:name` inside `N'...'` is `placeholder_in_literal`; `&&`, `<@`, `~*`, `!~*` and
+    `ROW(...)` are no longer rejected as functions; an unaliased `ROWS FROM (...)` asks for
+    an alias.
+
 - SQL the validator cannot analyze is reported as `sql_analysis_error` instead of failing the
   request with `500 internal_error`. This covers `/validate`, saving and invoking Tools, and
   Generate, which now repairs such SQL once and records a failed Generation as usual.

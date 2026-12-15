@@ -1,11 +1,14 @@
 """Syntax, statement policy, resources, fields and relations."""
 
+import re
 from collections.abc import Collection, Iterator
 
+import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.scope import Scope, traverse_scope
+from sqlglot.tokens import TokenType
 
 from sidewit.domain.dialect import (
     Dialect,
@@ -13,7 +16,7 @@ from sidewit.domain.dialect import (
     to_sqlglot,
 )
 from sidewit.domain.issue import Issue
-from sidewit.sql import parse_sql
+from sidewit.sql import COMMA_JOIN, parse_sql
 from sidewit.validation.checks.base import ValidatorBase
 
 _FORBIDDEN_NODES = (
@@ -62,6 +65,19 @@ class StructureChecks(ValidatorBase):
                     "Escape and Unicode SQL strings are unsupported; use a bound parameter "
                     "or an ordinary quoted string.",
                 )
+        if (problem := _grammar_problem(statements[0], self.statement, self.dialect)) is not None:
+            self._error("sql_parse_error", problem)
+            return None
+        # 'to'<newline>'day' is one constant to PostgreSQL ('today'); SQLGlot keeps the parts
+        # in a Concat (CONCAT() is marked safe). Every value check must see the whole text.
+        for node in list(statements[0].find_all(exp.Concat)):
+            parts = node.expressions
+            if (
+                not node.args.get("safe")
+                and parts
+                and all(isinstance(p, exp.Literal) and p.is_string for p in parts)
+            ):
+                node.replace(exp.Literal.string("".join(p.this for p in parts)))
         # Fold unquoted identifiers as PostgreSQL does; every later check (and error refs)
         # sees the names the database would resolve.
         ast = normalize_identifiers(statements[0], dialect=self.dialect)
@@ -147,6 +163,15 @@ class StructureChecks(ValidatorBase):
                     self._check_unqualified_column(scope, column)
 
     def _check_qualified_column(self, scope: Scope, column: exp.Column) -> None:
+        if column.args.get("db") or column.args.get("catalog"):
+            # `schema.table.column`: schema-qualified names are outside the Context policy.
+            self._error(
+                "unknown_resource",
+                f"'{column.sql(dialect=self.dialect)}' is schema-qualified; refer to the "
+                "column through its table or alias.",
+                column.table,
+            )
+            return
         source = self.analysis.find_source(scope, column.table, column)
         name = column.name
         ref = f"{column.table}.{name}"
@@ -324,6 +349,50 @@ def resource_issues(
                 )
             )
     return issues
+
+
+def _grammar_problem(ast: exp.Expression, statement: str, dialect: str) -> str | None:
+    """Syntax SQLGlot accepts but PostgreSQL rejects, so a Tool would fail when executed."""
+    for join in ast.find_all(exp.Join):
+        if join.meta.get(COMMA_JOIN):
+            if not isinstance(join.parent, exp.Select):
+                # `(a, b)` or `a JOIN b, c ON ...`: commas separate top-level FROM items only.
+                return "A comma may separate only top-level FROM items, not join operands."
+            continue
+        qualified = bool(join.args.get("on") or join.args.get("using"))
+        if join.kind == "CROSS" or join.method == "NATURAL":
+            if qualified:
+                kind = "CROSS" if join.kind == "CROSS" else "NATURAL"
+                return f"{kind} JOIN takes no ON or USING clause."
+        elif not qualified:
+            return "JOIN requires an ON or USING clause (use CROSS JOIN for a cross product)."
+    for subquery in ast.find_all(exp.Subquery):
+        if _bad_parentheses(subquery):
+            return "Parentheses in FROM may only enclose a JOIN or a subquery."
+    # PostgreSQL joins adjacent string constants only across a newline; `'a' 'b'` on one line
+    # is a syntax error that SQLGlot reads as a concatenation.
+    tokens = sqlglot.tokenize(statement, read=dialect)
+    for first, second in zip(tokens, tokens[1:], strict=False):
+        if first.token_type == second.token_type == TokenType.STRING:
+            # `--` comments count as whitespace here; block comments do not.
+            gap = re.sub(r"--[^\n\r]*", "", statement[first.end + 1 : second.start])
+            if gap.strip() or not any(c in gap for c in "\n\r"):
+                return (
+                    "Adjacent string constants must be separated by a newline; use || to "
+                    "concatenate on one line."
+                )
+    return None
+
+
+def _bad_parentheses(node: exp.Subquery) -> bool:
+    """`FROM (t)`, `FROM ((SELECT 1) q)` and `FROM (f(x))`: PostgreSQL parenthesizes only a
+    join or a query, which SQLGlot does not enforce."""
+    inner = node.this
+    if isinstance(inner, exp.Subquery):
+        return bool(inner.alias) or _bad_parentheses(inner)
+    if isinstance(inner, exp.Table):
+        return not inner.args.get("joins")
+    return False
 
 
 def _leading_names(ast: exp.Expression) -> Iterator[exp.Identifier]:

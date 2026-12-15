@@ -16,9 +16,13 @@ different (possibly user-defined) function and is rejected. Names SQLGlot unders
 PostgreSQL does not provide, such as `median` or `timestamp_trunc`, are rejected too.
 A type name followed by parentheses (`uuid(x)`, `varchar(10)`) is treated as a cast.
 SQL syntax and operators that SQLGlot represents as functions (CASE, CAST, COLLATE, ARRAY,
-EXISTS, `->`, `->>`, `#>`, `#>>`, `?`, `@>`, `~`, `^`) are listed separately as SYNTAX.
+EXISTS, `->`, `->>`, `#>`, `#>>`, `?`, `@>`, `<@`, `&&`, `~`, `~*`, `^`) are listed separately as
+SYNTAX. The row constructor `ROW(a, b)` is allowed; a quoted `"row"(...)` is a function call.
 
-Unknown functions and schema-qualified calls are rejected with function_not_allowed.
+Unknown functions and schema-qualified calls are rejected with function_not_allowed, as are
+casts to object identifier types that look names up in the system catalogs (`regclass`,
+`regrole`, `regproc`, `regtype`, `regnamespace` and the other `reg*` types): `'pg_authid'::regclass`
+reveals objects outside the Context. A cast to `oid` itself is a plain number.
 This includes pg_sleep, pg_read_file, lo_import, set_config, sequence mutation,
 administrative functions, query_to_xml and dblink. Supported table functions such as
 unnest, generate_series, JSON array-element and entry functions remain available.
@@ -46,7 +50,8 @@ value as a parameter instead.
 
 Generate continues to reject database-clock expressions. This includes special date words
 in casts, dollar strings and comparisons against known temporal fields, with aliases and
-CTE lineage. Supplied string parameters containing special date words are checked when
+CTE lineage, and literals PostgreSQL reads as dates because another operand is one
+(`greatest(created_at, 'today')`, `ARRAY[created_at, 'today']`, a UNION column). Supplied string parameters containing special date words are checked when
 used as dates, including through nested casts, COALESCE, CASE and scalar subqueries.
 Computed text whose date interpretation cannot be verified, such as
 `('to' || 'day')::date`, is rejected with relative_time_unverifiable. Supply an absolute

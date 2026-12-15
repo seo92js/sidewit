@@ -1,7 +1,10 @@
 """Bound untrusted SQL before recursive parsing and before recursive AST analysis."""
 
+from functools import cache
+
 from sqlglot import Dialect, exp
 from sqlglot.errors import SqlglotError
+from sqlglot.parser import Parser
 from sqlglot.tokens import TokenType
 
 MAX_NESTING = 32
@@ -46,7 +49,7 @@ def parse_sql(statement: str, dialect: str) -> list[exp.Expression | None]:
                     raise SqlComplexityError(COMPLEXITY_MESSAGE)
             elif token.token_type in {TokenType.R_PAREN, TokenType.R_BRACKET}:
                 depth = max(0, depth - 1)
-        trees = grammar.parser().parse(tokens, statement)
+        trees = _marking_parser(type(grammar))(dialect=grammar).parse(tokens, statement)
         pending = [(tree, 1) for tree in trees if tree is not None]
         count = 0
         while pending:
@@ -58,3 +61,22 @@ def parse_sql(statement: str, dialect: str) -> list[exp.Expression | None]:
         return trees
     except RecursionError:
         raise SqlComplexityError(COMPLEXITY_MESSAGE) from None
+
+
+COMMA_JOIN = "sidewit_comma_join"
+
+
+@cache
+def _marking_parser(dialect: type[Dialect]) -> type[Parser]:
+    """The dialect's parser, marking joins written with a comma. SQLGlot builds the same node
+    for `FROM a, b` and `FROM a JOIN b`, which PostgreSQL rejects without ON or USING."""
+    base = dialect.parser_class
+
+    def _parse_join(self, *args, **kwargs):
+        comma = self._curr is not None and self._curr.token_type == TokenType.COMMA
+        join = base._parse_join(self, *args, **kwargs)
+        if join is not None and comma:
+            join.meta[COMMA_JOIN] = True
+        return join
+
+    return type(f"Marking{base.__name__}", (base,), {"_parse_join": _parse_join})
