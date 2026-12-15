@@ -139,6 +139,7 @@ See the [evaluation summary](evals/README.md#file-storage-acceptance-2026-10-12-
 | `SIDEWIT_API_PORT` / `SIDEWIT_WEB_PORT` | Local API / UI ports | `8000` / `3000` |
 | `SIDEWIT_NETWORK_PREFIX` | Compose network `/24`; the API trusts forwarded client addresses only from `<prefix>.2` ([details](docs/DEPLOYMENT.md#client-addresses-behind-a-proxy)) | `172.30.255` |
 | `SIDEWIT_API_KEY` | Sidewit Bearer authentication | Disabled when unset |
+| `SIDEWIT_ALLOWED_HOSTS` | Host headers the API and web UI answer (JSON array; `name:*` any port, `"*"` all); others get 421 | Loopback hosts, plus `api:8000` in Compose |
 | `SIDEWIT_MCP_ENABLED` / `SIDEWIT_MCP_KEY` | Enable MCP / its separate Bearer key | `false` / unset |
 | `SIDEWIT_MCP_ALLOWED_HOSTS` / `SIDEWIT_MCP_ALLOWED_ORIGINS` | MCP Host / Origin allowlists (JSON arrays) | Loopback hosts / no Origins |
 | `SIDEWIT_ADMIN_USERNAME` | Web administrator username | `admin` |
@@ -155,8 +156,11 @@ management, generation and invoke access; do not distribute it to end users. Web
 HttpOnly session cookie and does not require entering or storing the API key in the browser.
 The web UI calls session-protected `/api/web/v1` routes; application clients keep using `/api/v1`.
 Without `SIDEWIT_API_KEY`, the public API remains unauthenticated even though the web UI requires
-login. Default ports bind to loopback only. Before allowing remote access, change the default
-admin credentials, configure a nonempty API key and HTTPS, and set `SIDEWIT_ADMIN_COOKIE_SECURE=true`.
+login. Default ports bind to loopback only, and only loopback Host headers (plus `api:8000`
+inside Compose) are answered outside `/api/v1/health`, so a web page cannot reach the API
+through DNS rebinding. Before allowing remote access, add the
+public host to `SIDEWIT_ALLOWED_HOSTS`, change the default admin credentials, configure a
+nonempty API key and HTTPS, and set `SIDEWIT_ADMIN_COOKIE_SECURE=true`.
 See the [security policy](SECURITY.md).
 
 ## MCP integration

@@ -20,7 +20,12 @@ whose retention Sidewit does not control.
 ## Run
 
 1. Keep the API private. The supplied Compose file publishes web and API on loopback only.
-   Configure HTTPS at your ingress before allowing remote traffic.
+   Configure HTTPS at your ingress before allowing remote traffic, preserve the incoming Host
+   header, and add that host to `SIDEWIT_ALLOWED_HOSTS` (for example
+   `["localhost","localhost:*","api:8000","sidewit.example.com"]`). The bundled web proxy
+   forwards the host without its port, so list the bare name for UI access. Other Hosts get
+   421, which also blocks DNS-rebinding pages; `/api/v1/health` is exempt for probes. The
+   Compose default also lists `api:8000` for one-off containers such as the `sidewit` CLI.
 2. Mount a persistent directory at `SIDEWIT_DATA_DIR` (default `/data`), writable by the
    container user (see [data directory owner](#data-directory-owner)). Run **one API process**
    per directory on a local filesystem; multiple Uvicorn

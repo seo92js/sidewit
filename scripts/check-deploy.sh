@@ -8,6 +8,8 @@ WORK="$(mktemp -d)"
 export SIDEWIT_NETWORK_PREFIX="${SIDEWIT_CHECK_NETWORK_PREFIX:-172.30.254}"
 export SIDEWIT_DATA_PATH="$WORK/data"
 export SIDEWIT_API_PORT=0 SIDEWIT_WEB_PORT=0
+# The sign-in checks below reach the web proxy as http://web; api:8000 is in the default.
+export SIDEWIT_ALLOWED_HOSTS='["localhost","localhost:*","127.0.0.1","127.0.0.1:*","[::1]","[::1]:*","api:8000","web"]'
 # A tag of its own: built from source and removed on exit, never a released image.
 export SIDEWIT_VERSION="deploy-check-$$"
 if [[ "$(id -u)" != 0 ]]; then
@@ -61,6 +63,16 @@ id="$(printf '%s' "$context" | sed -E 's/.*"id":"([^"]+)".*/\1/')"
 owner_mode="$(compose exec -T api stat -c '%u %a' "/data/contexts/$id.json")"
 [[ "$owner_mode" == "$SIDEWIT_UID 644" ]] || fail "data file owner/mode: $owner_mode"
 check "API runs as UID $SIDEWIT_UID; new data files are $owner_mode"
+
+# Host allowlist (DNS rebinding) ------------------------------------------------------------
+status() { curl -sS -o /dev/null -w '%{http_code}' "$@"; }
+[[ "$(status -H 'Host: rebind.example' "$API/api/v1/contexts")" == 421 ]] ||
+  fail "API answered an unlisted Host"
+[[ "$(status -H 'Host: rebind.example' "$WEB/api/web/v1/contexts")" == 421 ]] ||
+  fail "web proxy passed an unlisted Host"
+[[ "$(status -H 'Host: rebind.example' "$API/api/v1/health")" == 200 ]] ||
+  fail "health check depends on Host"
+check "unlisted Hosts get 421 through the API and the web proxy; health stays open"
 
 # Forwarded client addresses ----------------------------------------------------------------
 # Containers with fixed addresses play distinct remote clients. Each prints the status codes

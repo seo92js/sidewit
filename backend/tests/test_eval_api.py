@@ -41,7 +41,7 @@ def output(case):
 
 @pytest.fixture
 def eval_client(client):
-    client.base_url = "http://test/api/v1/"
+    client.base_url = "http://localhost/api/v1/"
     return client
 
 

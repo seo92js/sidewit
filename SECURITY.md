@@ -14,6 +14,10 @@ it is not an execution sandbox or a user/tenant authorization boundary.
   `SIDEWIT_ADMIN_USERNAME` and `SIDEWIT_ADMIN_PASSWORD`, a nonempty `SIDEWIT_API_KEY`, and
   `SIDEWIT_ADMIN_COOKIE_SECURE=true` behind HTTPS. Web login alone does not protect the public
   `/api/v1` API when the API key is unset. See [credential recovery](docs/DEPLOYMENT.md#web-login-and-recovery).
+- The API and web UI answer only Host headers listed in `SIDEWIT_ALLOWED_HOSTS` (loopback
+  names by default) and return 421 otherwise. Loopback port bindings alone do not stop a web
+  page that rebinds its own hostname to 127.0.0.1; keep the list to hosts you serve, and avoid
+  `"*"` unless an ingress in front already enforces the Host.
 - Failed web sign-ins are limited per client address. The API accepts forwarded addresses only
   from proxies listed in `FORWARDED_ALLOW_IPS` (in Compose, the bundled web container, which
   replaces client-supplied `X-Forwarded-For`). Never list a proxy that appends to that header.
