@@ -805,7 +805,8 @@ resolves: an unquoted name folds to lower case, a quoted name is exact (`"LOWER"
 `lower(x)`). Spellings SQLGlot understands but PostgreSQL does not provide (`median`,
 `timestamp_trunc`) are rejected.
 Unknown functions, schema-qualified calls, dynamic-SQL helpers, file access, sequence
-mutation and administration helpers are rejected with function_not_allowed.
+mutation and administration helpers are rejected with function_not_allowed, as are casts to
+catalog-lookup types (`'x'::regclass`, `regrole`, `regproc` and the other `reg*` types).
 Supported table functions (unnest, generate_series, JSON element/entry functions) remain
 available; other table functions are rejected by the same allowlist.
 Context definition.sql_extensions defaults to []; ["postgis"] enables the explicitly
@@ -834,16 +835,16 @@ echoing the malformed input. `/validate` returns its normal HTTP 200 validation 
 
 | Check | Code | Severity |
 |---|---|---|
-| sqlglot parsing failure, SQL exceeding 64,000 characters or complexity limits, or syntax sqlglot misreads as names (an unquoted reserved keyword as the first part of a table, column or FROM-alias name, e.g. PostgreSQL's `TABLE t`; names after a dot may be keywords) | `sql_parse_error` | error |
+| sqlglot parsing failure, SQL exceeding 64,000 characters or complexity limits, or syntax sqlglot misreads as names (an unquoted reserved keyword as the first part of a table, column or FROM-alias name, e.g. PostgreSQL's `TABLE t`; names after a dot may be keywords). Also syntax SQLGlot accepts but PostgreSQL rejects: JOIN without ON/USING, ON/USING on a CROSS or NATURAL JOIN, a comma inside a join, parentheses in FROM around anything but a JOIN or a query, and adjacent string constants not separated by a newline | `sql_parse_error` | error |
 | More than one statement | `multiple_statements` | error |
 | Statements other than SELECT / WITH…SELECT / UNION, `SELECT INTO`, `FOR UPDATE` | `statement_not_allowed` | error |
-| Resource absent from Context (excluding visible CTEs), schema-qualified table, system table such as `pg_roles`, or invisible alias | `unknown_resource` | error |
+| Resource absent from Context (excluding visible CTEs), schema-qualified table or column reference, system table such as `pg_roles`, or invisible alias | `unknown_resource` | error |
 | Field absent from Context | `unknown_field` | error |
 | Unqualified field present in multiple sources, or reference to a duplicated output column name within one source | `ambiguous_field` | error |
-| Duplicate aliases within a FROM, set-operation arms with different column counts, unequal VALUES row lengths, `SELECT *` without FROM, or exhausted lineage-analysis budget | `sql_analysis_error` | error |
+| Duplicate aliases within a FROM, a WITH name repeated in one WITH, set-operation arms with different column counts, unequal VALUES row lengths, `SELECT *` without FROM, an ORDER BY/GROUP BY position outside the select list, a value subquery with the wrong number of columns (one for a scalar subquery, ARRAY(...) and IN / = ANY, or the width of the row it is compared with), an unaliased `ROWS FROM (...)`, SQL the checks fail to analyze, or exhausted lineage-analysis budget | `sql_analysis_error` | error |
 | JOIN condition uses a key pair not declared in Context relations | `undeclared_relation` | warning |
 | `?`, `$1`, `%(x)s` placeholders | `unsupported_placeholder_style` | error |
-| `:name` pattern inside a string literal | `placeholder_in_literal` | error |
+| `:name` pattern inside a string literal, including `N'...'` | `placeholder_in_literal` | error |
 | Placeholder present in the statement but undeclared | `undeclared_parameter` | error |
 | Declared parameter absent from the statement | `unused_parameter` | error |
 | Optional Tool input without a default used outside a null guard: `(:x IS NULL OR <condition using :x>)` written as its own AND condition of WHERE, HAVING, JOIN ON or `FILTER (WHERE ...)`, with `:x` optionally cast in the IS NULL test (§7.5) | `optional_input_unguarded` | error |
@@ -860,7 +861,7 @@ echoing the malformed input. `/validate` returns its normal HTTP 200 validation 
 | A value the model wrote was replaced through a field's `value_aliases` (§7.3) | `value_alias_applied` | warning |
 | A value compared with a constrained field (one with allowed values, or a registered constant's field and operator under Generate) cannot be evaluated within the supported scope, e.g. `upper(:s)` | `value_unverifiable` | error |
 
-PostgreSQL expressions covered by `relative_time_function`: `NOW()`, `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME`, `LOCALTIMESTAMP`, `clock_timestamp()`, `statement_timestamp()`, `transaction_timestamp()`, `timeofday()`, `'now'`/`'today'`/`'tomorrow'`/`'yesterday'` cast to date/time types, and single-argument `age(x)`. Special date words anywhere in the text, as PostgreSQL reads them (for example 'yesterday 10:00', '00:00 yesterday', '10:00yesterday'; 'todayx' is not a special word), and literals compared directly to known temporal fields are also checked, including aliases and CTE lineage. Its sole purpose is `reference_time` reproducibility; general nondeterministic functions such as `random()` are excluded.
+PostgreSQL expressions covered by `relative_time_function`: `NOW()`, `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME`, `LOCALTIMESTAMP`, `clock_timestamp()`, `statement_timestamp()`, `transaction_timestamp()`, `timeofday()`, `'now'`/`'today'`/`'tomorrow'`/`'yesterday'` cast to date/time types, and single-argument `age(x)`. Special date words anywhere in the text, as PostgreSQL reads them (for example 'yesterday 10:00', '00:00 yesterday', '10:00yesterday'; 'todayx' is not a special word), and literals compared directly to known temporal fields are also checked, including aliases and CTE lineage. So are untyped literals and parameters PostgreSQL resolves against a temporal operand: GREATEST/LEAST/COALESCE arguments, CASE results, ARRAY elements, UNION/INTERSECT/EXCEPT columns, OVERLAPS operands, `+`/`-` operands (intervals excluded) and the bounds of `generate_series(a, b, interval ...)`. MAX/MIN/LAG-style aggregates and windows, and date ± integer or interval, still count as temporal. String constants joined across a newline are read as the one constant PostgreSQL sees. Its sole purpose is `reference_time` reproducibility; general nondeterministic functions such as `random()` are excluded.
 
 Date-input checks follow supplied parameter values, nested casts, CTE/subquery/VALUES outputs,
 and the possible result branches of COALESCE and CASE. Date conversion, date_trunc and age
@@ -903,8 +904,10 @@ Implemented in `validation/sql_analysis.py`.
 - Identifiers follow PostgreSQL stored-name rules: fold unquoted names to lowercase and preserve quoted names. The same rules apply to tables, columns, aliases and CTEs (`"Orders"` differs from `orders`).
 - Check columns directly referenced by each SELECT against that SELECT's FROM/JOIN sources.
 - Visibility depends on **where** a name is used. FROM contains comma-separated groups, each a JOIN tree. JOIN binds more tightly than commas (`a, b JOIN c ON ...` means a and (b JOIN c)). Parenthesized JOINs form nested trees; an aliased parenthesized JOIN (`(a JOIN b) AS j`) is one item. Correlated subqueries see all outer FROM items. LATERAL items and FROM table-function arguments see **preceding** items, except that the right side of a RIGHT/FULL JOIN cannot see that JOIN's left side. JOIN ON sees only items up to that JOIN within the same group. Unqualified names use the JOIN state at their location. Non-LATERAL derived tables and CTEs cannot see sibling FROM items.
-- `JOIN ... USING (c)` and `NATURAL JOIN` merge shared columns. A USING column missing on either side produces `unknown_field`; multiple matches on the left produce `ambiguous_field`.
-- Table column aliases (`orders AS o(x, s)`) rename leading columns.
+- `JOIN ... USING (c)` and `NATURAL JOIN` merge shared columns. A USING column missing on either side produces `unknown_field`; multiple matches on the left produce `ambiguous_field`. The join compares the merged columns by equality, and a comparison with a bare merged column compares every side it merges; value policies (§7.3) see both.
+- Table column aliases (`orders AS o(x, s)`) rename leading columns. On a CTE reference (`FROM cte AS x(a)`) they rename that reference only, over the CTE's own column list.
+- Parentheses in FROM may wrap a JOIN at any depth (`((a JOIN b ON ...))`); around a single table, function or aliased subquery they are a syntax error, as in PostgreSQL.
+- A set-operation column keeps a field's domain only when every arm reads that field, including the arms of nested operations (`A UNION B UNION C`).
 - Output column names resolve only in GROUP BY and ORDER BY of the same SELECT, and only when the item is the bare name (parentheses aside; ROLLUP, CUBE and GROUPING SETS elements included). `ORDER BY a + 1` or `ORDER BY a COLLATE "C"` must use an input column. A name matching two outputs is rejected as PostgreSQL does, and GROUP BY may not name an output containing an aggregate or window function (`sql_analysis_error`).
 - An unaliased output column gets PostgreSQL's name (`count(*)` → `count`, `CASE ... ELSE amount END` → `amount`, `x::text` → `x`, a scalar subquery → its first column) in ORDER BY, GROUP BY and derived-table references (`validation/output_names.py`). A function name is used only when it is certain from the parse: exactly one allowed function parses to that node and no operator or special syntax does. Otherwise the reference is rejected rather than guessed (`ceil`/`ceiling`, `now()`/`CURRENT_TIMESTAMP`, `extract`, a cast's type name). The ORDER BY of UNION/INTERSECT/EXCEPT takes only output column names or positions (`sql_analysis_error` otherwise).
 - An aliased parenthesized JOIN (`(a JOIN b ON ...) AS j`) is its own scope: its ON clauses and LATERAL items see the items inside it, while the query around it sees only `j`.

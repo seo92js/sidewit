@@ -151,8 +151,9 @@ class ParameterChecks(ValidatorBase):
 
     def _check_placeholder_safety(self, ast: exp.Expression) -> None:
         self.checks.append("placeholder_safety")
-        for literal in ast.find_all(exp.Literal):
-            if not literal.is_string:
+        # N'...' is a string too; SQLGlot gives it its own node.
+        for literal in ast.find_all(exp.Literal, exp.National):
+            if isinstance(literal, exp.Literal) and not literal.is_string:
                 continue
             for match in _LITERAL_PLACEHOLDER.finditer(literal.this):
                 self._error(

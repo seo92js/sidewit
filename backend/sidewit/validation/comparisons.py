@@ -5,12 +5,12 @@ leading elements are also compared by equality.
 """
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope
 
-from sidewit.validation.sql_analysis import SqlAnalysis
+from sidewit.validation.sql_analysis import SqlAnalysis, unwrap_preserving
 
 _BINARY: dict[type[exp.Expression], str] = {
     exp.EQ: "=",
@@ -42,12 +42,58 @@ class Comparison:
 
 
 def scope_comparisons(analysis: SqlAnalysis) -> list[tuple[Scope, Comparison]]:
-    return [
-        (scope, c)
-        for scope in analysis.scopes
-        for node in analysis.owned(scope, *NODES)
-        for c in comparisons(node)
-    ]
+    found = []
+    for scope in analysis.scopes:
+        for node in analysis.owned(scope, *NODES):
+            for c in comparisons(node):
+                found += [(scope, e) for e in _expand_merged(analysis, scope, c)]
+        # JOIN USING / NATURAL: each pair of origins is compared by equality.
+        for join, name, lefts, rights in analysis.using_equalities(scope):
+            for left in lefts:
+                for right in rights:
+                    pair = Comparison(join, _ref(name, left, join), "=", _ref(name, right, join))
+                    found.append((scope, pair))
+    return found
+
+
+def _expand_merged(analysis: SqlAnalysis, scope: Scope, c: Comparison) -> list[Comparison]:
+    """A bare merged USING column equals every side it merges, so a comparison with it is a
+    comparison with each of their fields."""
+    for side in ("left", "right"):
+        operand = getattr(c, side)
+        if operand is None:
+            continue
+        column, _ = unwrap_preserving(operand)  # also (status), status::text, COLLATE
+        if not isinstance(column, exp.Column) or column.is_star:
+            continue
+        origins = analysis.merged_origins(scope, column)
+        if origins:
+            return [
+                e
+                for alias in origins
+                for e in _expand_merged(
+                    analysis, scope, replace(c, **{side: _rebuilt(operand, column, alias)})
+                )
+            ]
+    return [c]
+
+
+def _rebuilt(operand: exp.Expression, column: exp.Column, alias: str) -> exp.Expression:
+    """`operand` with its merged column read through `alias`, wrappers kept."""
+    if operand is column:
+        return _ref(column.name, alias, operand.parent)
+    copy = operand.copy()
+    inner, _ = unwrap_preserving(copy)
+    inner.replace(exp.column(column.name, table=alias, quoted=True))
+    copy.parent = operand.parent
+    return copy
+
+
+def _ref(name: str, alias: str, parent: exp.Expression | None) -> exp.Column:
+    """`alias.name`, resolved as if written under `parent` (it is not attached to the tree)."""
+    column = exp.column(name, table=alias, quoted=True)
+    column.parent = parent
+    return column
 
 
 def comparisons(node: exp.Expression) -> list[Comparison]:
@@ -124,6 +170,9 @@ def _row_ops(op: str, last: bool) -> tuple[str, ...]:
 
 def _row(node: exp.Expression) -> list[exp.Expression] | None:
     node = node.unnest()
+    if isinstance(node, exp.Anonymous) and not isinstance(node.this, exp.Identifier):
+        if node.name.lower() == "row":
+            return list(node.expressions)  # ROW(a, b); "row"(a, b) is a function call
     return list(node.expressions) if isinstance(node, exp.Tuple) else None
 
 
