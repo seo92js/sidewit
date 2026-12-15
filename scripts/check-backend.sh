@@ -32,10 +32,19 @@ if [[ "$ready" != true ]]; then
   exit 1
 fi
 
+# Arguments reach pytest unchanged (bash scripts/check-backend.sh tests/a.py -k "a or b").
+# A single argument is split on whitespace, without globbing or quote processing, so the
+# older one-string form ("tests/a.py tests/b.py -x") keeps working.
+pytest_args=("$@")
+if [[ $# -eq 1 ]]; then
+  read -r -d '' -a pytest_args <<<"$1" || true
+fi
+
 docker run --rm --network "$NAME" \
   -v "$BACKEND_DIR":/app -v sidewit-backend-venv:/app/.venv -w /app \
   -v "$ROOT_DIR/evals":/evals:ro -e SIDEWIT_EVALS_DIR=/evals \
   -v "$ROOT_DIR/scripts":/checks:ro \
   -e UV_LINK_MODE=copy \
   -e SIDEWIT_DATABASE_URL="postgresql+asyncpg://sidewit:sidewit@$NAME-db:5432/sidewit_test" \
-  "$UV_IMAGE" sh -c "uv sync --frozen -q && uv run ruff check . && uv run ruff format --check . && uv run pytest -q $* && uv build --wheel --out-dir /tmp/sidewit-wheel && uv run python -I /checks/check-wheel.py /tmp/sidewit-wheel/*.whl"
+  "$UV_IMAGE" sh -c 'uv sync --frozen -q && uv run ruff check . && uv run ruff format --check . && uv run pytest -q "$@" && uv build --wheel --out-dir /tmp/sidewit-wheel && uv run python -I /checks/check-wheel.py /tmp/sidewit-wheel/*.whl' \
+  sh ${pytest_args[@]+"${pytest_args[@]}"}

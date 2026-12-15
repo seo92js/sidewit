@@ -56,7 +56,13 @@ class OpenAIProvider:
             )
         except (openai.OpenAIError, ValidationError) as e:
             secrets = [self._api_key] if self._api_key else []
-            raise LLMError(redact(f"{self._label} request failed: {e}", secrets)) from None
+            # A truncated or filtered answer (LengthFinishReasonError, ...) carries its
+            # completion, which was billed.
+            completion = getattr(e, "completion", None)
+            raise LLMError(
+                redact(f"{self._label} request failed: {e}", secrets),
+                **_usage(getattr(completion, "usage", None)),
+            ) from None
         except (json.JSONDecodeError, AttributeError, TypeError) as e:
             # The SDK raises these when a 2xx body is not a chat completion: an HTML login
             # page from a proxy, truncated JSON, or `"choices": null` from a compatible server.
@@ -64,16 +70,21 @@ class OpenAIProvider:
                 f"{self._label} returned a malformed response ({type(e).__name__})."
             ) from None
 
+        # A rejected answer was still billed; its usage travels with the error.
+        tokens = _usage(completion.usage)
         if not completion.choices:
-            raise LLMError(f"{self._label} returned no completion choices.")
+            raise LLMError(f"{self._label} returned no completion choices.", **tokens)
         message = completion.choices[0].message
         if message.refusal:
-            raise LLMError(f"{self._label} refused the request: {message.refusal}")
+            raise LLMError(f"{self._label} refused the request: {message.refusal}", **tokens)
         if message.parsed is None:
-            raise LLMError(f"{self._label} returned no structured output.")
-        usage = completion.usage
-        return StructuredResult(
-            parsed=message.parsed,
-            input_tokens=usage.prompt_tokens if usage else None,
-            output_tokens=usage.completion_tokens if usage else None,
-        )
+            raise LLMError(f"{self._label} returned no structured output.", **tokens)
+        return StructuredResult(parsed=message.parsed, **tokens)
+
+
+def _usage(usage: object) -> dict[str, int | None]:
+    """completion_tokens already include reasoning tokens."""
+    return {
+        "input_tokens": getattr(usage, "prompt_tokens", None),
+        "output_tokens": getattr(usage, "completion_tokens", None),
+    }

@@ -8,7 +8,8 @@ WORK="$(mktemp -d)"
 export SIDEWIT_NETWORK_PREFIX="${SIDEWIT_CHECK_NETWORK_PREFIX:-172.30.254}"
 export SIDEWIT_DATA_PATH="$WORK/data"
 export SIDEWIT_API_PORT=0 SIDEWIT_WEB_PORT=0
-# The sign-in checks below reach the web proxy as http://web; api:8000 is in the default.
+# The sign-in checks below reach the web proxy as http://web:8080, which forwards the Host
+# without its port; api:8000 is in the default.
 export SIDEWIT_ALLOWED_HOSTS='["localhost","localhost:*","127.0.0.1","127.0.0.1:*","[::1]","[::1]:*","api:8000","web"]'
 # A tag of its own: built from source and removed on exit, never a released image.
 export SIDEWIT_VERSION="deploy-check-$$"
@@ -35,7 +36,7 @@ check() { echo "ok: $*"; }
 compose config -q
 compose up -d --build --wait --wait-timeout 180 >/dev/null
 API="http://$(compose port api 8000)"
-WEB="http://$(compose port web 80)"
+WEB="http://$(compose port web 8080)"
 IMAGE="$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q api)")"
 NETWORK="${PROJECT}_default"
 
@@ -54,7 +55,7 @@ check "api and web are healthy, restart unless stopped, probe every 30s after a 
 compose run --rm -T --no-deps api python -c "print('ok')" >/dev/null || fail "compose run api"
 check "one-off 'docker compose run --rm api' still works"
 
-# Non-root API and data file permissions ------------------------------------------------------
+# Non-root API and web, data file permissions --------------------------------------------------
 # SIDEWIT_UID is never 0 here, so this also proves the API is not root.
 [[ "$(compose exec -T api id -u)" == "$SIDEWIT_UID" ]] || fail "API user"
 context="$(curl -fsS -X POST "$API/api/v1/contexts" -H 'Content-Type: application/json' \
@@ -63,6 +64,9 @@ id="$(printf '%s' "$context" | sed -E 's/.*"id":"([^"]+)".*/\1/')"
 owner_mode="$(compose exec -T api stat -c '%u %a' "/data/contexts/$id.json")"
 [[ "$owner_mode" == "$SIDEWIT_UID 644" ]] || fail "data file owner/mode: $owner_mode"
 check "API runs as UID $SIDEWIT_UID; new data files are $owner_mode"
+[[ "$(compose exec -T web id -u)" == 101 ]] || fail "web user"
+[[ "$(docker inspect -f '{{.Config.User}}' "$(compose ps -q web)")" == 101 ]] || fail "web image user"
+check "web runs as the unprivileged UID 101"
 
 # Host allowlist (DNS rebinding) ------------------------------------------------------------
 status() { curl -sS -o /dev/null -w '%{http_code}' "$@"; }
@@ -93,7 +97,7 @@ for i in range(count):
 print(" ".join(map(str, codes)))
 ' "$2" "$3" "$4"
 }
-login_web="http://web/api/web/session"
+login_web="http://web:8080/api/web/session"
 login_api="http://api:8000/api/web/session"
 first="$SIDEWIT_NETWORK_PREFIX.250"
 codes="$(attempts "$first" "$login_web" 11 "198.51.100.N")"

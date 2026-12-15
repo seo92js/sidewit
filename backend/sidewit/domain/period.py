@@ -50,7 +50,10 @@ def period_bounds(
     if reference_time.utcoffset() is None:
         raise ValueError("reference_time must be timezone aware.")
     now = reference_time.astimezone(ZoneInfo(timezone))
-    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    # fold=0: where DST ends at midnight (America/Havana), 00:00 occurs twice and the day
+    # starts at the first one; keeping a reference time's fold=1 would end it an hour late.
+    # A skipped midnight with fold=0 resolves to the instant the day actually starts.
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
     if period.kind == "rolling_days":
         end = midnight if param_type == "date" else now
         start = end - timedelta(days=period.days)

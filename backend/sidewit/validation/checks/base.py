@@ -1,5 +1,6 @@
-"""State shared by the validator's checks. `_Validator.__init__` (sql_validator.py) sets it;
-each check module adds methods for one concern."""
+"""State shared by the validator's checks. `_Validator.__init__` (sql_validator.py) sets it,
+except `analysis` and `value_analysis` (see below); each check module adds methods for one
+concern."""
 
 from typing import Any
 
@@ -43,6 +44,11 @@ class ValidatorBase:
     parameter_nodes: dict[str, set[int]]
     relations: set[tuple[str | None, str | None]]
     comparisons: list[tuple[Scope, Comparison]]
+    # Not set by __init__: `_Validator._check` sets them while analyzing names, and they stay
+    # unset when SqlAnalysis or ValueAnalysis cannot be built. A later step may still fail
+    # after they are set, so checks read them only while `_check`'s `analyzed` flag is true.
+    # Reading an unset one raises AttributeError, which analyze_sql_operation reports as
+    # sql_analysis_error (fail closed), never as a pass.
     analysis: SqlAnalysis
     value_analysis: ValueAnalysis
     errors: list[Issue]

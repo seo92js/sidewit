@@ -42,3 +42,39 @@ def test_new_process_history_has_no_old_records():
     original.add(item)
     replacement = GenerationHistory(2)
     assert replacement.get(item.id) is None
+
+
+def test_concurrent_first_requests_share_one_history(monkeypatch):
+    """FastAPI resolves get_history in a thread pool; every request must see one instance."""
+    import threading
+    import time
+
+    from sidewit.application import runtime
+
+    built = []
+    original = GenerationHistory.__init__
+
+    def slow_init(self, *args, **kwargs):
+        built.append(self)
+        time.sleep(0.02)  # widens the (normally microsecond) race window
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(GenerationHistory, "__init__", slow_init)
+    runtime.get_history.cache_clear()
+    seen = []
+    barrier = threading.Barrier(8)
+
+    def first_request():
+        barrier.wait()
+        seen.append(runtime.get_history())
+
+    threads = [threading.Thread(target=first_request) for _ in range(8)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert len(built) == 1
+        assert all(history is built[0] for history in seen)
+    finally:
+        runtime.get_history.cache_clear()

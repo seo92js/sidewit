@@ -1,6 +1,6 @@
 import math
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
@@ -22,6 +22,9 @@ _DECIMAL = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+# PostgreSQL rejects a UTC offset of 16 hours or more ("time zone displacement out of range");
+# Python accepts up to 24.
+_MAX_UTC_OFFSET = timedelta(hours=16)
 _MAX_EXPONENT = 400  # float covers about 1e-324 .. 1.8e308
 
 
@@ -85,7 +88,12 @@ def value_matches_type(value: Any, param_type: InputType) -> bool:
         case "string":
             return isinstance(value, str) and valid_json_unicode(value)
         case "integer":
-            return isinstance(value, int) and not isinstance(value, bool)
+            # Bound as bigint: a larger value fails in PostgreSQL, not here.
+            return (
+                isinstance(value, int)
+                and not isinstance(value, bool)
+                and _INT64_MIN <= value <= _INT64_MAX
+            )
         case "number":
             return (
                 isinstance(value, int | float)
@@ -109,7 +117,19 @@ def value_matches_type(value: Any, param_type: InputType) -> bool:
                 parsed = datetime.fromisoformat(value.upper())
             except ValueError:
                 return False
-            return parsed.tzinfo is not None
+            offset = parsed.utcoffset()
+            return offset is not None and abs(offset) < _MAX_UTC_OFFSET
+
+
+def sql_literal(value: Any) -> str:
+    """A scalar as the PostgreSQL literal that writes it, for prompts and repair messages.
+    Python's repr() would show "O'Reilly" in double quotes (an identifier in SQL) and
+    escape sequences such as '\\t' that a standard string literal does not interpret."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return "'" + value.replace("'", "''") + "'"
+    return repr(value)
 
 
 def matches_allowed_value(value: Any, allowed: Any) -> bool:

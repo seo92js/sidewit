@@ -152,6 +152,10 @@ def _check_metric_options(definition: ContextDefinition, options: MetricOptions)
         metric is None or metric.time_field(options.date_field) is None
     ):
         raise InvalidGenerateRequest("date_field requires a metric_id and one of its time_fields.")
+    # Known before any LLM call: no answer could apply the period, so every attempt would fail.
+    candidates = [metric] if metric is not None else definition.metrics
+    if options.period is not None and not any(m.time_fields for m in candidates):
+        raise InvalidGenerateRequest("period requires a metric with time_fields.")
 
 
 class _PlannerBase:

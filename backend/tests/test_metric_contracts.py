@@ -157,6 +157,19 @@ def test_no_date_basis_asks_only_when_needed():
     assert compile_(output, date_field="orders.id").errors
 
 
+def test_date_field_without_period_is_rejected_not_dropped():
+    result = compile_(plan(date_field="orders.paid_at"))
+    assert result.operation is None
+    assert [(e.code, e.ref) for e in result.errors] == [("period_invalid", "date_field")]
+    # A caller's date_field applies only to a period; an all-time answer stays all-time.
+    result = compile_(plan(), date_field="orders.paid_at")
+    assert result.binding == MetricBinding(metric_id="orders_count", time_field=None)
+    # The model echoing that option (its required_date_field) is not a lost period.
+    result = compile_(plan(date_field="orders.paid_at"), date_field="orders.paid_at")
+    assert not result.errors
+    assert result.binding == MetricBinding(metric_id="orders_count", time_field=None)
+
+
 def test_model_date_choice_is_validated_and_override_takes_precedence():
     output = plan(
         period=LLMPeriod(kind="previous_month", days=None), date_field="orders.ordered_at"
@@ -251,6 +264,26 @@ def test_dst_is_local_calendar_day_not_24_hours():
     assert (
         datetime.fromisoformat(end) - datetime.fromisoformat(start)
     ).total_seconds() == 23 * 3600
+
+
+@pytest.mark.parametrize(
+    ("reference", "start", "end"),
+    [
+        # 00:00-00:59 occurs twice on 2026-11-01; 05:30Z is the second 00:30 (fold=1).
+        ("2026-11-01T05:30:00+00:00", "2026-10-31T00:00:00-04:00", "2026-11-01T00:00:00-04:00"),
+        ("2026-11-01T04:30:00+00:00", "2026-10-31T00:00:00-04:00", "2026-11-01T00:00:00-04:00"),
+        # Midnight is skipped on 2026-03-08: the day starts at 05:00Z (01:00-04:00).
+        ("2026-03-08T12:00:00+00:00", "2026-03-07T00:00:00-05:00", "2026-03-08T00:00:00-05:00"),
+    ],
+)
+def test_previous_day_where_dst_changes_at_midnight(reference, start, end):
+    bounds = period_bounds(
+        Period(kind="previous_day"),
+        datetime.fromisoformat(reference),
+        "America/Havana",
+        "date-time",
+    )
+    assert bounds == (start, end)
 
 
 def test_period_override_and_date_boundaries():

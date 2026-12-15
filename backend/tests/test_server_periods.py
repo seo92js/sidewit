@@ -43,6 +43,8 @@ def usage(where):
         "(x >= (:s)) AND x < :e",
         "x BETWEEN :s AND y AND x < :e",
         "NOT (x < :s) AND x < :e",
+        "NOT (x < :s OR x >= :e)",
+        "x >= :s AND x < :e AND EXISTS (SELECT 1 FROM u WHERE z >= :s AND z < :e)",
     ],
 )
 def test_half_open_bounds_pass(where):
@@ -62,10 +64,33 @@ def test_half_open_bounds_pass(where):
         (":s >= :e", ["e", "s"]),
         ("NOT (x >= :s) AND x < :e", ["s"]),
         ("NOT (x >= :s OR y = 1) AND x < :e", ["s"]),
+        # OR widens the range; the bounds must filter the same expression in one condition
+        ("x >= :s OR x < :e", ["e", "s"]),
+        ("x >= :s AND x < :e OR y = 1", ["e", "s"]),
+        ("NOT (x >= :s AND x < :e)", ["e", "s"]),
+        ("x >= :s AND y < :e", ["e", "s"]),
+        ("x >= :s AND x::date < :e", ["e", "s"]),
+        ("x >= :s AND EXISTS (SELECT 1 FROM u WHERE x < :e)", ["e", "s"]),
+        ("x >= :s", ["e", "s"]),
+        ("CASE WHEN x >= :s THEN true END AND x < :e", ["s"]),
+        ("coalesce(x >= :s, true) AND x < :e", ["s"]),
+        # NOT BETWEEN is `x < :e OR x > y`: the OR lets every later row through
+        ("x >= :s AND x NOT BETWEEN :e AND y", ["e"]),
+        ("x >= :s AND NOT (x BETWEEN :e AND y)", ["e"]),
     ],
 )
 def test_other_uses_are_rejected(where, refs):
     assert usage(where) == refs
+
+
+def test_period_bounds_in_select_list_or_join_on():
+    def refs(sql):
+        ast = sqlglot.parse_one(sql, read="postgres")
+        return [i.ref for i in period_usage_issues(ast, [("s", "e")])]
+
+    assert refs("SELECT 1 FROM t JOIN u ON u.id = t.id AND u.x >= :s AND u.x < :e") == []
+    assert refs("SELECT count(*) FILTER (WHERE x >= :s AND x < :e) FROM t") == []
+    assert refs("SELECT x >= :s AND x < :e FROM t") == ["e", "s"]
 
 
 def test_bind_periods_computes_values_and_rejects_bad_declarations():
@@ -131,6 +156,11 @@ async def test_undeclared_period_parameter_is_repaired(client, context, fake):
             hybrid("sql", statement=COUNT_SQL, parameters=WRONG_DATES, date_field="orders.paid_at"),
             "`period` and `date_field` must be null",
         ),
+        # Without a period the date field would be dropped and the answer cover all time.
+        (
+            hybrid("metric", metric_id="orders_count", date_field="orders.paid_at"),
+            "A date_field needs a period",
+        ),
     ],
 )
 async def test_hybrid_rejects_a_period_in_the_other_routes_field(
@@ -145,7 +175,7 @@ async def test_hybrid_rejects_a_period_in_the_other_routes_field(
     assert res.json()["operations"][0]["operation"]["parameters"] == LAST_WEEK
 
 
-async def saved_range_tool(client, context, statement):
+async def saved_range_tool(client, context, statement, inputs=("start_at", "end_at")):
     response = await client.post(
         "/api/v1/tools",
         json={
@@ -154,11 +184,8 @@ async def saved_range_tool(client, context, statement):
             "description": "Order count in a range.",
             "input_schema": {
                 "type": "object",
-                "properties": {
-                    "start_at": {"type": "string", "format": "date-time"},
-                    "end_at": {"type": "string", "format": "date-time"},
-                },
-                "required": ["start_at", "end_at"],
+                "properties": {name: {"type": "string", "format": "date-time"} for name in inputs},
+                "required": list(inputs),
                 "additionalProperties": False,
             },
             "operation": {"type": "sql", "statement": statement},
@@ -190,7 +217,54 @@ async def test_tool_with_inclusive_end_rejects_a_period(client, context, fake):
     fake(tool_plan([week()]))
     res = await ask(client, context, question="지난주 주문 건수")
     assert res.status_code == 422
-    assert "period_bound_misused" in res.text
+    assert res.json()["error"] == "invalid_tool_arguments"
+    assert "period_invalid" in res.text
+
+
+TWO_WINDOWS = (
+    "SELECT COUNT(*) FROM orders WHERE ordered_at >= :ordered_from AND ordered_at < :ordered_to "
+    "AND paid_at >= :paid_from AND paid_at < :paid_to"
+)
+
+
+@pytest.mark.parametrize(
+    ("statement", "inputs", "periods"),
+    [
+        # Each bound is listed, but the pair mixes two columns' windows.
+        (
+            TWO_WINDOWS,
+            ("ordered_from", "ordered_to", "paid_from", "paid_to"),
+            [week("ordered_from", "paid_to"), week("paid_from", "ordered_to")],
+        ),
+        # Two required date inputs on different columns: no period_inputs at all.
+        (
+            "SELECT COUNT(*) FROM orders WHERE ordered_at >= :since AND paid_at < :until",
+            ("since", "until"),
+            [week("since", "until", kind="rolling_days", days=7)],
+        ),
+    ],
+)
+async def test_tool_call_period_must_be_a_listed_pair(
+    client, context, fake, statement, inputs, periods
+):
+    await saved_range_tool(client, context, statement, inputs)
+    fake(tool_plan(periods))
+    res = await ask(client, context, question="최근 7일 주문, 지난달 결제")
+    assert res.status_code == 422, res.text
+    body = res.json()
+    assert body["error"] == "invalid_tool_arguments"
+    assert "period_invalid" in res.text
+
+
+async def test_tool_call_listed_pairs_are_accepted(client, context, fake):
+    inputs = ("ordered_from", "ordered_to", "paid_from", "paid_to")
+    await saved_range_tool(client, context, TWO_WINDOWS, inputs)
+    fake(tool_plan([week("ordered_from", "ordered_to"), week("paid_from", "paid_to")]))
+    res = await ask(client, context, question="지난주 주문, 지난주 결제")
+    assert res.status_code == 200, res.text
+    parameters = res.json()["operations"][0]["operation"]["parameters"]
+    assert (parameters["ordered_from"], parameters["ordered_to"]) == tuple(LAST_WEEK.values())
+    assert (parameters["paid_from"], parameters["paid_to"]) == tuple(LAST_WEEK.values())
 
 
 @pytest.mark.parametrize(
@@ -202,6 +276,9 @@ async def test_tool_with_inclusive_end_rejects_a_period(client, context, fake):
         ("x >= :s::date AND x < :e", []),
         ("x >= :s AND y < :e", []),
         ("a >= :s1 AND a < :e1 AND b >= :s2 AND b < :e2", [("s1", "e1"), ("s2", "e2")]),
+        ("x >= :s OR x < :e", []),
+        ("x >= :s AND x < :e OR y = 1", []),
+        ("x >= :s AND EXISTS (SELECT 1 FROM u WHERE x < :e)", []),
     ],
 )
 def test_period_inputs_are_half_open_pairs_on_the_same_expression(where, pairs):

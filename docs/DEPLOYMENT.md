@@ -41,7 +41,12 @@ whose retention Sidewit does not control.
 5. Run the [Quick Start](../README.md#quick-start) through your ingress and confirm Tool
    draft, save and invoke as well as Generate.
 
-The web UI is optional; the API alone provides every function.
+The web UI is optional; the API alone provides every function. Its image runs nginx as the
+unprivileged UID 101 and listens on port 8080 inside the container; Compose publishes that
+port on `127.0.0.1:${SIDEWIT_WEB_PORT}` (default 3000). Outside Compose, publish container
+port 8080 (`-p 127.0.0.1:3000:8080`). A replacement nginx configuration must also listen on a
+port above 1023 and keep its pid and temporary files writable by that user (the image uses
+`/tmp`).
 
 Compose restarts both containers unless you stop them (`restart: unless-stopped`). Their
 health checks (Docker Engine 25+ for `start_interval`) probe every second while starting, so `docker compose up --wait` returns as soon
@@ -290,6 +295,12 @@ Then set `SIDEWIT_UID`/`SIDEWIT_GID` in `.env` to those IDs (see
 [data directory owner](#data-directory-owner)) and run `docker compose up -d --build --wait`.
 Docker Desktop on macOS needs no migration. Named volumes created by earlier images need
 `docker run --rm -v <volume>:/data alpine chown -R 1000:1000 /data` instead.
+
+Earlier web images ran nginx as root on container port 80. The web container now runs as
+UID 101 on port 8080. The bundled Compose file already maps `SIDEWIT_WEB_PORT` to 8080, so
+its users only pull or rebuild both images together. Deployments that run the web image
+another way (`docker run -p ...:80`, a Kubernetes Service or an ingress pointing at port 80,
+a mounted nginx configuration with `listen 80`) must switch to port 8080.
 
 
 ### Browser security policy

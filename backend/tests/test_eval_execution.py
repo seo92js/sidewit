@@ -1,5 +1,6 @@
 import asyncio
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import pytest
 from sqlalchemy import text
@@ -10,7 +11,7 @@ from sqlalchemy.pool import NullPool
 from sidewit.domain.operation import SqlOperation
 from sidewit.domain.params import value_matches_type
 from sidewit.eval.cases import GoldenCase, load_suite
-from sidewit.eval.execution import PostgresExecutionEvaluator, _convert
+from sidewit.eval.execution import PostgresExecutionEvaluator, _bindable, _convert, _same_rows
 from sidewit.eval.runner import EvalSetupError
 
 
@@ -238,6 +239,81 @@ async def test_execution_requires_a_reference_per_step(execution_url):
     async with PostgresExecutionEvaluator(execution_url) as evaluator:
         with pytest.raises(EvalSetupError, match="one reference per expected step"):
             await evaluator.prepare([case])
+
+
+@pytest.mark.parametrize(
+    ("statement", "names", "expected"),
+    [
+        ("SELECT :a", {"a"}, "SELECT :a"),
+        ("SELECT ':a', ' :b'", {"a"}, "SELECT '\\:a', ' \\:b'"),
+        ("SELECT 1 -- :a\n, :a", {"a"}, "SELECT 1 -- \\:a\n, :a"),
+        ("SELECT /* :a */ :a", {"a"}, "SELECT /* \\:a */ :a"),
+        ("SELECT $$ :a $$, :a", {"a"}, "SELECT $$ \\:a $$, :a"),
+        ("SELECT :a::integer, x::text", {"a"}, "SELECT :a\\:\\:integer, x\\:\\:text"),
+        ("SELECT E'\\\\:a', :a", {"a"}, "SELECT E'\\\\\\:a', :a"),
+        ("SELECT :undeclared", {"a"}, "SELECT \\:undeclared"),
+        ("SELECT :limit", {"limit"}, "SELECT :limit"),
+    ],
+)
+def test_bindable_escapes_every_colon_but_declared_placeholders(statement, names, expected):
+    assert _bindable(statement, names) == expected
+
+
+async def test_execution_binds_only_real_placeholders(execution_url):
+    async with PostgresExecutionEvaluator(execution_url) as evaluator:
+        await evaluator.prepare(
+            [_case("literal", "SELECT ' :v' AS note, value FROM items WHERE value = 1 -- :x")]
+        )
+        same = _operation(
+            "SELECT ' :v' AS note, value FROM items /* :v */ WHERE value = :v::integer",
+            {"v": 1},
+            {"v": "integer"},
+        )
+        result = await evaluator.compare("literal", [same])
+        assert result.error is None and result.matched
+        other_literal = _operation("SELECT ':v' AS note, value FROM items WHERE value = 1")
+        assert not (await evaluator.compare("literal", [other_literal])).matched
+
+
+def test_rows_compare_numbers_exactly_unless_the_reference_opts_in():
+    assert not _same_rows([(Decimal("1.3333"),)], [(Decimal("1.33"),)], ordered=False)
+    assert _same_rows([(Decimal("1.3333"),)], [(Decimal("1.33"),)], False, places=2)
+    assert _same_rows([(Decimal("1.3333"),)], [(1.3333333333333333,)], False, places=2)
+    assert not _same_rows([(Decimal("1.3333"),)], [(Decimal("1.3"),)], False, places=2)
+    # Half away from zero, like PostgreSQL's round(); the boolean marker stays separate.
+    assert _same_rows([(Decimal("2.5"), -2.5)], [(3, -3)], True, places=0)
+    assert not _same_rows([(True,)], [(1,)], False, places=0)
+    # Column order and extra columns stay significant.
+    assert not _same_rows([(1, "a")], [("a", 1)], ordered=False)
+    assert not _same_rows([(1,)], [(1, "a")], ordered=False)
+
+
+async def test_execution_decimal_places_tolerates_avg_precision_only(execution_url):
+    def avg_case(case_id, places=None):
+        reference = {"statement": "SELECT AVG(value) FROM items"}  # 4/3
+        if places is not None:
+            reference["decimal_places"] = places
+        return GoldenCase.model_validate(
+            {
+                "id": case_id,
+                "question": "fixture",
+                "category": "execution",
+                "expect": {"status": "ok"},
+                "reference": reference,
+            }
+        )
+
+    rounded = _operation("SELECT ROUND(AVG(value), 2) FROM items")
+    double = _operation("SELECT CAST(AVG(value) AS double precision) FROM items")
+    coarse = _operation("SELECT ROUND(AVG(value), 1) FROM items")
+    wrong = _operation("SELECT AVG(value) FROM items WHERE value = 1")
+    async with PostgresExecutionEvaluator(execution_url) as evaluator:
+        await evaluator.prepare([avg_case("exact"), avg_case("two_places", 2)])
+        assert not (await evaluator.compare("exact", [rounded])).matched
+        assert (await evaluator.compare("two_places", [rounded])).matched
+        assert (await evaluator.compare("two_places", [double])).matched
+        assert not (await evaluator.compare("two_places", [coarse])).matched
+        assert not (await evaluator.compare("two_places", [wrong])).matched
 
 
 def test_execution_suite_has_new_cases_and_references():

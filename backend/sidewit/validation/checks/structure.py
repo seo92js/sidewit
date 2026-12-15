@@ -218,6 +218,16 @@ class StructureChecks(ValidatorBase):
                 return
             if current is scope and self._is_output_reference(scope, column):
                 return
+        if self.analysis.find_source(scope, name, column) is not None:
+            # PostgreSQL reads a bare table alias as the whole row (every column). Value
+            # policies cannot follow a row value, so it is not accepted.
+            self._error(
+                "unknown_field",
+                f"'{name}' is a table or alias, not a column; whole-row references are not "
+                f"supported. Select {name}.* or name the columns.",
+                name,
+            )
+            return
         self._error(
             "unknown_field",
             f"Field '{column.name}' does not exist on any resource in this query.",
@@ -239,8 +249,8 @@ class StructureChecks(ValidatorBase):
                 )
 
     def _is_output_reference(self, scope: Scope, column: exp.Column) -> bool:
-        """PostgreSQL resolves an output column name only as a whole GROUP BY / ORDER BY item
-        of the same query (not inside an expression such as `a + 1`)."""
+        """PostgreSQL resolves an output column name only as a whole GROUP BY / ORDER BY /
+        DISTINCT ON item of the same query (not inside an expression such as `a + 1`)."""
         query = scope.expression
         if column.table:
             return False
@@ -251,6 +261,17 @@ class StructureChecks(ValidatorBase):
         if isinstance(holder, exp.Ordered):
             order = holder.parent
             clause = order if holder.this is item and isinstance(order, exp.Order) else None
+        elif isinstance(holder, exp.Distinct) or (
+            isinstance(holder, exp.Tuple) and isinstance(holder.parent, exp.Distinct)
+        ):
+            # DISTINCT ON (a, b): sqlglot keeps the list in a Tuple under Distinct's `on`.
+            distinct = holder.parent if isinstance(holder, exp.Tuple) else holder
+            target = holder if isinstance(holder, exp.Tuple) else item
+            clause = (
+                distinct
+                if isinstance(distinct, exp.Distinct) and distinct.args.get("on") is target
+                else None
+            )
         else:
             # GROUP BY a, ROLLUP (a), CUBE (a), GROUPING SETS ((a), (a, b))
             while isinstance(

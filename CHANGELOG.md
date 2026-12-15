@@ -8,6 +8,24 @@ below are relative to earlier release-candidate builds from source.
 
 ### Breaking changes
 
+- The web image runs nginx as the unprivileged UID 101 and listens on container port 8080
+  instead of 80. The bundled Compose file is updated; anything else that targets port 80 of
+  the web image (`docker run -p ...:80`, a Kubernetes Service, a mounted nginx config with
+  `listen 80`) must switch to 8080.
+
+- Some SQL that used to validate is rejected (revalidate saved Tools, e.g. by saving the
+  Context or calling `/validate`): array text compared via `ANY`/`ALL` on fields with allowed
+  values or registered constants, subqueries the validator cannot scope (in a set operation's
+  ORDER BY/LIMIT/OFFSET/FETCH, an aliased join's ON, a `LATERAL (VALUES ...)` list), and
+  server period bounds combined with OR or placed on different expressions. Generate Tool
+  plans whose `periods` pair is not one of the Tool's `period_inputs` return 422.
+
+- New request limits (422): Context names 200 characters, Tool descriptions 4,000, Generate
+  `metric_id` 64 and `date_field` 512 (bundle files too); `integer` values outside the bigint
+  range; `date-time` offsets of 16 hours or more; a `period` option on a metric without
+  `time_fields`. A DDL script creating the same table name in a named schema and without a
+  schema returns 422.
+
 - The API container runs as a non-root user (UID/GID 1000, configurable with `SIDEWIT_UID`
   and `SIDEWIT_GID`). On Linux, `chown` a data directory written by an earlier root container
   before upgrading, and create `./data` before the first start (see DEPLOYMENT.md). New data
@@ -106,6 +124,34 @@ below are relative to earlier release-candidate builds from source.
   is rejected as unknown instead of returning `500` from the API. Evaluation suites: a date
   written unquoted (`value: 2026-09-01`) is now compared as the string it is, so such
   expectations can match; `reference_time` must be ISO 8601.
+
+- Generation: Tool calls accept only the `periods` pairs listed as `period_inputs`; a metric
+  answer with `date_field` but no period requests repair instead of answering over all time;
+  Tool drafts and contract rebuilds keep the allowed values of a placeholder behind a text
+  cast; prompts and repair messages write values as PostgreSQL literals (`'O''Reilly'`)
+  instead of Python reprs; token totals include Gemini thinking tokens and the usage of
+  rejected provider responses; Generation records list Tools too large for the catalog in
+  `tool_catalog.oversized`; concurrent first requests share one store and history instance;
+  `previous_day`/`week`/`month` start at the first local midnight where DST changes at
+  midnight (e.g. America/Havana).
+
+- Validator: `DISTINCT ON (alias)` accepts output column names and rejects positions outside
+  the select list, as PostgreSQL does; whole-row references (`SELECT o FROM orders o`) are
+  still rejected, now with a clear message. DDL import case-folds schema names (`Public` and
+  `public` no longer collide) and warns with `rule_condition_invalid` when the imported
+  schema breaks a Business Rule condition.
+
+- Evaluation: an API without an LLM provider is a setup error (exit 2); `--out`/`--markdown`
+  paths are checked before a paid run and a failed write still prints the report; suites
+  reject expectations naming resources, fields or Tool inputs they do not define; the
+  execution oracle binds only real `:name` placeholders (not `:word` in strings or
+  comments); references can set `decimal_places` for rounded numeric comparison, and row
+  comparison rules are documented. `scripts/check-backend.sh` passes pytest arguments intact.
+
+- Web UI: an optional enum's "(empty string)" is sent as `""`; unparseable number and partial
+  date inputs block Invoke instead of being omitted; Rule constants resolve field refs
+  case-insensitively; route ids are encoded in API paths and unknown or malformed ids show
+  "not found" instead of crashing.
 
 - DDL import reads primary keys that pg_dump writes as `ALTER TABLE ONLY ... ADD CONSTRAINT
   ... PRIMARY KEY` (they were all dropped, so foreign keys without a column could not

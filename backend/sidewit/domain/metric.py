@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 Comparison = Literal["=", "!=", ">", ">=", "<", "<="]
 Scalar = StrictStr | StrictInt | StrictFloat | StrictBool
 MetricId = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
+MAX_METRIC_ID = 64
 # Period bounds are server parameters; metric inputs may not use these names.
 RESERVED_INPUTS = frozenset({"start_at", "end_at"})
 

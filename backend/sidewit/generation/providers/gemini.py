@@ -56,19 +56,30 @@ class GeminiProvider:
             # shaped like a GenerateContentResponse.
             raise LLMError("Gemini returned a malformed response.") from None
 
+        input_tokens, output_tokens = _usage(response.usage_metadata)
+        # A rejected answer was still billed; its usage travels with the error.
+        tokens = {"input_tokens": input_tokens, "output_tokens": output_tokens}
         text = response.text
         if not text:
-            raise LLMError("Gemini returned no structured output.")
+            raise LLMError("Gemini returned no structured output.", **tokens)
         try:
             parsed = schema.model_validate_json(text)
         except ValidationError as e:
-            raise LLMError(f"Gemini output does not match the schema: {e}") from None
-        usage = response.usage_metadata
-        return StructuredResult(
-            parsed=parsed,
-            input_tokens=usage.prompt_token_count if usage else None,
-            output_tokens=usage.candidates_token_count if usage else None,
-        )
+            raise LLMError(f"Gemini output does not match the schema: {e}", **tokens) from None
+        return StructuredResult(parsed=parsed, **tokens)
+
+
+def _usage(
+    usage: types.GenerateContentResponseUsageMetadata | None,
+) -> tuple[int | None, int | None]:
+    """Thinking tokens are billed as output but reported apart from candidates_token_count
+    (OpenAI's completion_tokens already include reasoning tokens)."""
+    if usage is None:
+        return None, None
+    output = usage.candidates_token_count
+    if usage.thoughts_token_count is not None:
+        output = (output or 0) + usage.thoughts_token_count
+    return usage.prompt_token_count, output
 
 
 def inline_refs(schema: dict[str, Any]) -> dict[str, Any]:

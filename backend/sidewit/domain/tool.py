@@ -3,6 +3,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 TOOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
+# The planner's catalog carries every description in full.
+MAX_TOOL_DESCRIPTION = 4000
 ToolStatus = Literal["valid", "invalid", "stale"]
 
 

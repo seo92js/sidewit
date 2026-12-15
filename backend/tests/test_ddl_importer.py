@@ -241,6 +241,102 @@ def test_qualified_table_collision_is_not_silently_merged():
         run("CREATE TABLE sales.items (id int); CREATE TABLE archive.items (id int);")
 
 
+def test_schema_names_fold_like_postgres_identifiers():
+    # Unquoted schema names are case-folded: Public and public are the same schema.
+    ddl = (
+        "CREATE TABLE Public.orders (id int);\n"
+        "ALTER TABLE ONLY public.orders ADD CONSTRAINT orders_pk PRIMARY KEY (id);\n"
+        "CREATE TABLE PUBLIC.items (order_id int REFERENCES public.orders(id));"
+    )
+    result = run(ddl)
+    assert field(result.definition, "orders.id").primary_key
+    assert relations(result.definition) == [("items.order_id", "orders.id")]
+    assert "Schema qualifier removed: 'public.orders' → 'orders'." in [
+        w.message for w in result.warning_details
+    ]
+    # A quoted name keeps its case, so "Public" is another schema.
+    with pytest.raises(DdlParseError, match="'Public.orders' and 'public.orders' collapse"):
+        run('CREATE TABLE "Public".orders (id int); CREATE TABLE public.orders (id int);')
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "CREATE TABLE s1.orders (id int); CREATE TABLE orders (id int);",
+        "CREATE TABLE orders (id int); CREATE TABLE s1.orders (id int);",
+        "CREATE TABLE public.orders (id int); CREATE TABLE s1.Orders (id int);",
+    ],
+)
+def test_tables_of_different_schemas_collapsing_to_one_name_are_rejected(ddl):
+    with pytest.raises(DdlParseError, match="collapse to the same Context name"):
+        run(ddl)
+
+
+def test_unqualified_tables_are_in_public():
+    # Without a schema a table is created in public (the default search_path): the same table.
+    result = run("CREATE TABLE public.orders (id int); CREATE TABLE orders (id int, x int);")
+    assert [f.name for f in result.definition.find_resource("orders").fields] == ["id"]
+    assert "duplicate_table" in [w.code for w in result.warning_details]
+
+
+RULED = ContextDefinition.model_validate(
+    {
+        "resources": [
+            {
+                "name": "orders",
+                "fields": [
+                    {"name": "id", "type": "int"},
+                    {"name": "status", "type": "text"},
+                    {"name": "paid", "type": "boolean"},
+                ],
+            }
+        ],
+        "rules": [
+            {
+                "id": "active",
+                "text": "Active orders only",
+                "condition": {"field": "orders.status", "op": "=", "value": "ACTIVE"},
+            },
+            {
+                "id": "paid",
+                "text": "Paid orders only",
+                "condition": {"field": "orders.paid", "op": "=", "value": True},
+            },
+            {"id": "prose", "text": "No condition"},
+        ],
+    }
+)
+
+
+def rule_warnings(result):
+    return {w.ref: w.message for w in result.warning_details if w.code == "rule_condition_invalid"}
+
+
+def test_rule_conditions_broken_by_the_import_are_warned():
+    removed = run("CREATE TABLE orders (id int, paid int);", RULED, "replace")
+    warnings = rule_warnings(removed)
+    assert set(warnings) == {"rules.active.condition", "rules.paid.condition"}
+    assert "'orders.status' does not exist" in warnings["rules.active.condition"]
+    assert "field type" in warnings["rules.paid.condition"]
+    assert definition_issues(removed.definition)  # saving would fail until fixed
+
+    narrowed = run(
+        "CREATE TABLE orders (id int, status text CHECK (status IN ('A', 'B')), paid boolean);",
+        RULED,
+    )
+    assert set(rule_warnings(narrowed)) == {"rules.active.condition"}
+    assert (
+        "not one of the field's allowed values" in rule_warnings(narrowed)["rules.active.condition"]
+    )
+
+
+def test_rule_conditions_that_still_hold_are_not_warned():
+    kept = run("CREATE TABLE orders (id int, status text, paid boolean);", RULED)
+    assert rule_warnings(kept) == {}
+    # Merge keeps fields the DDL omits, so their conditions still hold.
+    assert rule_warnings(run("CREATE TABLE orders (id int);", RULED)) == {}
+
+
 def test_pending_implicit_primary_key_resolves_on_later_import():
     first = run("CREATE TABLE orders (user_id int REFERENCES users)")
     assert len(first.pending_foreign_keys) == 1

@@ -13,7 +13,8 @@ There is one automatic selection flow; the Generate API has no mode option.
 Large catalogs are not rejected: when enabled Tools exceed the 100,000-character catalog
 budget, the planner sees the Tools most relevant to the question (deterministic lexical
 ranking, each with its full SQL). `GET /api/v1/generations/{id}` shows `tool_catalog` with the
-enabled count and the names that were sent, so a Tool that was left out is visible.
+enabled count and the names that were sent, so a Tool that was left out is visible, and
+`oversized` names any Tool too large to fit the budget even alone (it can never be selected).
 Only enabled Tools enter the catalog. Disable a Tool without deleting its SQL using
 `PATCH /api/v1/tools/{tool_id}` with `{"expected_version": 1, "enabled": false}`.
 Direct invocation then returns `409 tool_disabled`. Re-enable with the latest version and
@@ -92,7 +93,8 @@ Relative periods on a saved Tool's date inputs (the last N days, yesterday, the 
 week or month) are computed by the server, not the model. The Tool catalog lists as
 `period_inputs` the input pairs used only as `field >= :start` and `field < :end`; a Tool
 without them, such as one with an inclusive end, is not used for a relative period, and that
-part becomes a generated task.
+part becomes a generated task. A call naming any other pair, such as the start of one listed
+pair with the end of another, returns `422 invalid_tool_arguments`.
 
 Independent means there are no step-output bindings or required result dependencies.
 Your application can choose its execution order, concurrency, transaction policy and handling

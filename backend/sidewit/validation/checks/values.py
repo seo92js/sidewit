@@ -19,6 +19,7 @@ from sidewit.domain.params import (
     element_type,
     exact_number,
     matches_allowed_value,
+    sql_literal,
 )
 from sidewit.validation.checks.base import _MISSING, ValidatorBase
 from sidewit.validation.comparisons import (
@@ -134,7 +135,7 @@ class ValueChecks(ValidatorBase):
                 continue
             if other.kind == "unknown":
                 if enforce:
-                    self._unverifiable(field)
+                    self._unverifiable(field, other)
                 continue
             value, placeholder, _ = self._resolve(field, other)
             if placeholder is None:
@@ -158,9 +159,9 @@ class ValueChecks(ValidatorBase):
             if constant is not None:
                 self._error(
                     "constant_as_parameter",
-                    f"Parameter :{placeholder.name} binds {ref} {op} {constant.value!r}, a "
-                    f"registered constant ({constant.source}). Write it as a SQL literal; it is "
-                    "not a caller input.",
+                    f"Parameter :{placeholder.name} binds {ref} {op} "
+                    f"{sql_literal(constant.value)}, a registered constant ({constant.source}). "
+                    "Write it as a SQL literal; it is not a caller input.",
                     placeholder.name,
                 )
 
@@ -168,7 +169,7 @@ class ValueChecks(ValidatorBase):
         if node.kind == "database":
             return
         if node.kind == "unknown":
-            self._unverifiable(field)
+            self._unverifiable(field, node)
             return
         value, placeholder, preserving = self._resolve(field, node)
         if placeholder is not None and preserving:
@@ -198,20 +199,28 @@ class ValueChecks(ValidatorBase):
         if any(matches_allowed_value(value, a) for a in allowed):
             return
         ref = ".".join(field)
-        listed = ", ".join(repr(a) for a in allowed[:30]) + (", ..." if len(allowed) > 30 else "")
+        listed = ", ".join(sql_literal(a) for a in allowed[:30])
+        listed += ", ..." if len(allowed) > 30 else ""
         self._error(
             "value_not_allowed",
-            f"{value!r} is not an allowed value of {ref}. Use one of these exactly: {listed}.",
+            f"{sql_literal(value)} is not an allowed value of {ref}. "
+            f"Use one of these exactly: {listed}.",
             ref,
         )
 
-    def _unverifiable(self, field: FieldRef) -> None:
-        self._error(
-            "value_unverifiable",
-            f"Cannot determine the value compared with {'.'.join(field)}; "
-            "use a direct parameter or a supported literal cast.",
-            ".".join(field),
-        )
+    def _unverifiable(self, field: FieldRef, origin: ValueOrigin | None = None) -> None:
+        ref = ".".join(field)
+        if origin is not None and origin.kind == "unknown" and origin.expression is not None:
+            message = (
+                f"Array text {origin.expression.sql(dialect=self.dialect)} compared with {ref} "
+                "is not decoded; list the values with ARRAY[...] or use an array parameter."
+            )
+        else:
+            message = (
+                f"Cannot determine the value compared with {ref}; "
+                "use a direct parameter or a supported literal cast."
+            )
+        self._error("value_unverifiable", message, ref)
 
     def _own_enum_cast(self, field: FieldRef, target: exp.DataType) -> bool:
         own = self.user_types.get(field)

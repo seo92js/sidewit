@@ -91,6 +91,12 @@ function errorHint(error: unknown, resource?: ErrorResource): string | null {
   return typeof hint === "function" ? hint(resource) : (hint ?? null);
 }
 
+/** A missing record (`context_not_found`, ...), not any 404: a proxy's HTML 404 or an API
+ * without the route is a different problem. */
+export function isNotFound(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 404 && error.error.endsWith("_not_found");
+}
+
 /** An error blocks the view only before data exists; afterwards it is a notice. */
 export function splitQueryError({ data, error }: { data: unknown; error: unknown }): {
   blocking: unknown;

@@ -19,6 +19,8 @@ class FakeProvider:
         if not self.responses:
             raise LLMError("FakeProvider has no scripted response left.")
         response = self.responses.pop(0)
+        if isinstance(response, LLMError):
+            raise response  # keeps any scripted token usage
         if isinstance(response, Exception):
             raise LLMError(str(response)) from response
         return StructuredResult(parsed=schema.model_validate(response.model_dump()))

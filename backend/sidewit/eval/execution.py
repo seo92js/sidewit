@@ -5,8 +5,9 @@ does not import it or acquire a database connection.
 """
 
 from collections import Counter
+from collections.abc import Iterable
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Context, Decimal
 from itertools import permutations
 from typing import Any
 
@@ -17,6 +18,9 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
+from sqlglot import Dialect
+from sqlglot.errors import SqlglotError
+from sqlglot.tokens import TokenType
 
 from sidewit.domain.operation import SqlOperation
 from sidewit.domain.params import InputType, element_type, is_array_type
@@ -32,6 +36,10 @@ _PARAM_TYPES = {
     "date": Date(),
     "date-time": DateTime(timezone=True),
 }
+
+
+# A reference's rows, whether their order matters, and its `decimal_places`.
+_Expected = tuple[list[tuple[Any, ...]], bool, int | None]
 
 
 class _TooManyRows(Exception):
@@ -55,8 +63,8 @@ class PostgresExecutionEvaluator:
         # timestamps as date-time with an offset).
         self._timezones = list(dict.fromkeys([timezone, "UTC"]))
         self._engine: AsyncEngine | None = None
-        # Per case: (rows, ordered) for each reference, in expected-step order.
-        self._expected: dict[str, list[tuple[list[tuple[Any, ...]], bool]]] = {}
+        # Per case: (rows, ordered, decimal places) for each reference, in expected-step order.
+        self._expected: dict[str, list[_Expected]] = {}
 
     async def __aenter__(self):
         self._engine = create_async_engine(self._url, poolclass=NullPool)
@@ -114,19 +122,20 @@ class PostgresExecutionEvaluator:
                         f"Reference SQL for {case.id} failed ({type(e).__name__})."
                     ) from e
                 rows = results[0]
-                if not all(_same_rows(rows, other, reference.ordered) for other in results):
+                places = reference.decimal_places
+                if not all(_same_rows(rows, other, reference.ordered, places) for other in results):
                     raise EvalSetupError(
                         f"Reference SQL for {case.id} depends on the session TimeZone; bind "
                         "timestamps as date-time with an offset."
                     )
-                expected.append((rows, reference.ordered))
+                expected.append((rows, reference.ordered, places))
             self._expected[case.id] = expected
 
     async def compare(self, case_id: str, operations: list[SqlOperation]) -> ExecutionComparison:
         """Matches when the operations' rows can be paired one-to-one with the references'
         rows. Independent plan steps have no required order."""
         expected = self._expected[case_id]
-        expected_count = sum(len(rows) for rows, _ in expected)
+        expected_count = sum(len(rows) for rows, _, _ in expected)
         if len(operations) != len(expected):
             return ExecutionComparison(
                 matched=False,
@@ -179,7 +188,7 @@ class PostgresExecutionEvaluator:
         assert self._engine is not None
         if parameters.keys() != parameter_types.keys():
             raise ValueError("Parameter values and types differ.")
-        bound = text(statement).bindparams(
+        bound = text(_bindable(statement, parameter_types.keys())).bindparams(
             *(bindparam(name, type_=_sql_type(kind)) for name, kind in parameter_types.items())
         )
         values = {
@@ -205,14 +214,38 @@ async def _limited_rows(conn: AsyncConnection, statement: Any, values: dict) -> 
     return rows
 
 
-def _unmatched(
-    expected: list[tuple[list[tuple[Any, ...]], bool]], actual: list[list[tuple[Any, ...]]]
-) -> int:
+def _unmatched(expected: list[_Expected], actual: list[list[tuple[Any, ...]]]) -> int:
     """References no operation reproduces, under the best one-to-one pairing (at most 5!)."""
-    same = [[_same_rows(rows, other, ordered) for other in actual] for rows, ordered in expected]
+    same = [
+        [_same_rows(rows, other, ordered, places) for other in actual]
+        for rows, ordered, places in expected
+    ]
     return min(
         sum(not same[i][j] for i, j in enumerate(order))
         for order in permutations(range(len(actual)))
+    )
+
+
+def _bindable(statement: str, names: Iterable[str]) -> str:
+    """The statement for SQLAlchemy's text(), which would bind any `:word`, also inside
+    string literals, dollar quotes and comments. Like the validator, find placeholders with
+    the PostgreSQL tokenizer: a `:` token directly followed by a declared parameter name.
+    Every other colon is escaped (`\\:`, which text() turns back into `:`)."""
+    try:
+        tokens = Dialect.get_or_raise("postgres").tokenize(statement)
+    except SqlglotError as e:
+        raise ValueError("SQL could not be tokenized.") from e
+    declared = set(names)
+    placeholders = {
+        colon.start
+        for colon, name in zip(tokens, tokens[1:], strict=False)
+        if colon.token_type == TokenType.COLON
+        and name.start == colon.end + 1
+        and statement[name.start : name.end + 1] in declared
+    }
+    return "".join(
+        "\\:" if char == ":" and index not in placeholders else char
+        for index, char in enumerate(statement)
     )
 
 
@@ -239,25 +272,38 @@ def _convert(value: Any, kind: InputType) -> Any:
     return value
 
 
-def _same_rows(expected: list[tuple], actual: list[tuple], ordered: bool) -> bool:
-    left = [_normalize_row(row) for row in expected]
-    right = [_normalize_row(row) for row in actual]
+def _same_rows(
+    expected: list[tuple], actual: list[tuple], ordered: bool, places: int | None = None
+) -> bool:
+    """Rows are compared by column position and value; `places` rounds every number on both
+    sides to that many decimal places first (a reference's opt-in `decimal_places`)."""
+    left = [_normalize_row(row, places) for row in expected]
+    right = [_normalize_row(row, places) for row in actual]
     return left == right if ordered else Counter(left) == Counter(right)
 
 
-def _normalize_row(row: tuple[Any, ...]) -> tuple[Any, ...]:
-    return tuple(_normalize(value) for value in row)
+def _normalize_row(row: tuple[Any, ...], places: int | None = None) -> tuple[Any, ...]:
+    return tuple(_normalize(value, places) for value in row)
 
 
-def _normalize(value: Any) -> Any:
+def _normalize(value: Any, places: int | None = None) -> Any:
     if isinstance(value, bool):
         return ("boolean", value)  # True == 1 == Decimal(1) in Python, not in SQL results
     if isinstance(value, int | float | Decimal):
-        return Decimal(str(value))
+        number = Decimal(str(value))
+        return number if places is None else _round(number, places)
     if isinstance(value, datetime):
         return value.astimezone(UTC) if value.tzinfo else value
     if isinstance(value, list | tuple):
-        return tuple(_normalize(item) for item in value)
+        return tuple(_normalize(item, places) for item in value)
     if isinstance(value, dict):
-        return tuple(sorted((key, _normalize(item)) for key, item in value.items()))
+        return tuple(sorted((key, _normalize(item, places)) for key, item in value.items()))
     return value
+
+
+def _round(number: Decimal, places: int) -> Decimal:
+    """Half away from zero, like PostgreSQL's round(numeric, places)."""
+    if not number.is_finite():
+        return number
+    exact = Context(prec=max(28, number.adjusted() + places + 2))
+    return number.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP, context=exact)

@@ -2,7 +2,12 @@ from datetime import UTC, datetime
 
 from sidewit.domain.context import ContextDefinition
 from sidewit.domain.issue import Issue
-from sidewit.generation.prompt import render_repair_message, render_system_prompt
+from sidewit.generation.prompt import (
+    render_hybrid_prompt,
+    render_repair_message,
+    render_system_prompt,
+)
+from sidewit.validation.sql_validator import validate_sql_operation
 
 DEFINITION = ContextDefinition.model_validate(
     {
@@ -153,3 +158,57 @@ def test_repair_identifier_hints_only_for_name_resolution_errors():
         [Issue(code="multiple_statements", message="Only one statement")], definition
     )
     assert "Exact SQL identifiers" not in message
+
+
+def test_values_are_rendered_as_postgresql_literals():
+    """repr() would write "O'Reilly" in double quotes, an identifier in PostgreSQL, and
+    escape sequences that a standard string literal does not interpret."""
+    definition = ContextDefinition.model_validate(
+        {
+            "resources": [
+                {
+                    "name": "books",
+                    "fields": [
+                        {
+                            "name": "publisher",
+                            "type": "text",
+                            "allowed_values": ["O'Reilly", "Nolo"],
+                        },
+                        {"name": "label", "type": "text", "known_values": ["tab\there"]},
+                        {"name": "active", "type": "boolean", "allowed_values": [True, False]},
+                        {"name": "amount", "type": "numeric"},
+                    ],
+                }
+            ],
+            "rules": [
+                {
+                    "id": "r1",
+                    "text": "Exclude O'Reilly titles.",
+                    "condition": {"field": "books.publisher", "op": "!=", "value": "O'Reilly"},
+                }
+            ],
+            "metrics": [
+                {
+                    "id": "m1",
+                    "description": "Revenue",
+                    "resource": "books",
+                    "aggregate": {"kind": "sum", "field": "books.amount"},
+                    "fixed_filters": [
+                        {"field": "books.publisher", "op": "!=", "value": "O'Reilly"}
+                    ],
+                }
+            ],
+        }
+    )
+    prompt = render_hybrid_prompt(definition, "postgresql", "UTC", datetime.now(UTC))
+    assert "Allowed values (exact): 'O''Reilly', 'Nolo'." in prompt
+    assert "Known stored values (exact spelling; others may exist): 'tab\there'." in prompt
+    assert "Allowed values (exact): true, false." in prompt
+    assert "(fixed: books.publisher != 'O''Reilly';" in prompt
+    assert "fixed filters: books.publisher != 'O''Reilly'" in prompt
+    assert '"' + "O'Reilly" + '"' not in prompt
+    # The repair message lists the allowed values the same way.
+    result = validate_sql_operation(
+        "SELECT amount FROM books WHERE publisher = 'Penguin'", "postgresql", definition, {}
+    )
+    assert "Use one of these exactly: 'O''Reilly', 'Nolo'." in result.errors[0].message

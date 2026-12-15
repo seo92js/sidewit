@@ -20,7 +20,12 @@ from sidewit.application.tools import (
 from sidewit.domain.issue import Issue
 from sidewit.domain.metric import MetricBinding
 from sidewit.domain.params import ParamType
-from sidewit.domain.tool import TOOL_NAME_PATTERN, ToolOperation, ToolStatus
+from sidewit.domain.tool import (
+    MAX_TOOL_DESCRIPTION,
+    TOOL_NAME_PATTERN,
+    ToolOperation,
+    ToolStatus,
+)
 from sidewit.errors import SidewitError
 from sidewit.generation.history import GenerationRecord
 from sidewit.generation.operations import operation_steps
@@ -46,7 +51,7 @@ router = APIRouter(tags=["tools"])
 class ToolFields(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    description: str = Field(min_length=1)
+    description: str = Field(min_length=1, max_length=MAX_TOOL_DESCRIPTION)
     # Raw JSON: checked by input_schema_issues so errors use the validation contract.
     input_schema: dict[str, Any]
     operation: ToolOperation

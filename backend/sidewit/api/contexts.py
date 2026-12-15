@@ -9,6 +9,7 @@ from sidewit.api.state import HistoryDep, StoreDep
 from sidewit.application.tools import get_context as context_or_404
 from sidewit.ddl.importer import DdlParseError, ImportMode, PendingForeignKey, import_ddl
 from sidewit.domain.context import (
+    MAX_CONTEXT_NAME,
     ContextDefinition,
     check_context_size,
     definition_issues,
@@ -25,7 +26,7 @@ router = APIRouter(prefix="/contexts", tags=["contexts"])
 
 
 class ContextBody(BaseModel):
-    name: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=MAX_CONTEXT_NAME)
     dialect: Dialect
     timezone: str = "UTC"
     # Metrics are always tried first; this allows model-written SQL when none fits.

@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlglot.errors import SqlglotError
 
 from sidewit.domain.dialect import Dialect, to_sqlglot
+from sidewit.domain.issue import Issue
 from sidewit.domain.params import DATE_TYPES, element_type, is_array_type
 from sidewit.generation.clarification import CLARIFICATION_INSTRUCTIONS
 from sidewit.generation.dto import LLMParameter, LLMPeriodBounds
@@ -83,16 +84,22 @@ def _search_text(tool: ToolRecord) -> str:
 
 def shortlist_tools(
     candidates: list[ToolRecord], context: ContextRecord, request: GenerationInput
-) -> list[ToolRecord]:
+) -> tuple[list[ToolRecord], list[str]]:
     """The Tools sent to the planner, in catalog order. All of them when the catalog fits
     MAX_CATALOG_CHARS; otherwise the most relevant to the request that fit, each in full
-    (SQL included). A Tool left out cannot be selected; its part is generated instead."""
+    (SQL included). A Tool left out cannot be selected; its part is generated instead.
+    Also returns the names of Tools too large to ever fit, so the record can show them."""
     sizes = [
         len(json.dumps(_catalog_entry(tool, context), ensure_ascii=False)) for tool in candidates
     ]
+    oversized = [
+        tool.name
+        for tool, size in zip(candidates, sizes, strict=True)
+        if 2 + size > MAX_CATALOG_CHARS
+    ]
     # json.dumps of a list: brackets plus ", " between entries.
     if 2 + sum(sizes) + 2 * max(len(sizes) - 1, 0) <= MAX_CATALOG_CHARS:
-        return list(candidates)
+        return list(candidates), oversized
     order = rank(request.intent, [_search_text(tool) for tool in candidates])
     chosen: set[int] = set()
     used = 2
@@ -101,7 +108,7 @@ def shortlist_tools(
         if used + cost <= MAX_CATALOG_CHARS:
             chosen.add(index)
             used += cost
-    return [tool for index, tool in enumerate(candidates) if index in chosen]
+    return [tool for index, tool in enumerate(candidates) if index in chosen], oversized
 
 
 def selection_context(
@@ -188,6 +195,25 @@ def invoke_selection(
             arguments.setdefault(parameter.name, []).append(value)
         else:
             arguments[parameter.name] = value
+    # Only the pairs the catalog advertised: any two date inputs would let the model pair
+    # bounds of different columns, e.g. (ordered_from, paid_to), and widen the window.
+    listed = set(_period_inputs(current, context))
+    unlisted = [
+        Issue(
+            code="period_invalid",
+            message=f"'{item.start}'/'{item.end}' is not one of this Tool's period_inputs.",
+            ref=item.start,
+        )
+        for item in selection.periods
+        if (item.start, item.end) not in listed
+    ]
+    if unlisted:
+        raise ToolSelectionError(
+            422,
+            "invalid_tool_arguments",
+            "Selected Tool periods do not match its period_inputs.",
+            {"tool": current.name, "errors": [issue.model_dump() for issue in unlisted]},
+        )
     required = set(required_inputs(selected.input_schema))
     period_types = {name: kind for name, kind in types.items() if name in required}
     periods = bind_periods(selection.periods, period_types, reference_time, context.timezone)

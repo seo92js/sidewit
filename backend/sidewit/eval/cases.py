@@ -119,6 +119,9 @@ class ReferenceAnswer(_Strict):
     parameters: dict[str, Any] = {}
     parameter_types: dict[str, InputType] = {}
     ordered: bool = False
+    # Opt-in: round every number in both result sets to this many decimal places before
+    # comparing (e.g. AVG written as numeric, ROUND(..., 2) or double precision).
+    decimal_places: int | None = Field(default=None, ge=0, le=12)
 
 
 class GoldenCase(_Strict):
@@ -203,6 +206,40 @@ class Suite(BaseModel):
     tools: list[SuiteTool] | None = None
 
 
+def _unknown_references(
+    cases: list[GoldenCase], definition: ContextDefinition, tools: list[SuiteTool]
+) -> list[str]:
+    """`case: name` for every resource, field or Tool input an expectation names that the
+    suite does not define. A misspelled forbidden field would otherwise always pass."""
+    resources = {resource.name.lower() for resource in definition.resources}
+    fields = {
+        f"{resource.name}.{field.name}".lower()
+        for resource in definition.resources
+        for field in resource.fields
+    }
+    inputs = {tool.name: set(tool.input_schema.get("properties") or {}) for tool in tools}
+    unknown = []
+    for case in cases:
+        for step in case.expect.steps or [case.expect]:
+            refs = [*step.fields, *step.forbidden_fields, *step.group_by]
+            refs += [ref for pair in step.joins for ref in pair]
+            refs += [constraint.field for constraint in step.constraints]
+            refs += [agg.field for agg in step.aggregates if agg.field != "*"]
+            names = [f"field {ref}" for ref in refs if ref.lower() not in fields]
+            names += [
+                f"resource {name}" for name in step.resources or [] if name.lower() not in resources
+            ]
+            if step.tool is not None and step.tool in inputs:
+                given = [*step.argument_sources, *(p.name for p in step.parameters if p.name)]
+                names += [
+                    f"input {name} of {step.tool}"
+                    for name in given
+                    if name not in inputs[step.tool]
+                ]
+            unknown += [f"{case.id}: {name}" for name in dict.fromkeys(names)]
+    return unknown
+
+
 def load_suite(directory: str | Path) -> Suite:
     path = Path(directory)
     context = SuiteContext.model_validate(json.loads((path / "context.json").read_text()))
@@ -226,6 +263,8 @@ def load_suite(directory: str | Path) -> Suite:
     }
     if unknown_tools := sorted(expected_tools - known):
         raise ValueError(f"Cases expect tools missing from tools.yaml: {', '.join(unknown_tools)}")
+    if unknown_refs := _unknown_references(cases.cases, context.definition, tools or []):
+        raise ValueError("Unknown names in expectations: " + "; ".join(unknown_refs))
     return Suite(
         name=path.name,
         context=context,

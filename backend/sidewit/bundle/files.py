@@ -16,11 +16,11 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from sidewit.domain.context import ContextDefinition
+from sidewit.domain.context import MAX_CONTEXT_NAME, ContextDefinition
 from sidewit.domain.dialect import Dialect
 from sidewit.domain.metric import MetricBinding
 from sidewit.domain.period import is_timezone
-from sidewit.domain.tool import TOOL_NAME_PATTERN
+from sidewit.domain.tool import MAX_TOOL_DESCRIPTION, TOOL_NAME_PATTERN
 from sidewit.yaml_files import load_yaml
 
 CONTEXT_FILE = "context.yaml"
@@ -34,7 +34,7 @@ class BundleError(Exception):
 class BundleContext(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(min_length=1)
+    name: str = Field(min_length=1, max_length=MAX_CONTEXT_NAME)
     dialect: Dialect
     timezone: str = "UTC"
     allow_generated_sql: bool = True
@@ -59,7 +59,7 @@ class BundleTool(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(pattern=TOOL_NAME_PATTERN)
-    description: str = Field(min_length=1)
+    description: str = Field(min_length=1, max_length=MAX_TOOL_DESCRIPTION)
     enabled: bool = True
     input_schema: dict[str, Any]
     statement: str = Field(min_length=1)

@@ -152,12 +152,8 @@ STATEMENTS = [
     "SELECT id AS x FROM orders UNION SELECT id FROM customers ORDER BY id",
     "SELECT id FROM orders UNION SELECT id FROM customers ORDER BY id + 1",
     "SELECT id FROM orders UNION SELECT id FROM customers ORDER BY orders.id",
-    # subqueries sqlglot does not scope are not name-checked
-    "SELECT id FROM orders UNION SELECT id FROM orders LIMIT (SELECT max(id) FROM orders)",
-    "SELECT id FROM orders UNION SELECT id FROM orders ORDER BY (SELECT 1)",
     # aliased parenthesized join trees
     "SELECT * FROM (customers c JOIN LATERAL (SELECT c.id AS z) s ON true) AS j",
-    "SELECT * FROM (customers c JOIN orders o ON o.id = (SELECT c.id)) AS j",
     "SELECT j.z FROM (customers c JOIN LATERAL (SELECT c.id AS z) s ON true) AS j",
     "SELECT * FROM (customers c JOIN LATERAL (SELECT x.id) s ON true) AS j",
     "SELECT c.id FROM (customers c JOIN orders o ON true) AS j",
@@ -277,7 +273,36 @@ STATEMENTS = [
     "SELECT 1 FROM orders WHERE ROW(id, status) = ROW(1, 'ACTIVE')",
     # schema-qualified column references
     "SELECT x.orders.id FROM orders",
+    # DISTINCT ON takes output names and positions, as ORDER BY does
+    "SELECT DISTINCT ON (s) status AS s, id FROM orders ORDER BY s, id",
+    "SELECT DISTINCT ON (s + 1) id AS s FROM orders",
+    "SELECT DISTINCT ON (x) id AS x, amount AS x FROM orders",
+    "SELECT DISTINCT ON (2) id, status FROM orders ORDER BY 2",
+    "SELECT DISTINCT ON (3) id, status FROM orders",
+    "SELECT DISTINCT ON (status) id FROM orders ORDER BY status",
+    # an array operand of ANY is a subquery only when written as one
+    "SELECT 1 FROM orders WHERE status = ANY('{ACTIVE}')",
+    "SELECT 1 FROM orders WHERE status = ANY((SELECT 'ACTIVE'))",
 ]
+
+# PostgreSQL accepts these, but Sidewit cannot check what they read: whole-row references
+# (every column as one value) and subqueries SQLGlot builds no scope for. They are rejected.
+UNCHECKABLE = {
+    "SELECT o FROM orders o": "unknown_field",
+    "SELECT (o).status FROM orders o": "unknown_field",
+    "SELECT count(o) FROM orders o WHERE o IS NOT NULL": "unknown_field",
+    "SELECT q FROM (SELECT id FROM orders) q": "unknown_field",
+    "SELECT id FROM orders UNION SELECT id FROM orders LIMIT (SELECT max(id) FROM orders)": (
+        "sql_analysis_error"
+    ),
+    "SELECT id FROM orders UNION SELECT id FROM orders OFFSET (SELECT 1)": "sql_analysis_error",
+    "SELECT * FROM (orders o JOIN customers c ON c.id IN (SELECT id FROM customers)) AS j": (
+        "sql_analysis_error"
+    ),
+    "SELECT * FROM (customers c JOIN orders o ON o.id = (SELECT c.id)) AS j": "sql_analysis_error",
+    "SELECT 1 FROM orders o JOIN LATERAL (VALUES ((SELECT max(id) FROM customers))) v(x) "
+    "ON true": "sql_analysis_error",
+}
 
 # PostgreSQL accepts these, but the written name is not certain from the parse tree (ceil and
 # ceiling, now() and CURRENT_TIMESTAMP, cast type names), so references are rejected instead
@@ -304,7 +329,7 @@ def postgres_verdicts(database_url) -> dict[str, str | None]:
                 for statement in filter(None, (s.strip() for s in DDL.split(";"))):
                     await conn.execute(text(statement))
                 await conn.execute(text(f"SET search_path TO {SCHEMA}"))
-                for sql in STATEMENTS + UNCERTAIN_NAMES:
+                for sql in STATEMENTS + UNCERTAIN_NAMES + list(UNCHECKABLE):
                     try:
                         await conn.exec_driver_sql("EXPLAIN " + sql)
                         verdicts[sql] = None
@@ -333,3 +358,10 @@ def test_uncertain_output_names_are_rejected_not_guessed(sql, postgres_verdicts)
     assert postgres_verdicts[sql] is None
     result = validate_sql_operation(sql, "postgresql", CONTEXT, {})
     assert [e.code for e in result.errors] == ["unknown_field"]
+
+
+@pytest.mark.parametrize("sql", UNCHECKABLE)
+def test_uncheckable_sql_is_rejected(sql, postgres_verdicts):
+    assert postgres_verdicts[sql] is None
+    result = validate_sql_operation(sql, "postgresql", CONTEXT, {})
+    assert {e.code for e in result.errors} - VALUE_RULES == {UNCHECKABLE[sql]}

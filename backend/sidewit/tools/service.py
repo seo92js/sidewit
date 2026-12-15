@@ -256,11 +256,14 @@ def draft_from_generation(
     inputs compared with an enum-like field accept only that field's allowed values."""
     operation = generation.operation or {}
     suggestion = generation.tool_suggestion or {}
-    schema = input_schema_for(operation.get("parameter_types", {}))
+    declared = operation.get("parameter_types", {})
+    schema = input_schema_for(declared)
     if operation.get("statement"):
         _restrict_to_allowed_values(
             schema,
-            allowed_values_by_parameter(operation["statement"], context.dialect, definition),
+            allowed_values_by_parameter(
+                operation["statement"], context.dialect, definition, declared
+            ),
         )
     return {
         "context_id": generation.context_id,
@@ -300,7 +303,7 @@ def contract_snapshot(
         ) from e
     schema = input_schema_for(types)
     _restrict_to_allowed_values(
-        schema, allowed_values_by_parameter(statement, context.dialect, definition)
+        schema, allowed_values_by_parameter(statement, context.dialect, definition, types)
     )
     previous = tool.input_schema.get("properties", {})
     previous_types = parameter_types(tool.input_schema)

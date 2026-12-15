@@ -149,11 +149,16 @@ def _analysis_failed(message: str) -> OperationAnalysis:
 
 
 def allowed_values_by_parameter(
-    statement: str, dialect: Dialect, context: ContextDefinition
+    statement: str,
+    dialect: Dialect,
+    context: ContextDefinition,
+    declared: dict[str, InputType] | None = None,
 ) -> dict[str, list[Any]]:
     """Placeholders compared with an enum-like field, mapped to its allowed values (used to
-    constrain Tool inputs). Empty when the statement does not parse."""
-    return analyze_sql_operation(statement, dialect, context, {}).parameter_allowed
+    constrain Tool inputs). Empty when the statement does not parse. Pass the declared types:
+    a cast such as CAST(:s AS text) preserves the value only for a string input, so an
+    undeclared placeholder behind a cast gets no enum."""
+    return analyze_sql_operation(statement, dialect, context, declared or {}).parameter_allowed
 
 
 def parameter_value_issues(
@@ -307,7 +312,7 @@ class _Validator(StructureChecks, ValueChecks, ParameterChecks, RelativeTimeChec
                 self._check_allowed_values(comparisons)
                 self._check_constants(comparisons)
                 self._check_known_values(comparisons)
-        if (not analyzed or self.analysis.unscoped) and (
+        if not analyzed and (
             self.allowed or (self.constants and not self.policy.allow_constant_parameters)
         ):
             self._error(

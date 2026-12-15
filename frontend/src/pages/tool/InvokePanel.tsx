@@ -124,8 +124,17 @@ export function InvokePanel({
         else if (required.has(name)) errors.set(name, "Add at least one value.");
         continue;
       }
+      // A browser reports an incomplete native input (a partly entered date) as "".
+      const control = document.getElementById(`arg-${name}`);
+      if (control instanceof HTMLInputElement && control.validity?.badInput) {
+        errors.set(name, "Enter a complete, valid value.");
+        continue;
+      }
       // An optional input left empty is omitted: its default applies, or it is bound as null.
-      const empty = raw === undefined || (raw === "" && (type !== "string" || !required.has(name)));
+      // An enum choice of "" is a value; only "—" (undefined) leaves an enum input empty.
+      const empty =
+        raw === undefined ||
+        (raw === "" && !itemSpec(prop).enum && (type !== "string" || !required.has(name)));
       if (empty) {
         if (required.has(name)) errors.set(name, "This input is required.");
         continue;
@@ -238,14 +247,12 @@ export function InvokePanel({
                 <Input
                   id={id}
                   className="font-mono"
-                  type={
-                    scalar === "date"
-                      ? "date"
-                      : scalar === "integer" || scalar === "number"
-                        ? "number"
-                        : "text"
+                  // Numbers are typed as text: a type="number" input reports unparseable text
+                  // as "", which would silently omit the input. parseScalarInput rejects it.
+                  type={scalar === "date" ? "date" : "text"}
+                  inputMode={
+                    scalar === "integer" ? "numeric" : scalar === "number" ? "decimal" : undefined
                   }
-                  step={scalar === "number" ? "any" : undefined}
                   placeholder={scalar === "date-time" ? "2026-09-02T00:00:00+09:00" : undefined}
                   value={String(value ?? "")}
                   onChange={(e) => setValue(e.target.value)}

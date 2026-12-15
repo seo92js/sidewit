@@ -1,8 +1,9 @@
 # Evaluation suites
 
 Golden suites for Generate regressions. Each directory holds a `context.json` (the Context to
-create or update) and `cases.yaml` (questions, expected status and deterministic AST
-expectations). Default scoring never compares SQL strings, executes SQL or asks an LLM to judge.
+create or update), `cases.yaml` (questions, expected status and deterministic AST
+expectations) and optionally `tools.yaml` (the saved Tools the Context must hold; see
+[suites with saved Tools](#suites-with-saved-tools)). Default scoring never compares SQL strings, executes SQL or asks an LLM to judge.
 The optional execution-result suite compares rows in a disposable PostgreSQL instance.
 
 | Suite | Role | Generate path |
@@ -20,6 +21,11 @@ regressions. They are not a fresh independent benchmark. Every `ok` case may car
 `reference` answer; backend tests check that each reference satisfies its own expectations in
 every structural suite, which proves those cases are satisfiable. Structural scoring ignores
 references; execution scoring uses their result rows as the oracle.
+
+Suites fail to load, before any request, when an expectation uses an unknown key (every
+object rejects extra keys, including steps, constraints, aggregates and references) or names a
+resource, `resource.field` or saved Tool input that the suite does not define. Field names
+match case-insensitively; an aggregate's `field` may also be `*`.
 
 ## Coverage
 
@@ -46,7 +52,11 @@ docker compose run --rm -T --no-deps -v "$PWD/evals:/evals:ro" -v "$PWD/eval-res
   api sidewit-eval run /evals/library --api-url http://api:8000 --out /results/library.json
 ```
 
-Exit code: 0 all passed, 1 some case failed, 2 setup error. The default run executes no SQL.
+Exit code: 0 all passed, 1 some case failed, 2 setup error. An API without a configured
+provider (`503 llm_not_configured`) is a setup error, not a failure of every case. `--out`
+and `--markdown` paths are checked before the first request; if a report still cannot be
+written after the run, the summary is printed, the JSON report follows on standard output
+when `--out` failed, and the exit code is 2. The default run executes no SQL.
 Run results are not committed to the repository.
 
 `--repeat N` runs every case N times and reports pass rates (`PASS 5/5`, `FLAKY 3/5`,
@@ -81,10 +91,32 @@ end, return other rows. Containers and the temporary database are removed when t
 
 The timestamped report under `eval-results/execution-workshops-*.json` includes status, structural checks,
 execution row counts and match/failure, request latency and provider-reported token counts.
-It does not contain result rows, database credentials or a dollar-cost estimate. Row comparison
-ignores order unless the reference sets `ordered: true`, and preserves duplicate rows. A case
+It does not contain result rows, database credentials or a dollar-cost estimate. A case
 passes only when both structural expectations and result rows match. A missing or failing
 reference query is a setup error; an invalid generated query is a case failure.
+
+Row comparison is deliberately strict, so a failure may be a harmless difference; read it
+before counting it as a wrong answer:
+
+- Rows are compared as a multiset (duplicates count), in order only when the reference sets
+  `ordered: true`.
+- Columns are compared **by position**, and the column count must match. Column names are
+  ignored, but a different column order or an extra column (say an ID next to the requested
+  title) fails. Write the reference with the columns the question asks for, in the most
+  natural order.
+- Values must be equal. Numbers compare by value whatever their SQL type (`2`, `2.0` and
+  `2.00` match); booleans never match numbers; strings compare exactly (`'007'` is not `'7'`);
+  timestamps compare as instants.
+- Averages and other computed decimals are compared exactly by default, so
+  `ROUND(AVG(price), 2)` or a `double precision` average does not match `AVG(price)`. A
+  reference can opt in with `decimal_places: N` (0-12): every number on both sides is then
+  rounded half away from zero, like PostgreSQL's `round`, to N places before comparing.
+  `ROUND(AVG(price), 1)` still fails at `decimal_places: 2`. Use it only where that rounding
+  is an acceptable answer; it applies to every numeric column of that reference.
+
+Statements are bound like Sidewit binds them: only a `:name` placeholder token for a declared
+parameter is a bind parameter, so `:word` inside string literals, dollar quotes or comments
+stays text.
 
 These published, authored cases are a reproducible baseline, **not an independent accuracy
 benchmark**. One small dataset can let semantically different SQL return the same rows; review
@@ -225,8 +257,9 @@ expect:
 
 Do not mix `steps` with top-level SQL expectations. The evaluator requires the exact number
 of operations and matches them one-to-one regardless of order. Each step is independently
-validated using its Tool, generated-SQL or metric policy; failures identify the expected step and returned step ID. Tool registration is
-still separate from suite setup. Without saved Tools, Generate uses the normal generation path.
+validated using its Tool, generated-SQL or metric policy; failures identify the expected step and returned step ID. A suite's
+saved Tools come from its `tools.yaml` (see [suites with saved Tools](#suites-with-saved-tools));
+when the Context has no saved Tools, Generate uses the normal generation path.
 
 ## File-storage acceptance (2026-10-12 KST)
 

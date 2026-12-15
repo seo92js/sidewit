@@ -31,7 +31,7 @@ export default function ContextsPage() {
           {contexts.data?.map((c) => (
             <li key={c.id}>
               <Link
-                to={`/contexts/${c.id}`}
+                to={`/contexts/${encodeURIComponent(c.id)}`}
                 className={cn(
                   "flex items-center justify-between rounded-md px-2 py-1.5 text-sm",
                   c.id === id ? "bg-muted font-medium" : "hover:bg-muted/60",
@@ -75,7 +75,7 @@ function NewContextForm() {
           {
             onSuccess: (context) => {
               setName("");
-              navigate(`/contexts/${context.id}`);
+              navigate(`/contexts/${encodeURIComponent(context.id)}`);
             },
           },
         );

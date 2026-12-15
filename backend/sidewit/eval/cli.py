@@ -3,7 +3,8 @@
     sidewit-eval run ../evals/commerce --api-url http://localhost:8000 [--out report.json]
 
 The provider and model are whatever the server is configured with (SIDEWIT_LLM_*); the
-report records them. Exit code 1 if any case fails.
+report records them. Exit code 0 if every case passed, 1 if any case failed, 2 for setup,
+connection or report-writing errors (including a server without a configured provider).
 """
 
 import argparse
@@ -59,11 +60,10 @@ def main(argv: list[str] | None = None) -> int:
     headers = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else {}
     try:
         suite = load_suite(args.suite)
+        # Before the (paid) run: a bad report path must not discard finished results.
+        for option, path in (("--out", args.out), ("--markdown", args.markdown)):
+            _check_writable(option, path)
         report = asyncio.run(_run(args, suite, headers))
-        if args.out:
-            args.out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
-        if args.markdown:
-            args.markdown.write_text(render_markdown(report), encoding="utf-8")
     except httpx.HTTPError as e:
         print(f"error: API request failed ({type(e).__name__})", file=sys.stderr)
         return 2
@@ -72,9 +72,38 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     print(render(report))
-    if args.out:
+    out_written = args.out is None or _write(args.out, report.model_dump_json(indent=2))
+    markdown_written = args.markdown is None or _write(args.markdown, render_markdown(report))
+    if args.out and out_written:
         print(f"\nreport: {args.out}")
+    if not out_written:
+        # Keep the finished run recoverable from the job log.
+        print("\nJSON report (not written):")
+        print(report.model_dump_json(indent=2))
+    if not (out_written and markdown_written):
+        return 2
     return 0 if report.failed == 0 else 1
+
+
+def _check_writable(option: str, path: Path | None) -> None:
+    if path is None:
+        return
+    parent = path.parent
+    if path.is_dir():
+        raise ValueError(f"{option} {path} is a directory.")
+    if not parent.is_dir():
+        raise ValueError(f"{option} directory {parent} does not exist.")
+    if not os.access(path if path.exists() else parent, os.W_OK):
+        raise ValueError(f"{option} {path} is not writable.")
+
+
+def _write(path: Path, content: str) -> bool:
+    try:
+        path.write_text(content, encoding="utf-8")
+    except OSError as e:
+        print(f"error: could not write {path} ({type(e).__name__})", file=sys.stderr)
+        return False
+    return True
 
 
 async def _run(args, suite, headers) -> SuiteReport:

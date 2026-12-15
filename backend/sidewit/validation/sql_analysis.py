@@ -233,11 +233,7 @@ class SqlAnalysis:
             raise SqlAnalysisError(str(e)) from e
         self._roots = {id(scope.expression): scope for scope in self.scopes}
         self._owners: dict[int, Scope | None] = {}  # id(expression) -> scope of its children
-        # Queries sqlglot builds no scope for (in a set operation's ORDER BY/LIMIT/OFFSET or
-        # an aliased join's ON): their names are not resolved.
-        self.unscoped = [
-            q for q in ast.find_all(exp.Select, exp.SetOperation) if id(q) not in self._roots
-        ]
+        _check_scoped(ast, self._roots)
         self._outputs: dict[int, list[OutputColumn] | None] = {}
         self._joined: dict[int, _FromState] = {}
         for values in ast.find_all(exp.Values):
@@ -259,11 +255,15 @@ class SqlAnalysis:
         self._check_scalar_subqueries(ast)
 
     def _check_positions(self, scope: Scope) -> None:
-        """`ORDER BY 2` / `GROUP BY 2` must name a select-list position, as in PostgreSQL."""
+        """`ORDER BY 2` / `GROUP BY 2` / `DISTINCT ON (2)` must name a select-list position,
+        as in PostgreSQL."""
         query = scope.expression
         clauses = [query.args.get("order")]
         if isinstance(query, exp.Select):
             clauses.append(query.args.get("group"))
+            distinct = query.args.get("distinct")
+            on = distinct.args.get("on") if isinstance(distinct, exp.Distinct) else None
+            clauses.append(on if isinstance(on, exp.Tuple) else None)
         outputs = None
         for clause in clauses:
             for item in clause.expressions if clause else []:
@@ -278,7 +278,13 @@ class SqlAnalysis:
                         return  # unknown star expansion, or WITH ORDINALITY's extra column
                 position = int(item.this)
                 if not 1 <= position <= len(outputs):
-                    kind = "ORDER BY" if isinstance(clause, exp.Order) else "GROUP BY"
+                    kind = (
+                        "ORDER BY"
+                        if isinstance(clause, exp.Order)
+                        else "GROUP BY"
+                        if isinstance(clause, exp.Group)
+                        else "DISTINCT ON"
+                    )
                     raise SqlAnalysisError(f"{kind} position {position} is not in the select list.")
 
     def _check_scalar_subqueries(self, ast: exp.Expression) -> None:
@@ -320,8 +326,8 @@ class SqlAnalysis:
             )
 
     def scope_of(self, node: exp.Expression) -> Scope | None:
-        """Nearest enclosing scope root (an aliased join's ON belongs to the join); None
-        inside an unscoped query."""
+        """Nearest enclosing scope root (an aliased join's ON belongs to the join). Every
+        query has a scope (_check_scoped); None only for a node outside any query."""
         path = []
         current = node.parent
         owner: Scope | None = None
@@ -783,6 +789,21 @@ def _row_width(node: exp.Expression) -> int:
     ):
         return len(node.expressions)
     return 1
+
+
+def _check_scoped(ast: exp.Expression, roots: dict[int, Scope]) -> None:
+    """Fail closed on queries sqlglot builds no scope for: their names could not be checked.
+    They occur in a set operation's ORDER BY/LIMIT/OFFSET/FETCH, an aliased join's ON and a
+    LATERAL VALUES list."""
+    for query in ast.find_all(exp.Select, exp.SetOperation):
+        if id(query) not in roots:
+            raise SqlAnalysisError(
+                "Sidewit cannot check a subquery in the ORDER BY/LIMIT/OFFSET/FETCH of a "
+                "UNION, INTERSECT or EXCEPT, in the ON of an aliased join, or in a LATERAL "
+                "VALUES list. Wrap the set operation in a derived table "
+                "(SELECT * FROM (...) u LIMIT ...), move the join condition to WHERE, or use "
+                "LATERAL (SELECT ...)."
+            )
 
 
 def _check_with_names(ast: exp.Expression) -> None:

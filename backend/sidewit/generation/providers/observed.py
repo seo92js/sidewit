@@ -1,7 +1,15 @@
 """Count actual provider calls, including cancelled/failed calls, in the current request."""
 
-from sidewit.generation.providers.base import LLMProvider, Message, StructuredResult, T
-from sidewit.observability import annotate, current
+from typing import Any
+
+from sidewit.generation.providers.base import (
+    LLMError,
+    LLMProvider,
+    Message,
+    StructuredResult,
+    T,
+)
+from sidewit.observability import Observation, annotate, current
 
 
 class ObservedProvider:
@@ -17,17 +25,25 @@ class ObservedProvider:
         if observation:
             observation.fields["llm_calls"] += 1
             annotate(token_usage_complete=False)
-        result = await self.provider.generate_structured(system, messages, schema)
-        if observation:
-            for key in ("input_tokens", "output_tokens"):
-                count = getattr(result, key)
-                if count is not None:
-                    observation.fields[key] = (observation.fields.get(key) or 0) + count
-            if result.input_tokens is not None and result.output_tokens is not None:
-                observation.usage_reports += 1
-            # Compare reports with started calls, including concurrent/in-flight calls.
-            # A later success cannot hide another call's failed or missing usage report.
-            annotate(
-                token_usage_complete=observation.usage_reports == observation.fields["llm_calls"]
-            )
+        try:
+            result = await self.provider.generate_structured(system, messages, schema)
+        except LLMError as exc:
+            # A rejected response was still billed; a failed request carries no usage.
+            _record(observation, exc)
+            raise
+        _record(observation, result)
         return result
+
+
+def _record(observation: Observation | None, usage: StructuredResult[Any] | LLMError) -> None:
+    if not observation:
+        return
+    for key in ("input_tokens", "output_tokens"):
+        count = getattr(usage, key)
+        if count is not None:
+            observation.fields[key] = (observation.fields.get(key) or 0) + count
+    if usage.input_tokens is not None and usage.output_tokens is not None:
+        observation.usage_reports += 1
+    # Compare reports with started calls, including concurrent/in-flight calls.
+    # A later success cannot hide another call's failed or missing usage report.
+    annotate(token_usage_complete=observation.usage_reports == observation.fields["llm_calls"])

@@ -305,6 +305,18 @@ async def test_failed_selection_records_usage_once_without_logging_inputs(
     )
 
 
+async def test_rejected_selection_response_usage_is_recorded(client, context, fake, history):
+    from sidewit.generation.providers.base import LLMError
+
+    await saved_tool(client, context)
+    # A rejected selection answer was still billed.
+    fake(LLMError("output does not match the schema", input_tokens=50, output_tokens=7))
+    response = await ask(client, context)
+    assert response.status_code == 502
+    record = history.recent(None, 10)[0]
+    assert (record.input_tokens, record.output_tokens) == (50, 7)
+
+
 async def test_selection_reference_time_is_in_context_timezone(client, context, fake):
     from datetime import datetime
 

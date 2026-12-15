@@ -168,6 +168,14 @@ async def test_unknown_case_filter_fails_before_mutating_context(
     assert provider.calls == []
 
 
+async def test_missing_provider_is_a_setup_error_not_case_failures(eval_client, golden_suite):
+    # 503 llm_not_configured would fail every case the same way: the CLI exits 2 (setup),
+    # which also stops the evaluation workflow from running the remaining suites.
+    app.dependency_overrides[get_llm_provider] = lambda: None
+    with pytest.raises(EvalSetupError, match="llm_not_configured"):
+        await run_suite(eval_client, golden_suite, ["total_revenue", "churn_rate"])
+
+
 async def test_case_reference_time_overrides_suite_time(
     eval_client, golden_suite, install_provider
 ):

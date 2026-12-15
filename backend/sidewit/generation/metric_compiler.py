@@ -60,6 +60,20 @@ def compile_plan(
         period = period_override or (plan.period.period() if plan.period else None)
     except ValidationError:
         return invalid(PERIOD_RULE)
+    if period is None and plan.date_field is not None and plan.date_field != date_field:
+        # Dropping it would answer over all time; the model may have meant a period it could
+        # not express (an absolute range), so it must say so instead. Echoing the caller's
+        # date_field option (shown to the model as required_date_field) is not such a sign.
+        return CompiledMetric(
+            errors=[
+                Issue(
+                    code="period_invalid",
+                    message="A date_field needs a period. Set the period, or set date_field to "
+                    "null for an all-time answer; return unanswerable for an unsupported period.",
+                    ref="date_field",
+                )
+            ]
+        )
     resolved: str | None = None
     if period is not None:
         # Text interpretation belongs to the planner. Never infer a choice from a mention:
