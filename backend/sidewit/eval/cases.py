@@ -24,7 +24,8 @@ class _Strict(BaseModel):
 
 
 class ConstraintExpectation(_Strict):
-    """A comparison on `field` in WHERE/HAVING/JOIN ON. `op` may list alternatives.
+    """A comparison on `field` that removes rows (WHERE, HAVING, inner-join ON; see
+    analysis.py for outer joins). `op` may list alternatives.
     At most one of `value` (SQL literal), `parameter_value` (bound parameter value) or
     `parameter` (any parameter) narrows the other side."""
 
@@ -57,6 +58,7 @@ class ConstraintExpectation(_Strict):
 class ParameterExpectation(_Strict):
     value: Any
     type: InputType | None = None
+    name: str | None = None  # for saved Tools, whose input names are fixed
 
 
 class AggregateExpectation(_Strict):
@@ -73,7 +75,7 @@ class OperationExpectations(_Strict):
     aggregates: list[AggregateExpectation] = []
     group_by: list[str] = []
     constraints: list[ConstraintExpectation] = []
-    parameters: list[ParameterExpectation] = []  # matched by value (names are free)
+    parameters: list[ParameterExpectation] = []  # by value; `name` only when set
     forbidden_parameter_values: list[Any] = []  # e.g. Business Rule constants
     forbidden_literals: list[str] = []  # e.g. user values that must be parameters
     forbidden_constructs: list[Construct] = []

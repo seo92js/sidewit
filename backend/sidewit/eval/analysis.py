@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 
 import sqlglot
 from sqlglot import exp
@@ -32,8 +33,10 @@ _OPS: dict[type[exp.Expression], str] = {
 class Comparison:
     field: str
     op: str
-    literals: tuple[str | bool, ...] = ()
+    literals: tuple[str | bool | Decimal, ...] = ()
     parameter: str | None = None
+    # An IN list that also holds values other than literals (a parameter, an expression).
+    opaque: bool = False
 
 
 @dataclass
@@ -44,7 +47,7 @@ class SqlFacts:
     aggregates: set[tuple[str, str, bool]] = field(default_factory=set)
     group_by: set[str] = field(default_factory=set)
     comparisons: list[Comparison] = field(default_factory=list)
-    literals: list[str | bool] = field(default_factory=list)
+    literals: list[str | bool | Decimal] = field(default_factory=list)
     constructs: set[str] = field(default_factory=set)
 
 
@@ -89,7 +92,13 @@ def analyze(statement: str, dialect: Dialect, context: ContextDefinition) -> Sql
         has_outer_join = any(
             join.side in {"LEFT", "RIGHT", "FULL"} for join in ast.find_all(exp.Join)
         )
+        # Scopes whose conditions remove no result rows: the unread nullable side of a LEFT
+        # JOIN, and everything under it. Parents come before children in this walk.
+        unfiltered: set[int] = set()
         for scope in _reachable_scopes(root):
+            filtering = id(scope) not in unfiltered
+            if not filtering:
+                unfiltered.update(id(child) for child in _children(scope))
             for _, source in scope.selected_sources.values():
                 if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier):
                     facts.resources.add(source.name.lower())
@@ -131,17 +140,74 @@ def analyze(statement: str, dialect: Dialect, context: ContextDefinition) -> Sql
                 for expression in group.expressions:
                     if ref := _base_field(scope, expression):
                         facts.group_by.add(ref)
-            conditions = [select.args.get("where"), select.args.get("having")]
-            conditions += [join.args.get("on") for join in select.args.get("joins") or []]
-            for condition in filter(None, conditions):
-                comparisons, joins = _collect(condition, lambda node, s=scope: _base_field(s, node))
-                facts.comparisons.extend(sorted(comparisons, key=repr))
-                facts.joins.update(joins)
+
+            def base(node: exp.Expression, s: Scope = scope) -> str | None:
+                return _base_field(s, node)
+
+            conditions: list[tuple[exp.Expression | None, Callable | None]] = [
+                (select.args.get("where"), base),
+                (select.args.get("having"), base),
+            ]
+            for join in select.args.get("joins") or []:
+                conditions.append((join.args.get("on"), _join_constraints(scope, join, base)))
+                if join.side == "LEFT" and not _reads(select, join.this.alias_or_name):
+                    nullable = scope.selected_sources.get(join.this.alias_or_name)
+                    if nullable is not None and isinstance(nullable[1], Scope):
+                        unfiltered.add(id(nullable[1]))
+            for condition, constraint_field in conditions:
+                if condition is None:
+                    continue
+                facts.joins.update(_collect(condition, base)[1])
+                if filtering and constraint_field is not None:
+                    comparisons, _ = _collect(condition, constraint_field)
+                    facts.comparisons.extend(sorted(comparisons, key=repr))
         return facts
     except RecursionError:
         raise AnalysisError(COMPLEXITY_MESSAGE) from None
     except sqlglot.errors.SqlglotError as e:
         raise AnalysisError(f"SQL could not be analyzed: {e}") from e
+
+
+def _join_constraints(
+    scope: Scope, join: exp.Join, field: Callable[[exp.Expression], str | None]
+) -> Callable[[exp.Expression], str | None] | None:
+    """Which fields' comparisons in a join's ON clause are constraints. An inner join's all
+    remove rows. An outer join removes none from its preserved side: a LEFT JOIN's ON
+    comparisons on the joined side constrain only when the query reads that side (e.g.
+    sums its column); RIGHT and FULL joins contribute none."""
+    if not join.side:
+        return field
+    alias = join.this.alias_or_name
+    if join.side != "LEFT" or not _reads(scope.expression, alias):
+        return None
+
+    def nullable_field(node: exp.Expression) -> str | None:
+        return field(node) if _column_table(node) == alias else None
+
+    return nullable_field
+
+
+def _reads(select: exp.Expression, alias: str) -> bool:
+    """Whether the SELECT list of `select` reads a column of `alias`."""
+    return any(
+        column.table == alias and column.find_ancestor(exp.Select) is select
+        for projection in select.expressions
+        for column in projection.find_all(exp.Column)
+    )
+
+
+def _column_table(node: exp.Expression) -> str | None:
+    while isinstance(node, exp.Alias | exp.Paren | exp.Cast | exp.Date | exp.TsOrDsToDate):
+        node = node.this
+    return node.table if isinstance(node, exp.Column) else None
+
+
+def _children(scope: Scope) -> list[Scope]:
+    return [
+        *scope.subquery_scopes,
+        *scope.set_operation_scopes,
+        *(s for _, s in scope.selected_sources.values() if isinstance(s, Scope)),
+    ]
 
 
 def _reachable_scopes(root: Scope) -> list[Scope]:
@@ -155,9 +221,7 @@ def _reachable_scopes(root: Scope) -> list[Scope]:
             continue
         seen.add(id(scope))
         scopes.append(scope)
-        pending.extend(scope.subquery_scopes)
-        pending.extend(scope.set_operation_scopes)
-        pending.extend(s for _, s in scope.selected_sources.values() if isinstance(s, Scope))
+        pending.extend(_children(scope))
     return scopes
 
 
@@ -195,14 +259,27 @@ def _base_field(
     return None
 
 
-def _literal(node: exp.Expression) -> str | bool | None:
+def _literal(node: exp.Expression) -> str | bool | Decimal | None:
+    """Numbers as Decimal, so scoring can tell `7` from the string '007'."""
     while isinstance(node, exp.Cast | exp.Paren):
         node = node.this
+    if isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal) and node.this.is_number:
+        number = _number(node.this.this)
+        return number.copy_negate() if number is not None else f"-{node.this.this}"
+    if isinstance(node, exp.Literal) and node.is_number:
+        number = _number(node.this)
+        return number if number is not None else node.this
     if isinstance(node, exp.Literal | exp.Boolean):
         return node.this
-    if isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal) and node.this.is_number:
-        return f"-{node.this.this}"
     return None
+
+
+def _number(text: str) -> Decimal | None:
+    try:
+        number = Decimal(text.replace("_", ""))
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
 
 
 def _collect(
@@ -236,7 +313,9 @@ def _collect(
             if len(node.expressions) == 1 and isinstance(node.expressions[0], exp.Placeholder)
             else None
         )
-        return {Comparison(ref, "not in" if negated else "in", literals, parameter)}, set()
+        opaque = parameter is None and len(literals) != len(node.expressions)
+        op = "not in" if negated else "in"
+        return {Comparison(ref, op, literals, parameter, opaque)}, set()
     if isinstance(node, exp.Between) and not negated:
         lower = exp.GTE(this=node.this.copy(), expression=node.args["low"].copy())
         upper = exp.LTE(this=node.this.copy(), expression=node.args["high"].copy())

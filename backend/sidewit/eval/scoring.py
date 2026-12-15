@@ -101,10 +101,12 @@ def score_operation(
         if not any(
             _same(param.value, actual, tz)
             and (param.type is None or operation.parameter_types.get(name) == param.type)
+            and (param.name is None or name == param.name)
             for name, actual in values.items()
         ):
             typed = f" ({param.type})" if param.type else ""
-            fail("parameters", f"no parameter with value {param.value!r}{typed}")
+            named = f" named {param.name}" if param.name else ""
+            fail("parameters", f"no parameter{named} with value {param.value!r}{typed}")
     for forbidden in expect.forbidden_parameter_values:
         names = [
             n
@@ -118,7 +120,7 @@ def score_operation(
                 f"{forbidden!r} must be a SQL literal, not parameter :{names[0]}",
             )
     for literal in expect.forbidden_literals:
-        if any(_same(literal, actual, tz) for actual in facts.literals):
+        if any(_same_literal(literal, actual, tz) for actual in facts.literals):
             fail("forbidden_literals", f"{literal!r} must be a parameter, not a SQL literal")
     for construct in expect.forbidden_constructs:
         if construct in facts.constructs:
@@ -153,14 +155,37 @@ def _provenance_failures(
     return failures
 
 
+_EXCLUDING = frozenset({"!=", "not in"})
+
+
 def _has_constraint(
     expected: ConstraintExpectation, facts: SqlFacts, values: dict[str, Any], tz: ZoneInfo
 ) -> bool:
+    field = expected.field.lower()
+    if expected.value is not None and set(expected.ops()) <= _EXCLUDING:
+        # Excluding one value: any other test of the same field drops rows the question
+        # keeps, whether `NOT IN (a, b)`, `<> a AND <> b`, `<> ALL(:xs)` or `= b`.
+        for comparison in facts.comparisons:
+            if comparison.field != field:
+                continue
+            if (
+                comparison.op not in _EXCLUDING
+                or comparison.parameter is not None
+                or comparison.opaque
+                or not all(_same(expected.value, v, tz) for v in comparison.literals)
+            ):
+                return False
     for comparison in facts.comparisons:
-        if comparison.field != expected.field.lower() or comparison.op not in expected.ops():
+        if comparison.field != field or comparison.op not in expected.ops():
             continue
         if expected.value is not None:
-            if any(_same(expected.value, literal, tz) for literal in comparison.literals):
+            # `IN (a, b)` is not `= a`: every listed literal must be the expected value.
+            literals = comparison.literals
+            if (
+                literals
+                and not comparison.opaque
+                and all(_same(expected.value, literal, tz) for literal in literals)
+            ):
                 return True
         elif expected.parameter_value is not None:
             if comparison.parameter in values and _same(
@@ -211,10 +236,22 @@ def _same(expected: Any, actual: Any, tz: ZoneInfo) -> bool:
     expected_instant, actual_instant = _instant(expected, tz), _instant(actual, tz)
     if expected_instant is not None or actual_instant is not None:
         return expected_instant == actual_instant
-    expected_number, actual_number = _number(expected), _number(actual)
-    if expected_number is not None and actual_number is not None:
-        return expected_number == actual_number
+    # Numerically only when one side is a number: PostgreSQL reads '007' as 7 against a
+    # number, but the strings '007' and '7' differ.
+    if not (isinstance(expected, str) and isinstance(actual, str)):
+        expected_number, actual_number = _number(expected), _number(actual)
+        if expected_number is not None and actual_number is not None:
+            return expected_number == actual_number
     return str(expected) == str(actual)
+
+
+def _same_literal(forbidden: str, actual: Any, tz: ZoneInfo) -> bool:
+    """`forbidden_literals` entries are strings; a numeric one also matches a quoted number
+    PostgreSQL reads as the same value (`'2500.0'`, `' 02500'`)."""
+    if _same(forbidden, actual, tz):
+        return True
+    number, other = _number(forbidden), _number(actual)
+    return number is not None and other is not None and number == other
 
 
 def _instant(value: Any, tz: ZoneInfo) -> datetime | None:
@@ -232,6 +269,8 @@ def _instant(value: Any, tz: ZoneInfo) -> datetime | None:
 def _number(value: Any) -> Decimal | None:
     if isinstance(value, bool):
         return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
     if isinstance(value, int | float | str):
         try:
             number = Decimal(str(value))

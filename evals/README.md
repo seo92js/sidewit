@@ -73,8 +73,11 @@ The script creates a separate Compose project with a disposable Sidewit API and 
 database. It does not mount `./data` or publish a database port. PostgreSQL receives only
 [synthetic fixture data](execution-workshops/init.sql); Sidewit receives the Context and questions,
 not the reference SQL. A non-superuser role with `SELECT` grants executes both reference and
-generated SQL in read-only transactions with a five-second statement timeout and a 1,000-row
-limit. Containers and the temporary database are removed when the command exits.
+generated SQL in read-only transactions with a five-second statement timeout, a 1,000-row
+limit, once with the suite Context's timezone (`Asia/Seoul`) and once with UTC as the session
+`TimeZone`; generated rows must match under both, so SQL that relies on the session TimeZone
+fails. Fixture rows near midnight in Seoul make a month bounded in UTC, or with an inclusive
+end, return other rows. Containers and the temporary database are removed when the command exits.
 
 The timestamped report under `eval-results/execution-workshops-*.json` includes status, structural checks,
 execution row counts and match/failure, request latency and provider-reported token counts.
@@ -138,6 +141,8 @@ covers saved Tools, a mixed plan, `ambiguous` and `unanswerable`. Not re-run for
 release: commerce, library, metric-library and hybrid-library (last full runs in October and
 November above), browser click-through, and OpenAI-compatible servers other than the official
 API. One run per suite; these are exposed regression cases, not an accuracy benchmark.
+Row checks in this and earlier runs used a UTC oracle session and the fixture before its
+midnight-boundary rows, so a few wrong answers could pass; re-run before comparing.
 
 ### Known values (2026-12-14 KST)
 

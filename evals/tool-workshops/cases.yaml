@@ -117,8 +117,8 @@ cases:
       source: plan
       tool: joined_member_count
       parameters:
-        - {value: "2026-09-01T00:00:00+09:00", type: date-time}
-        - {value: "2026-10-01T00:00:00+09:00", type: date-time}
+        - {name: start_at, value: "2026-09-01T00:00:00+09:00", type: date-time}
+        - {name: end_at, value: "2026-10-01T00:00:00+09:00", type: date-time}
     reference:
       statement: "SELECT COUNT(*) FROM members WHERE joined_at >= :start_at AND joined_at < :end_at"
       parameters: {start_at: "2026-09-01T00:00:00+09:00", end_at: "2026-10-01T00:00:00+09:00"}

@@ -39,7 +39,7 @@ class _TooManyRows(Exception):
 
 
 class PostgresExecutionEvaluator:
-    def __init__(self, dsn: str):
+    def __init__(self, dsn: str, timezone: str = "UTC"):
         try:
             url = make_url(dsn)
         except (ArgumentError, ValueError) as e:
@@ -49,6 +49,11 @@ class PostgresExecutionEvaluator:
                 "Execution URL must use postgresql+asyncpg and a database ending in _eval."
             )
         self._url = url
+        # SQL runs once per session TimeZone: the Context's and UTC. A `date` compared with a
+        # timestamptz, date_trunc and ::date read the session TimeZone, which the application
+        # running the SQL chooses, so a correct answer must not depend on it (SPEC §4: bind
+        # timestamps as date-time with an offset).
+        self._timezones = list(dict.fromkeys([timezone, "UTC"]))
         self._engine: AsyncEngine | None = None
         # Per case: (rows, ordered) for each reference, in expected-step order.
         self._expected: dict[str, list[tuple[list[tuple[Any, ...]], bool]]] = {}
@@ -60,6 +65,15 @@ class PostgresExecutionEvaluator:
                 superuser = await conn.scalar(text("SELECT current_setting('is_superuser')"))
                 if superuser != "off":
                     raise EvalSetupError("Execution database role must not be a superuser.")
+                for timezone in self._timezones:
+                    try:
+                        await conn.execute(
+                            text("SELECT set_config('TimeZone', :tz, true)"), {"tz": timezone}
+                        )
+                    except SQLAlchemyError as e:  # Python and PostgreSQL zone data differ
+                        raise EvalSetupError(
+                            f"Execution database does not know the timezone {timezone}."
+                        ) from e
         except EvalSetupError:
             await self._engine.dispose()
             raise
@@ -86,13 +100,25 @@ class PostgresExecutionEvaluator:
             expected = []
             for reference in references:
                 try:
-                    rows = await self._rows(
-                        reference.statement, reference.parameters, reference.parameter_types
-                    )
+                    results = [
+                        await self._rows(
+                            reference.statement,
+                            reference.parameters,
+                            reference.parameter_types,
+                            timezone,
+                        )
+                        for timezone in self._timezones
+                    ]
                 except (SQLAlchemyError, asyncpg.PostgresError, _TooManyRows, ValueError) as e:
                     raise EvalSetupError(
                         f"Reference SQL for {case.id} failed ({type(e).__name__})."
                     ) from e
+                rows = results[0]
+                if not all(_same_rows(rows, other, reference.ordered) for other in results):
+                    raise EvalSetupError(
+                        f"Reference SQL for {case.id} depends on the session TimeZone; bind "
+                        "timestamps as date-time with an offset."
+                    )
                 expected.append((rows, reference.ordered))
             self._expected[case.id] = expected
 
@@ -107,37 +133,48 @@ class PostgresExecutionEvaluator:
                 expected_row_count=expected_count,
                 error=f"Expected {len(expected)} operations, got {len(operations)}.",
             )
-        actual = []
-        for operation in operations:
-            try:
-                actual.append(
-                    await self._rows(
-                        operation.statement, operation.parameters, operation.parameter_types
+        # Per session TimeZone, the Context's first: each operation's rows.
+        actual: list[list[list[tuple[Any, ...]]]] = []
+        for timezone in self._timezones:
+            rows_by_operation = []
+            for operation in operations:
+                try:
+                    rows_by_operation.append(
+                        await self._rows(
+                            operation.statement,
+                            operation.parameters,
+                            operation.parameter_types,
+                            timezone,
+                        )
                     )
-                )
-            except (SQLAlchemyError, asyncpg.PostgresError, _TooManyRows, ValueError) as e:
-                return ExecutionComparison(
-                    matched=False,
-                    expected_row_count=expected_count,
-                    error=f"Generated SQL failed ({type(e).__name__}).",
-                )
-        same = [
-            [_same_rows(rows, other, ordered) for other in actual] for rows, ordered in expected
-        ]
-        # At most 5! assignments; the best one reports how many references were not matched.
-        unmatched = min(
-            sum(not same[i][j] for i, j in enumerate(order))
-            for order in permutations(range(len(actual)))
-        )
+                except (SQLAlchemyError, asyncpg.PostgresError, _TooManyRows, ValueError) as e:
+                    return ExecutionComparison(
+                        matched=False,
+                        expected_row_count=expected_count,
+                        error=f"Generated SQL failed ({type(e).__name__}).",
+                    )
+            actual.append(rows_by_operation)
+        unmatched = [_unmatched(expected, rows) for rows in actual]
+        error = None
+        if unmatched[0] == 0 and any(unmatched):
+            error = (
+                f"Rows match under the {self._timezones[0]} session TimeZone but not under "
+                "UTC; bind timestamps as date-time with an offset."
+            )
         return ExecutionComparison(
-            matched=unmatched == 0,
+            matched=not any(unmatched),
             expected_row_count=expected_count,
-            actual_row_count=sum(len(rows) for rows in actual),
-            unmatched_operations=unmatched if len(expected) > 1 else None,
+            actual_row_count=sum(len(rows) for rows in actual[0]),
+            error=error,
+            unmatched_operations=unmatched[0] if len(expected) > 1 else None,
         )
 
     async def _rows(
-        self, statement: str, parameters: dict[str, Any], parameter_types: dict[str, InputType]
+        self,
+        statement: str,
+        parameters: dict[str, Any],
+        parameter_types: dict[str, InputType],
+        timezone: str,
     ) -> list[tuple[Any, ...]]:
         assert self._engine is not None
         if parameters.keys() != parameter_types.keys():
@@ -152,6 +189,9 @@ class PostgresExecutionEvaluator:
             async with conn.begin():
                 await conn.execute(text("SET TRANSACTION READ ONLY"))
                 await conn.execute(text("SET LOCAL statement_timeout = '5s'"))
+                await conn.execute(
+                    text("SELECT set_config('TimeZone', :tz, true)"), {"tz": timezone}
+                )
                 return await _limited_rows(conn, bound, values)
 
 
@@ -163,6 +203,17 @@ async def _limited_rows(conn: AsyncConnection, statement: Any, values: dict) -> 
             if len(rows) > _MAX_ROWS:
                 raise _TooManyRows
     return rows
+
+
+def _unmatched(
+    expected: list[tuple[list[tuple[Any, ...]], bool]], actual: list[list[tuple[Any, ...]]]
+) -> int:
+    """References no operation reproduces, under the best one-to-one pairing (at most 5!)."""
+    same = [[_same_rows(rows, other, ordered) for other in actual] for rows, ordered in expected]
+    return min(
+        sum(not same[i][j] for i, j in enumerate(order))
+        for order in permutations(range(len(actual)))
+    )
 
 
 def _sql_type(kind: InputType) -> Any:
@@ -200,7 +251,7 @@ def _normalize_row(row: tuple[Any, ...]) -> tuple[Any, ...]:
 
 def _normalize(value: Any) -> Any:
     if isinstance(value, bool):
-        return value
+        return ("boolean", value)  # True == 1 == Decimal(1) in Python, not in SQL results
     if isinstance(value, int | float | Decimal):
         return Decimal(str(value))
     if isinstance(value, datetime):
