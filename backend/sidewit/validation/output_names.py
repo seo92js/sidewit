@@ -50,7 +50,9 @@ def _figure(node: exp.Expression) -> _Named | None:
         return inner if inner and inner[1] == 2 else None
     if isinstance(node, exp.Subquery):
         query = node.this
-        first = query.expressions[0] if isinstance(query, exp.Select) else None
+        first = (
+            query.expressions[0] if isinstance(query, exp.Select) and query.expressions else None
+        )
         name = output_name(first) if first is not None else None
         return (name, 2) if name else None
     if type(node) in _KEYWORDS:

@@ -1,3 +1,4 @@
+import json
 from typing import Any
 
 import httpx
@@ -50,6 +51,10 @@ class GeminiProvider:
             )
         except (errors.APIError, httpx.TransportError) as e:
             raise LLMError(redact(f"Gemini request failed: {e}", [self._api_key])) from None
+        except (json.JSONDecodeError, ValidationError):
+            # A 2xx body that is not JSON (a proxy's HTML page, a truncated response) or not
+            # shaped like a GenerateContentResponse.
+            raise LLMError("Gemini returned a malformed response.") from None
 
         text = response.text
         if not text:

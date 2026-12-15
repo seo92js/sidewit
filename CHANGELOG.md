@@ -86,6 +86,14 @@ below are relative to earlier release-candidate builds from source.
 
 ### Fixes
 
+- SQL the validator cannot analyze is reported as `sql_analysis_error` instead of failing the
+  request with `500 internal_error`. This covers `/validate`, saving and invoking Tools, and
+  Generate, which now repairs such SQL once and records a failed Generation as usual.
+  `ROWS FROM (...)` and a scalar subquery with an empty select list no longer crash it; an
+  unaliased `ROWS FROM` is rejected. A 2xx provider response that cannot be read (an HTML
+  page from a proxy, truncated JSON, `"choices": null` from an OpenAI-compatible server, a
+  Gemini body of the wrong shape) is now `502 llm_error` with a recorded Generation.
+
 - The frontend pins Node 24 LTS (`frontend/.nvmrc`, also read by CI; `engines` with
   `engine-strict`, also in the image build), so `npm ci` on another major version stops with
   a clear message instead of failing tests later (Node 25+ enables Web Storage by default and

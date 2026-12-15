@@ -1,5 +1,6 @@
 """One SQL/metric draft with one repair, without persistence or Tool selection."""
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -9,6 +10,11 @@ from sidewit.generation.dto import LLMToolSuggestion
 from sidewit.generation.planners import Plan, Planner, StatusOutput
 from sidewit.generation.providers.base import LLMError, LLMProvider, Message
 from sidewit.security import redact
+from sidewit.validation.sql_validator import ValidationResult
+
+log = logging.getLogger(__name__)
+# Route-neutral: the failing answer may be a metric plan, which contains no SQL.
+PLANNING_FAILED = "Sidewit could not process this answer. Return a simpler answer."
 
 MAX_ATTEMPTS = 2
 Outcome = Literal["ok", "ambiguous", "unanswerable", "invalid", "llm_error"]
@@ -57,7 +63,7 @@ async def generate_draft(
             result.plan = None
             result.errors = []
             return result
-        result.plan = planner.plan(response.parsed)
+        result.plan = _plan(planner, response.parsed)
         if result.plan.kind == "ambiguous":
             result.outcome = "ambiguous"
             result.reason = result.plan.reason or "Clarification needed."
@@ -78,3 +84,17 @@ async def generate_draft(
             Message("user", planner.repair_message(result.errors)),
         ]
     return result
+
+
+def _plan(planner: Planner[Any], output: Any) -> Plan:
+    """A planner bug that the model's output triggers counts as failed validation, so the
+    request still gets its repair, its 422 and its history record (SPEC §5.3)."""
+    try:
+        return planner.plan(output)
+    except Exception:
+        log.error("Planning failed unexpectedly", exc_info=True)
+        issue = Issue(code="sql_analysis_error", message=PLANNING_FAILED)
+        return Plan(
+            kind="invalid",
+            validation=ValidationResult(valid=False, errors=[issue], warnings=[], checks=[]),
+        )
