@@ -107,6 +107,21 @@ below are relative to earlier release-candidate builds from source.
   written unquoted (`value: 2026-09-01`) is now compared as the string it is, so such
   expectations can match; `reference_time` must be ISO 8601.
 
+- DDL import reads primary keys that pg_dump writes as `ALTER TABLE ONLY ... ADD CONSTRAINT
+  ... PRIMARY KEY` (they were all dropped, so foreign keys without a column could not
+  resolve either), including for tables created by an earlier import (pg_dump
+  `--section=post-data`), and reports other changes mixed into an `ALTER TABLE` instead of
+  dropping them silently. A merge keeps hand-set primary keys when the DDL declares none for
+  that table, and drops them when it declares one.
+
+- Web UI: the DDL import preview lists the known values and value aliases it removes; a
+  repeated alias row (as the server matches aliases) is marked, counts as unsaved and blocks saving instead of showing
+  "Saved" while it would be dropped; one Context holding a number the browser cannot keep
+  exactly no longer hides the whole Context list (opening that Context still reports it); the
+  Tool editor names new inputs without repeating an existing name, blocks saving repeated
+  input names (they were merged into one), and no longer stays dirty and saves identical
+  versions after optional inputs are reordered.
+
 - The evaluator no longer scores some wrong answers as PASS. The execution-workshops fixture
   moves some timestamps next to midnight in Seoul and adds rows at the month boundary, so a
   month bounded in UTC or with an inclusive end returns other rows, plus a workshop whose

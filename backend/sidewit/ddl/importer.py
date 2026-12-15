@@ -54,6 +54,11 @@ class _Parsed:
     enums: dict[tuple[str, ...], list[str]] = field(default_factory=dict)
     resources: list[Resource] = field(default_factory=list)
     foreign_keys: list[PendingForeignKey] = field(default_factory=list)
+    # (table, columns) from ALTER TABLE ... ADD [CONSTRAINT x] PRIMARY KEY, as pg_dump writes.
+    altered_primary_keys: list[tuple[str, list[str]]] = field(default_factory=list)
+    # The same for tables this DDL does not create (pg_dump --section=post-data): applied to
+    # the merged Context.
+    unapplied_primary_keys: list[tuple[str, list[str]]] = field(default_factory=list)
     warnings: list[Issue] = field(default_factory=list)
 
 
@@ -110,6 +115,8 @@ def _import_ddl(
         metrics=existing.metrics,
         sql_extensions=existing.sql_extensions,
     )
+    for table, columns in parsed.unapplied_primary_keys:
+        _alter_existing_primary_key(draft, table, columns, mode, warnings)
     pending: list[PendingForeignKey] = []
     for fk in [*(pending_foreign_keys or []), *parsed.foreign_keys]:
         relation = _resolve_foreign_key(draft, fk, warnings)
@@ -178,7 +185,32 @@ def _parse(ddl: str, dialect: Dialect) -> _Parsed:
                     message=f"Ignored statement: {_snippet(statement, sqlglot_dialect)}",
                 )
             )
+    for table, columns in parsed.altered_primary_keys:
+        _add_primary_key(table, columns, parsed)
     return parsed
+
+
+def _add_primary_key(table: str, columns: list[str], parsed: _Parsed) -> None:
+    resource = next((r for r in parsed.resources if r.name.lower() == table.lower()), None)
+    if resource is None:
+        parsed.unapplied_primary_keys.append((table, columns))
+        return
+    _set_primary_key(resource, table, columns, parsed.warnings)
+
+
+def _set_primary_key(resource: Resource, table: str, columns: list[str], warnings: list[Issue]):
+    for column in columns:
+        target = next((f for f in resource.fields if f.name.lower() == column.lower()), None)
+        if target is None:
+            warnings.append(
+                Issue(
+                    code="unsupported_alter",
+                    message=f"Ignored PRIMARY KEY column '{table}.{column}': no such column.",
+                )
+            )
+            continue
+        target.primary_key = True
+        target.nullable = False
 
 
 def _parse_create_table(schema: exp.Schema, parsed: _Parsed) -> None:
@@ -286,20 +318,60 @@ def _parse_column(
     return field
 
 
-def _parse_alter_table(statement: exp.Alter, parsed: _Parsed) -> None:
-    table = _table_name(statement.this, parsed)
-    found = False
-    for action in statement.args.get("actions") or []:
-        for fk in action.find_all(exp.ForeignKey):
-            found = True
-            _collect_foreign_key(table, fk, parsed)
-    if not found:
-        parsed.warnings.append(
+def _alter_existing_primary_key(
+    draft: ContextDefinition,
+    table: str,
+    columns: list[str],
+    mode: ImportMode,
+    warnings: list[Issue],
+) -> None:
+    """ADD PRIMARY KEY for a table already in the Context: the listed columns become its key."""
+    index = next(
+        (i for i, r in enumerate(draft.resources) if r.name.lower() == table.lower()), None
+    )
+    if mode == "replace" or index is None:
+        warnings.append(
             Issue(
                 code="unsupported_alter",
-                message=f"Ignored ALTER TABLE on '{table}': only FOREIGN KEY is imported.",
+                message=f"Ignored PRIMARY KEY on '{table}': the table is not in the DDL or the "
+                "Context.",
             )
         )
+        return
+    # A copy: merged resources absent from the DDL are the caller's objects.
+    resource = draft.resources[index].model_copy(deep=True)
+    for f in resource.fields:
+        f.primary_key = False
+    _set_primary_key(resource, table, columns, warnings)
+    draft.resources[index] = resource
+
+
+def _parse_alter_table(statement: exp.Alter, parsed: _Parsed) -> None:
+    table = _table_name(statement.this, parsed)
+    actions = statement.args.get("actions") or []
+    ignored = 0
+    for action in actions:
+        handled = False
+        for fk in action.find_all(exp.ForeignKey):
+            handled = True
+            _collect_foreign_key(table, fk, parsed)
+        for pk in action.find_all(exp.PrimaryKey):
+            handled = True
+            columns = [_column_name(e, parsed) for e in pk.expressions]
+            parsed.altered_primary_keys.append((table, columns))
+        ignored += not handled
+    if ignored == len(actions):
+        message = (
+            f"Ignored ALTER TABLE on '{table}': only FOREIGN KEY and PRIMARY KEY are imported."
+        )
+    elif ignored:
+        message = (
+            f"Ignored {ignored} of {len(actions)} changes in ALTER TABLE on '{table}': only "
+            "FOREIGN KEY and PRIMARY KEY are imported."
+        )
+    else:
+        return
+    parsed.warnings.append(Issue(code="unsupported_alter", message=message))
 
 
 def _collect_foreign_key(table: str, fk: exp.ForeignKey, parsed: _Parsed) -> None:
@@ -389,6 +461,8 @@ def _merge_resources(
             continue
 
         new_fields = {f.name.lower(): f for f in new.fields}
+        # DDL without any primary key says nothing about it: keep the keys set by hand.
+        declares_key = any(f.primary_key for f in new.fields)
         fields: list[ContextField] = []
         for old_field in old.fields:
             new_field = new_fields.pop(old_field.name.lower(), None)
@@ -399,15 +473,19 @@ def _merge_resources(
                         message=f"Field '{old.name}.{old_field.name}' is not in the DDL; kept.",
                     )
                 )
+                # A key declared by the DDL replaces a hand-set one here too.
+                if declares_key and old_field.primary_key:
+                    old_field = old_field.model_copy(update={"primary_key": False})
                 fields.append(old_field)
             else:
+                primary_key = new_field.primary_key if declares_key else old_field.primary_key
                 fields.append(
                     old_field.model_copy(
                         update={
                             "name": new_field.name,
                             "type": new_field.type,
-                            "primary_key": new_field.primary_key,
-                            "nullable": new_field.nullable,
+                            "primary_key": primary_key,
+                            "nullable": new_field.nullable and not primary_key,
                             "allowed_values": new_field.allowed_values or old_field.allowed_values,
                         }
                     )

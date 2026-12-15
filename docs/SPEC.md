@@ -349,7 +349,7 @@ the container with the new environment. See [deployment and recovery](DEPLOYMENT
 
 `import-ddl`:
 - If the optional request `expected_version` differs from the current Context version, return 409 `version_conflict`. The response `context_version` identifies the preview's base version; use it as the subsequent PUT's `expected_version`. Do not combine edits from different versions. The UI prevents applying an old preview when the Context version, DDL or mode changes, or while a request is pending or has failed.
-- Parse `CREATE TABLE` using the specified dialect to populate resources, fields, primary keys and nullability, plus relations for foreign keys. Unsupported statements (`CREATE EXTENSION`, indexes, etc.) are ignored with warnings. pg_dump psql meta-commands such as `\restrict` are also ignored.
+- Parse `CREATE TABLE` using the specified dialect to populate resources, fields, primary keys and nullability, plus relations for foreign keys. `ALTER TABLE` contributes `FOREIGN KEY` and `PRIMARY KEY` constraints (pg_dump writes both as `ALTER TABLE ONLY ... ADD CONSTRAINT`), also for tables created by an earlier import (pg_dump `--section=post-data`), where the listed columns become the table's key. Its other changes are ignored with an `unsupported_alter` warning; forms SQLGlot reads as plain commands (`OWNER TO`, `ATTACH PARTITION`, `ENABLE ROW LEVEL SECURITY`, `PRIMARY KEY USING INDEX`) are ignored as statements. Unsupported statements (`CREATE EXTENSION`, indexes, etc.) are ignored with warnings. pg_dump psql meta-commands such as `\restrict` are also ignored.
 - Populate `allowed_values` from `CREATE TYPE ... AS ENUM` and value-list CHECKs: `col IN (...)`, `col = a OR col = b`, pg_dump's `col = ANY (ARRAY[...])`, and `(col)::text = ANY (...)` for varchar columns.
   - Evaluate literal casts as PostgreSQL does (§7.3, shared with the validator): `'1'::integer` becomes 1, `'ABC'::varchar(1)` becomes `'A'`, and `1.235::numeric(4,2)` becomes 1.24. Casts that PostgreSQL rejects (`'1.5'::integer`, overflow) and unsupported casts are skipped with warnings.
   - On the column side, only casts to unbounded text (`::text`) are treated as value lists for the original column. `col::varchar(1) IN (...)` does not constrain the original column's values and is not imported.
@@ -359,7 +359,7 @@ the container with the new environment. See [deployment and recovery](DEPLOYMENT
   - Skip lists that fail Context validation (`invalid_allowed_values`) with warnings so that the preview remains a saveable Context.
   - Numeric CHECK values that cannot be represented exactly (§6.2 `exact_number`) return 422 `ddl_parse_error`.
 - DDL identifiers that violate Context naming rules return 422 `ddl_parse_error` without changing the saved Context.
-- In `merge` mode, preserve existing `description` values of resources and fields with matching names. Use DDL `allowed_values` when ENUM/CHECK declarations provide them; otherwise keep existing values. Known values and aliases are kept unless they no longer fit: imported `allowed_values` replace `known_values`, a non-text type removes both, and aliases whose target is no longer stored are removed, each with a `value_hints_dropped` warning. Add new items and retain items absent from the DDL with warnings.
+- In `merge` mode, preserve existing `description` values of resources and fields with matching names. Primary keys come from the DDL when it declares any for that table (fields absent from the DDL then lose a hand-set key); otherwise existing `primary_key` flags are kept. Use DDL `allowed_values` when ENUM/CHECK declarations provide them; otherwise keep existing values. Known values and aliases are kept unless they no longer fit: imported `allowed_values` replace `known_values`, a non-text type removes both, and aliases whose target is no longer stored are removed, each with a `value_hints_dropped` warning. Add new items and retain items absent from the DDL with warnings.
 - An optional `base_definition` merges against the unsaved draft and requires `expected_version`. If omitted, merge against the saved Context. Context size limits apply to both the input and merged result.
 - Optional `pending_foreign_keys` contains unresolved single-column foreign keys from earlier imports: `{table, column, ref_table, ref_column}`. `ref_column: null` resolves to the target table's single primary key. Retry resolution on the next import and return entries still unresolved. They are not automatically saved in the Context.
 - If tables from different schemas collide after schema removal within one DDL, return 422. Existing Contexts do not retain original schema names, so collisions across separate imports cannot be detected automatically. Review name transformations in the preview.
@@ -1054,18 +1054,18 @@ have a `reference`, or one `references` entry per expected step. The production 
 
 ## 10. UI
 
-JSON numbers that the browser cannot preserve exactly are never silently rounded. API responses produce `numeric_precision_loss`; Metrics JSON retains the original text and blocks saving. Integers must be within ±9007199254740991, and decimal values must survive a string round trip unchanged. Use an API client with exact numeric handling for values outside this range.
+JSON numbers that the browser cannot preserve exactly are never silently rounded. API responses produce `numeric_precision_loss`. The Context list is the exception: it only feeds names, versions, counts and metric pickers, so it still loads, and opening that Context reports the error. Metrics JSON retains the original text and blocks saving. Integers must be within ±9007199254740991, and decimal values must survive a string round trip unchanged. Use an API client with exact numeric handling for values outside this range.
 
 The UI is a React SPA with three screens. Every function is available through the API; the UI is an administrative convenience.
 
 **Context**
 - List and create Contexts.
 - Import DDL within Schema: paste → Preview changes → apply table additions/changes. Imports use the current draft, allowing successive imports without saving.
-- Preview additions, changes, deletions and relation changes. Add/merge is the default; full replacement is a separate Advanced action requiring preview confirmation.
+- Preview additions, changes (including known values and value aliases an import removes), deletions and relation changes. Add/merge is the default; full replacement is a separate Advanced action requiring preview confirmation.
 - Block application if DDL, draft, pending foreign keys or server version changed after preview. Reapplying identical DDL shows no changes.
 - Retain unresolved foreign keys for the editing session. Saving remains blocked until a later import resolves them or the user explicitly excludes them.
 - Preserve DDL input across tab/panel changes. Confirm navigation away from unsaved Context/DDL edits, and retain edits after save failures.
-- Edit Resources/Fields, including descriptions, `allowed_values` for enum-like fields only, and `known_values` / `value_aliases` for text fields.
+- Edit Resources/Fields, including descriptions, `allowed_values` for enum-like fields only, and `known_values` / `value_aliases` for text fields. A repeated alias wording (compared as the server does: ignoring case, Unicode width and whitespace runs) is marked, counts as unsaved and blocks saving until the row is changed or removed.
 - Edit Relations, Business Rules (optional constant: field/operator/value) and Metrics JSON.
 - **Allow model-written SQL**(`allow_generated_sql`)
 - Show versions when saving and a warning banner when revalidation finds invalid Tools.
@@ -1091,7 +1091,7 @@ The UI is a React SPA with three screens. Every function is available through th
 
 **Tools**
 - List name, Context, status badge and version, with a `metric` badge for bound Tools, plus [New Tool].
-- Editor: name, description, input editor (name/type/format/list/required/default/description/enum) and Monaco SQL editor. Debounce `/validate` calls while editing and show errors inline. Explain that `NOW()` is allowed and validation is not a Generate-compatibility check.
+- Editor: name, description, input editor (name/type/format/list/required/default/description/enum) and Monaco SQL editor. Repeated input names block saving; reordering optional inputs is not a change, since the server keeps no order for them. Debounce `/validate` calls while editing and show errors inline. Explain that `NOW()` is allowed and validation is not a Generate-compatibility check.
 - Enable [Save] only after validation against the current edits and Context version. After Context changes, do not reuse an old passing verdict while revalidation is pending or failed. If the Tool changes elsewhere, notify the user without discarding edits; version conflicts return 409.
 - Metric-bound Tools have read-only SQL and input names/types; **Rebuild from contract** updates them.
 - Saved Tool names remain editable. Save validates the name and SQL and keeps the same

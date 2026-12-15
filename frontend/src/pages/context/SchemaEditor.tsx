@@ -1,4 +1,5 @@
 import { Plus, Trash2 } from "lucide-react";
+import { useState } from "react";
 import type { ContextDefinition, ContextField, Resource } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -80,6 +81,7 @@ export function SchemaEditor({
             </Button>
           </div>
           <FieldsTable
+            resourceName={resource.name}
             fields={resource.fields}
             onChange={(fields) => setResource(index, { ...resource, fields })}
             onTypeChange={(fieldIndex, type) =>
@@ -112,10 +114,12 @@ export function SchemaEditor({
 }
 
 function FieldsTable({
+  resourceName,
   fields,
   onChange,
   onTypeChange,
 }: {
+  resourceName: string;
   fields: ContextField[];
   onChange: (fields: ContextField[]) => void;
   /** Also re-types the field's allowed values and rule constants. */
@@ -123,6 +127,9 @@ function FieldsTable({
 }) {
   const set = (index: number, field: ContextField) =>
     onChange(fields.map((f, i) => (i === index ? field : f)));
+  // Rows are keyed by position; after a removal, alias editors restart from the saved maps so
+  // one field's unsaved rows never move onto the next field.
+  const [removals, setRemovals] = useState(0);
   return (
     <div className="p-2">
       <Table>
@@ -214,6 +221,8 @@ function FieldsTable({
                       />
                     )}
                     <AliasListInput
+                      key={removals}
+                      label={`${resourceName}.${field.name}`}
                       aliases={field.value_aliases}
                       onChange={(value_aliases) => set(index, { ...field, value_aliases })}
                     />
@@ -225,7 +234,10 @@ function FieldsTable({
                   variant="ghost"
                   size="icon-xs"
                   aria-label="Remove field"
-                  onClick={() => onChange(fields.filter((_, i) => i !== index))}
+                  onClick={() => {
+                    setRemovals((n) => n + 1);
+                    onChange(fields.filter((_, i) => i !== index));
+                  }}
                 >
                   <Trash2 />
                 </Button>

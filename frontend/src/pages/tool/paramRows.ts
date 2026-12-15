@@ -41,6 +41,27 @@ export function newRow(name: string): ParamRow {
   };
 }
 
+/** `input_N` for a new row, skipping names already in use. */
+export function unusedInputName(rows: ParamRow[]): string {
+  const names = new Set(rows.map((r) => r.name));
+  let n = rows.length + 1;
+  while (names.has(`input_${n}`)) n++;
+  return `input_${n}`;
+}
+
+/** Names used by more than one row; `input_schema` would keep only the last of them. */
+export function duplicateNames(rows: ParamRow[]): string[] {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const { name } of rows) if (name) (seen.has(name) ? repeated : seen).add(name);
+  return [...repeated];
+}
+
+/** The schema as the server stores it: optional inputs have no order (JSONB keys). */
+export function canonicalSchema(schema: InputSchema): InputSchema {
+  return schemaFromRows(rowsFromSchema(schema));
+}
+
 export function rowsFromSchema(schema: InputSchema): ParamRow[] {
   return orderedInputs(schema).map((name) => {
     const prop = schema.properties[name];

@@ -54,10 +54,20 @@ export function useHealth() {
 
 // Contexts ---------------------------------------------------------------------------
 
+/**
+ * The Context list feeds pickers and summaries (names, versions, counts, metric ids), so a
+ * number the browser cannot keep exactly in one Context must not hide every Context. Editing
+ * loads the Context itself (`useContextDetail`), which still refuses such numbers.
+ */
 export function useContexts() {
   return useQuery({
     queryKey: keys.contexts,
-    queryFn: async () => (await request<ListResponse<Context>>("GET", "/contexts")).items,
+    queryFn: async () =>
+      (
+        await request<ListResponse<Context>>("GET", "/contexts", undefined, {
+          inexactNumbers: true,
+        })
+      ).items,
   });
 }
 
