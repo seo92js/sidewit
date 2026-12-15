@@ -7,7 +7,16 @@ T = TypeVar("T", bound=BaseModel)
 
 
 class LLMError(Exception):
-    """The provider call failed or returned no usable structured output."""
+    """The provider call failed or returned no usable structured output. A response that was
+    produced but rejected (refusal, schema mismatch, truncation) was still billed: its token
+    usage travels with the error so Generation totals do not undercount."""
+
+    def __init__(
+        self, message: str, *, input_tokens: int | None = None, output_tokens: int | None = None
+    ) -> None:
+        super().__init__(message)
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
 
 
 @dataclass(frozen=True)

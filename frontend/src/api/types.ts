@@ -255,7 +255,7 @@ export type GenerateResponse =
 export interface GenerationDetail {
   tool_selection?: Record<string, unknown> | null;
   /** Enabled Tool count and the Tools the planner saw (a shortlist for large catalogs). */
-  tool_catalog?: { total: number; included: string[] } | null;
+  tool_catalog?: { total: number; included: string[]; oversized?: string[] } | null;
   id: string;
   source: OperationSource | "plan" | null;
   operations?: PlannedOperation[] | null;

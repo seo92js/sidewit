@@ -59,6 +59,8 @@ class GenerationSummary(BaseModel):
 class ToolCatalogInfo(BaseModel):
     total: int
     included: list[str]
+    # Enabled Tools whose catalog entry alone exceeds the limit: never selectable by Generate.
+    oversized: list[str] = []
 
 
 class GenerationDetail(GenerationSummary):

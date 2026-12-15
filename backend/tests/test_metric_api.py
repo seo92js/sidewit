@@ -201,6 +201,40 @@ async def test_invalid_trusted_options_do_not_call_provider(client, metric_conte
     assert res.status_code == 422 and not provider.calls
 
 
+async def untimed_context(client, name, metrics):
+    definition = {**copy.deepcopy(DEFINITION), "metrics": metrics}
+    res = await client.post(
+        "/api/v1/contexts",
+        json={
+            "name": name,
+            "dialect": "postgresql",
+            "allow_generated_sql": False,
+            "definition": definition,
+        },
+    )
+    assert res.status_code == 201, res.text
+    return res.json()
+
+
+async def test_period_needs_a_metric_with_time_fields_before_any_llm_call(client):
+    untimed = {
+        "id": "customer_count",
+        "description": "Customers",
+        "resource": "customers",
+        "aggregate": {"kind": "row_count"},
+    }
+    period = {"kind": "previous_day"}
+    provider = install()
+    mixed = await untimed_context(client, "mixed", [*DEFINITION["metrics"], untimed])
+    res = await ask(client, mixed, metric_id="customer_count", period=period)
+    assert res.status_code == 422 and res.json()["error"] == "invalid_metric_request"
+    # Without metric_id, a period is rejected only when no metric has time_fields.
+    only_untimed = await untimed_context(client, "untimed", [untimed])
+    res = await ask(client, only_untimed, period=period)
+    assert res.status_code == 422 and res.json()["error"] == "invalid_metric_request"
+    assert not provider.calls
+
+
 async def test_source_binding_cannot_be_replaced(client, metric_context):
     _, generation = await saved(client, metric_context)
     draft = (

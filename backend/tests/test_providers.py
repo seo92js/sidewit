@@ -95,8 +95,10 @@ def gemini_provider(recorder, model="gemini-test"):
     return provider
 
 
-def gemini_response(text):
-    usage = SimpleNamespace(prompt_token_count=5, candidates_token_count=3)
+def gemini_response(text, thoughts=None):
+    usage = SimpleNamespace(
+        prompt_token_count=5, candidates_token_count=3, thoughts_token_count=thoughts
+    )
     return SimpleNamespace(text=text, usage_metadata=usage)
 
 
@@ -139,6 +141,42 @@ async def test_gemini_maps_roles_and_parses_json(model):
 async def test_gemini_failures_become_llm_error(recorder):
     with pytest.raises(LLMError):
         await gemini_provider(recorder).generate_structured("s", MESSAGES, LLMGenerationOutput)
+
+
+async def test_gemini_output_tokens_include_thinking_tokens():
+    recorder = Recorder(gemini_response(OUTPUT.model_dump_json(), thoughts=900))
+    result = await gemini_provider(recorder).generate_structured("s", MESSAGES, LLMGenerationOutput)
+    assert (result.input_tokens, result.output_tokens) == (5, 903)
+
+
+@pytest.mark.parametrize("text", ["", '{"status": "maybe"}'])
+async def test_rejected_gemini_responses_keep_their_billed_usage(text):
+    recorder = Recorder(gemini_response(text, thoughts=10))
+    with pytest.raises(LLMError) as caught:
+        await gemini_provider(recorder).generate_structured("s", MESSAGES, LLMGenerationOutput)
+    assert (caught.value.input_tokens, caught.value.output_tokens) == (5, 13)
+
+
+@pytest.mark.parametrize(
+    "completion",
+    [openai_completion(refusal="no"), openai_completion(parsed=None)],
+)
+async def test_rejected_openai_responses_keep_their_billed_usage(completion):
+    with pytest.raises(LLMError) as caught:
+        await openai_provider(Recorder(completion)).generate_structured(
+            "s", MESSAGES, LLMGenerationOutput
+        )
+    assert (caught.value.input_tokens, caught.value.output_tokens) == (11, 7)
+
+
+async def test_truncated_openai_response_keeps_its_billed_usage():
+    completion = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=40, completion_tokens=4096))
+    error = openai.LengthFinishReasonError(completion=completion)
+    with pytest.raises(LLMError) as caught:
+        await openai_provider(Recorder(error=error)).generate_structured(
+            "s", MESSAGES, LLMGenerationOutput
+        )
+    assert (caught.value.input_tokens, caught.value.output_tokens) == (40, 4096)
 
 
 @pytest.mark.parametrize(

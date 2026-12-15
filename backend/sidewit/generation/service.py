@@ -99,8 +99,12 @@ async def generate(
     if candidates:
         # Large catalogs are shortlisted by relevance; Tools left out cannot be selected.
         enabled = len(candidates)
-        candidates = shortlist_tools(candidates, context, request)
-        record.tool_catalog = {"total": enabled, "included": [t.name for t in candidates]}
+        candidates, oversized = shortlist_tools(candidates, context, request)
+        record.tool_catalog = {
+            "total": enabled,
+            "included": [t.name for t in candidates],
+            "oversized": oversized,
+        }
     if candidates:
         tool_prompt = plan_prompt(candidates, context, request)
         record.prompt_version = PLAN_PROMPT_VERSION
@@ -212,6 +216,11 @@ async def generate(
             selection_error = exc
             handled = True
         except LLMError as exc:
+            # A rejected selection response was still billed.
+            if exc.input_tokens is not None:
+                input_tokens.append(exc.input_tokens)
+            if exc.output_tokens is not None:
+                output_tokens.append(exc.output_tokens)
             record.reason = redact(f"LLM call failed: {exc}")
             outcome, handled = "llm_error", True
     if candidates and not handled:

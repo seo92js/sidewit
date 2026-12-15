@@ -6,7 +6,7 @@ from sidewit.domain.context import ContextDefinition, ContextField, Rule
 from sidewit.domain.dialect import Dialect, identifier, to_sqlglot
 from sidewit.domain.issue import Issue
 from sidewit.domain.metric import field_type
-from sidewit.domain.params import DATE_TYPES
+from sidewit.domain.params import DATE_TYPES, sql_literal
 from sidewit.generation.clarification import CLARIFICATION_INSTRUCTIONS
 from sidewit.generation.prompts import template
 from sidewit.validation.functions import POSTGIS
@@ -61,7 +61,7 @@ def render_context(definition: ContextDefinition) -> str:
             if field.description:
                 line += f": {field.description}"
             if field.allowed_values:
-                values = ", ".join(repr(v) for v in field.allowed_values)
+                values = ", ".join(sql_literal(v) for v in field.allowed_values)
                 line += f" Allowed values (exact): {values}."
             line += value_hints(field)
             lines.append(line)
@@ -88,10 +88,12 @@ def value_hints(field: ContextField) -> str:
     """Known values and aliases as facts on the field line (no template change)."""
     text = ""
     if field.known_values:
-        values = ", ".join(repr(v) for v in field.known_values)
+        values = ", ".join(sql_literal(v) for v in field.known_values)
         text += f" Known stored values (exact spelling; others may exist): {values}."
     if field.value_aliases:
-        pairs = ", ".join(f"{a!r} → {v!r}" for a, v in field.value_aliases.items())
+        pairs = ", ".join(
+            f"{sql_literal(a)} → {sql_literal(v)}" for a, v in field.value_aliases.items()
+        )
         text += f" User wording → stored value: {pairs}."
     return text
 
@@ -123,7 +125,9 @@ def render_metrics(definition: ContextDefinition) -> str:
             joins = ", ".join(f"{j.from_} = {j.to}" for j in metric.joins)
             lines.append(f"  inner joins: {joins}")
         if metric.fixed_filters:
-            fixed = " AND ".join(f"{f.field} {f.op} {f.value!r}" for f in metric.fixed_filters)
+            fixed = " AND ".join(
+                f"{f.field} {f.op} {sql_literal(f.value)}" for f in metric.fixed_filters
+            )
             lines.append(f"  fixed filters: {fixed}")
         if metric.inputs:
             inputs = ", ".join(
@@ -204,5 +208,6 @@ def _render_rule(rule: Rule) -> str:
     line = f"- [{rule.id}] {rule.text}"
     if rule.condition is not None:
         c = rule.condition
-        line += f" (fixed: {c.field} {c.op} {c.value!r}; always a SQL literal, never an input)"
+        literal = sql_literal(c.value)
+        line += f" (fixed: {c.field} {c.op} {literal}; always a SQL literal, never an input)"
     return line

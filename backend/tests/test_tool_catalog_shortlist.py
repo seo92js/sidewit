@@ -91,6 +91,7 @@ async def test_small_catalog_is_sent_whole(client, context, fake):
     assert record["tool_catalog"] == {
         "total": 3,
         "included": ["cancelled_order_ids", "completed_order_total", "count_customers"],
+        "oversized": [],
     }
 
 
@@ -110,7 +111,8 @@ async def test_large_catalog_sends_the_most_relevant_tools_in_full(
     assert by_name["count_customers"]["operation"]["statement"] in prompt
     assert "completed_order_total" not in prompt and "cancelled_order_ids" not in prompt
     record = await detail(client, body["generation_id"])
-    assert record["tool_catalog"] == {"total": 3, "included": ["count_customers"]}
+    # Left out for relevance, not size: each would fit on its own.
+    assert record["tool_catalog"] == {"total": 3, "included": ["count_customers"], "oversized": []}
 
 
 async def test_tool_left_out_of_the_shortlist_cannot_be_selected(
@@ -136,7 +138,12 @@ async def test_no_tool_within_budget_skips_selection(client, context, fake, monk
     assert len(provider.calls) == 1
     assert "Tool catalog" not in provider.calls[0][0]
     record = await detail(client, response.json()["generation_id"])
-    assert record["tool_catalog"] == {"total": 3, "included": []}
+    # None can ever fit; the record names them instead of dropping them silently.
+    assert record["tool_catalog"] == {
+        "total": 3,
+        "included": [],
+        "oversized": ["cancelled_order_ids", "completed_order_total", "count_customers"],
+    }
     assert not record["prompt_version"].startswith("tool_plan")
 
 

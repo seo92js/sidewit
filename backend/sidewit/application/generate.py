@@ -9,8 +9,9 @@ from zoneinfo import ZoneInfo
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from sidewit.application.tools import get_context
-from sidewit.domain.context import check_context_size
+from sidewit.domain.context import MAX_FIELD_REF, check_context_size
 from sidewit.domain.issue import Issue
+from sidewit.domain.metric import MAX_METRIC_ID
 from sidewit.domain.period import Period
 from sidewit.errors import SidewitError
 from sidewit.generation.clarification import (
@@ -45,8 +46,8 @@ class GenerateRequest(BaseModel):
         default_factory=list, max_length=MAX_CLARIFICATION_ANSWERS
     )
 
-    metric_id: str | None = None
-    date_field: str | None = None
+    metric_id: str | None = Field(default=None, max_length=MAX_METRIC_ID)
+    date_field: str | None = Field(default=None, max_length=MAX_FIELD_REF)
     period: Period | None = None
     # Answer only with a registered metric (never model-written SQL) for this request.
     require_metric: bool = False

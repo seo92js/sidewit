@@ -282,6 +282,29 @@ async def test_tool_draft_and_invoke_accept_only_allowed_values(client, zone_con
     assert bad.json()["details"]["errors"][0]["code"] == "argument_not_in_enum"
 
 
+def test_cast_string_parameter_maps_to_allowed_values_with_its_declared_type():
+    sql = "SELECT id FROM members WHERE zone = CAST(:zone AS text)"
+    # A text cast preserves only a string input's value; the type must be known.
+    assert allowed_values_by_parameter(sql, "postgresql", CONTEXT) == {}
+    assert allowed_values_by_parameter(sql, "postgresql", CONTEXT, {"zone": "string"}) == {
+        "zone": ["京都", "札幌"]
+    }
+
+
+async def test_tool_draft_keeps_the_enum_of_a_cast_parameter(client, zone_context):
+    from sidewit.generation.dto import LLMParameter
+
+    sql = "SELECT COUNT(*) FROM members WHERE zone = CAST(:zone AS text)"
+    install(ok(sql, [LLMParameter(name="zone", type="string", value="京都")]))
+    generation = (await ask(client, zone_context, question="京都 회원 수")).json()
+    draft = (
+        await client.post(
+            "/api/v1/tools/draft", json={"generation_id": generation["generation_id"]}
+        )
+    ).json()
+    assert draft["input_schema"]["properties"]["zone"]["enum"] == ["京都", "札幌"]
+
+
 @pytest.mark.parametrize(
     "sql",
     [

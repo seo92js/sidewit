@@ -21,6 +21,9 @@ REF_PATTERN = r"^[^.\s]+\.[^.\s]+$"
 
 ScalarValue = str | int | float | bool
 MAX_KNOWN_VALUES = 200
+# Request bounds: a display name, and a resource.field reference (generous for quoted names).
+MAX_CONTEXT_NAME = 200
+MAX_FIELD_REF = 512
 MAX_VALUE_ALIASES = 200
 
 

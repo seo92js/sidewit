@@ -8,7 +8,7 @@ from sidewit.domain.issue import Issue
 from sidewit.generation.clarification import LLMClarification
 from sidewit.generation.dto import LLMToolSuggestion
 from sidewit.generation.planners import Plan, Planner, StatusOutput
-from sidewit.generation.providers.base import LLMError, LLMProvider, Message
+from sidewit.generation.providers.base import LLMError, LLMProvider, Message, StructuredResult
 from sidewit.security import redact
 from sidewit.validation.sql_validator import ValidationResult
 
@@ -32,6 +32,12 @@ class DraftResult:
     input_tokens: list[int] = field(default_factory=list)
     output_tokens: list[int] = field(default_factory=list)
 
+    def add_usage(self, usage: StructuredResult[Any] | LLMError) -> None:
+        if usage.input_tokens is not None:
+            self.input_tokens.append(usage.input_tokens)
+        if usage.output_tokens is not None:
+            self.output_tokens.append(usage.output_tokens)
+
 
 async def generate_draft(
     provider: LLMProvider, planner: Planner[Any], messages: list[Message]
@@ -44,13 +50,11 @@ async def generate_draft(
         try:
             response = await provider.generate_structured(system, messages, planner.output_schema)
         except LLMError as exc:
+            result.add_usage(exc)  # a rejected response was still billed
             result.outcome = "llm_error"
             result.reason = redact(f"LLM call failed: {exc}")
             return result
-        if response.input_tokens is not None:
-            result.input_tokens.append(response.input_tokens)
-        if response.output_tokens is not None:
-            result.output_tokens.append(response.output_tokens)
+        result.add_usage(response)
         output: StatusOutput = response.parsed
         if output.status == "ambiguous" and not output.clarifications:
             result.outcome = "llm_error"

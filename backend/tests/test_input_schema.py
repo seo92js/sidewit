@@ -147,6 +147,11 @@ def test_missing_and_unexpected_arguments():
         ("min_amount", "9.5"),
         ("completed_only", "true"),
         ("region", None),
+        # PostgreSQL limits: bigint, and a UTC offset below 16 hours.
+        ("days", 2**63),
+        ("days", -(2**63) - 1),
+        ("since", "2026-09-01T00:00:00+16:00"),
+        ("since", "2026-09-01T00:00:00-23:59"),
     ],
 )
 def test_argument_type_mismatch(name, bad):
@@ -298,3 +303,16 @@ def test_array_items_check_their_format():
     assert codes({"region": "서울", "since": ["2026/09/01"]}, OPTIONAL) == [
         ("argument_type_mismatch", "since[0]")
     ]
+
+
+@pytest.mark.parametrize(
+    ("name", "edge"),
+    [
+        ("days", 2**63 - 1),
+        ("days", -(2**63)),
+        ("since", "2026-09-01T00:00:00+15:59:59"),
+        ("since", "2026-09-01T00:00:00-15:59"),
+    ],
+)
+def test_arguments_at_postgresql_limits_are_accepted(name, edge):
+    assert codes(GOOD_ARGS | {name: edge}) == []

@@ -7,6 +7,7 @@ import pytest
 
 from sidewit.application.runtime import get_llm_provider
 from sidewit.generation.dto import LLMGenerationOutput, LLMParameter, LLMToolSuggestion
+from sidewit.generation.providers.base import LLMError, StructuredResult
 from sidewit.generation.providers.fake import FakeProvider
 from sidewit.generation.providers.gemini import GeminiProvider
 from sidewit.generation.providers.openai import OpenAIProvider
@@ -445,6 +446,25 @@ async def test_llm_error_during_repair_is_502(client, context, fake):
     fake(ok("SELECT amt FROM orders", []), RuntimeError("boom"))
     res = await ask(client, context)
     assert res.status_code == 502
+
+
+async def test_rejected_response_usage_is_counted(client, context, fake):
+    """A refused or unparsable answer was billed; totals must not drop it."""
+    provider = fake(ok("SELECT amt FROM orders", []))
+
+    async def answer(system, messages, schema):
+        if not provider.calls:
+            provider.calls.append((system, messages))
+            return StructuredResult(
+                parsed=ok("SELECT amt FROM orders", []), input_tokens=10, output_tokens=4
+            )
+        raise LLMError("schema mismatch", input_tokens=12, output_tokens=900)
+
+    provider.generate_structured = answer
+    res = await ask(client, context)
+    assert res.status_code == 502
+    record = await detail(client, res.json()["details"]["generation_id"])
+    assert (record["input_tokens"], record["output_tokens"]) == (22, 904)
 
 
 async def test_empty_openai_completion_is_502_and_recorded(client, context):
