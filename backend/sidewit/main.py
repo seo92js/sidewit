@@ -6,6 +6,7 @@ from starlette.routing import Route
 from sidewit.api import admin, contexts, generate, health, tools
 from sidewit.api.auth import require_api_key
 from sidewit.api.errors import install_error_handlers
+from sidewit.api.hosts import TrustedHosts
 from sidewit.api.limits import RequestSizeLimit
 from sidewit.api.observability import RequestObservation
 from sidewit.api.state import get_history, get_store
@@ -47,6 +48,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     app.add_middleware(RequestSizeLimit)
+    app.add_middleware(TrustedHosts)
     app.add_middleware(RequestObservation)
     install_error_handlers(app)
 

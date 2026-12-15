@@ -5,6 +5,15 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+LOOPBACK_HOSTS = (
+    "localhost",
+    "localhost:*",
+    "127.0.0.1",
+    "127.0.0.1:*",
+    "[::1]",
+    "[::1]:*",
+)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -16,16 +25,10 @@ class Settings(BaseSettings):
     api_key: SecretStr | None = None
     mcp_enabled: bool = False
     mcp_key: SecretStr | None = None
-    mcp_allowed_hosts: list[str] = Field(
-        default_factory=lambda: [
-            "localhost",
-            "localhost:*",
-            "127.0.0.1",
-            "127.0.0.1:*",
-            "[::1]",
-            "[::1]:*",
-        ]
-    )
+    # Host headers the REST API and web UI answer (DNS-rebinding defence). `name:*` allows any
+    # port and `*` allows every Host. /mcp uses mcp_allowed_hosts; /api/v1/health is exempt.
+    allowed_hosts: list[str] = Field(default_factory=lambda: list(LOOPBACK_HOSTS))
+    mcp_allowed_hosts: list[str] = Field(default_factory=lambda: list(LOOPBACK_HOSTS))
     # No cross-origin browser access by default. Non-browser clients omit Origin.
     mcp_allowed_origins: list[str] = Field(default_factory=list)
     admin_username: str = Field(default="admin", min_length=1, max_length=128)
@@ -75,6 +78,24 @@ class Settings(BaseSettings):
             # Credentials belong in OPENAI_API_KEY, where they are masked in errors and logs.
             raise ValueError("OpenAI base URL must not include credentials, query or fragment")
         return value.rstrip("/")
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _allowed_hosts(cls, value: list[str]) -> list[str]:
+        hosts = [host.strip().lower() for host in value]
+        if not hosts:
+            raise ValueError("Allowed hosts must not be empty")
+        for host in hosts:
+            name = host.removesuffix(":*")
+            if host != "*" and (
+                not name or "*" in name or "/" in name or any(c.isspace() for c in name)
+            ):
+                # A URL or a wildcard domain would silently never match a Host header.
+                raise ValueError(
+                    f"Allowed host {host!r} must be a Host value such as 'example.com', "
+                    "'example.com:8443' or 'example.com:*', or '*'"
+                )
+        return hosts
 
     @field_validator("admin_username", "admin_password", mode="before")
     @classmethod

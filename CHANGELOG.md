@@ -27,6 +27,13 @@ below are relative to earlier release-candidate builds from source.
   spellings (`median`, `timestamp_trunc`, `truncate`, `if`) are rejected. Revalidate saved
   Tools after upgrading.
 
+- The API and web UI answer only Host headers listed in `SIDEWIT_ALLOWED_HOSTS` (default:
+  `localhost`, `127.0.0.1` and `[::1]` with any port, plus `api:8000` in Compose) and return `421 host_not_allowed`
+  otherwise, so a DNS-rebinding page can no longer call a loopback-bound API with the default
+  empty API key or `admin/admin`. Remote deployments must add their public host, e.g.
+  `SIDEWIT_ALLOWED_HOSTS=["localhost","localhost:*","api:8000","sidewit.example.com"]`.
+  `/api/v1/health` is exempt, and `/mcp` keeps `SIDEWIT_MCP_ALLOWED_HOSTS`.
+
 - The bundled Compose file requires Docker Engine 25 or later (`healthcheck.start_interval`).
 
 - Tool resource URLs now use the immutable UUID: `/tools/{tool_id}` and its invoke/refresh

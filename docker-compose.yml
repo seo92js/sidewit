@@ -14,6 +14,9 @@ services:
         max-file: "3"
     environment:
       SIDEWIT_API_KEY: ${SIDEWIT_API_KEY:-}
+      # Host headers the API and web UI answer; add your public host before remote access.
+      # api:8000 is how one-off containers on this network (sidewit CLI, evals) call the API.
+      SIDEWIT_ALLOWED_HOSTS: '${SIDEWIT_ALLOWED_HOSTS:-["localhost","localhost:*","127.0.0.1","127.0.0.1:*","[::1]","[::1]:*","api:8000"]}'
       SIDEWIT_MCP_ENABLED: ${SIDEWIT_MCP_ENABLED:-false}
       SIDEWIT_MCP_KEY: ${SIDEWIT_MCP_KEY:-}
       SIDEWIT_MCP_ALLOWED_HOSTS: '${SIDEWIT_MCP_ALLOWED_HOSTS:-["localhost","localhost:*","127.0.0.1","127.0.0.1:*","[::1]","[::1]:*"]}'
@@ -77,6 +80,8 @@ services:
     environment:
       SIDEWIT_DATA_DIR: /tmp/sidewit-eval-data
       SIDEWIT_API_KEY: ${SIDEWIT_API_KEY:-}
+      # The eval runner calls http://eval-api:8000.
+      SIDEWIT_ALLOWED_HOSTS: '["eval-api:8000"]'
       SIDEWIT_LLM_PROVIDER: ${SIDEWIT_LLM_PROVIDER:-}
       SIDEWIT_LLM_MODEL: ${SIDEWIT_LLM_MODEL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}

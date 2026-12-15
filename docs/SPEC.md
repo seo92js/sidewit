@@ -281,6 +281,7 @@ Common behavior:
   without rewriting the sent status. HTTP logs preserve the sent status, original exception
   type and response completion flag, including on cancellation.
 - SQL/DDL complexity limits: 32 levels of parentheses/brackets outside strings and comments, 20,000 tokens, AST depth 64 and 10,000 AST nodes. Exceeding them produces `sql_parse_error` for SQL validation or 422 `ddl_parse_error` for DDL. Recursion limits during further analysis produce `sql_analysis_error`, as does any SQL the checks fail to analyze: SQL validation fails closed instead of ending the request with an internal error.
+- Hosts: every route answers only Host headers in `SIDEWIT_ALLOWED_HOSTS` (default loopback names with any port, plus `api:8000` in Compose; `name:*` allows any numeric port, `*` every Host), otherwise 421 `host_not_allowed`; a request with several Host headers is refused. This keeps a DNS-rebinding page from calling a loopback-bound API same-origin. `/api/v1/health` is exempt; `/mcp` has its own allowlist (§5.5).
 - Limits: HTTP body 1 MiB (413 `request_too_large` if exceeded), questions 8,000 characters, DDL 256,000 characters, SQL 64,000 characters; Context limits are in §3.1. Exceeding model input limits returns 422.
 - Error format:
 
