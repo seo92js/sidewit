@@ -39,6 +39,10 @@ def input_schema_issues(schema: Any) -> list[Issue]:
     if not valid_json_unicode(schema):
         bad("input_schema strings must contain valid Unicode.")
         return issues
+    if _non_string_key(schema):
+        # Only YAML can produce one (`no:` is false, `1:` an integer); JSON keys are strings.
+        bad("input_schema keys must be strings; quote names such as 'no' or '1'.")
+        return issues
     for key in sorted(schema.keys() - _TOP_LEVEL_KEYS):
         bad(f"Keyword '{key}' is not supported at the top level.", key)
     if schema.get("type") != "object":
@@ -65,6 +69,19 @@ def input_schema_issues(schema: Any) -> list[Issue]:
     for name, prop in properties.items():
         _property_issues(name, prop, required, bad)
     return issues
+
+
+def _non_string_key(value: Any) -> bool:
+    pending = [value]  # iterative: input_schema nesting is bounded only by the body size
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            if any(not isinstance(k, str) for k in item):
+                return True
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
 
 
 def _property_issues(name: str, prop: Any, required: list[str] | None, bad) -> None:

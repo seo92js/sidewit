@@ -264,7 +264,9 @@ def test_invalid_or_repeated_suite_tools_are_rejected(tmp_path, tool_suite):
     )
     (tmp_path / "cases.yaml").write_text((EVALS / "tool-workshops/cases.yaml").read_text())
     tool = tool_suite.tools[0].model_dump()
-    (tmp_path / "tools.yaml").write_text(yaml.safe_dump({"tools": [tool, tool]}))
+    # Two copies: dumping one object twice would write a YAML alias, which suites reject.
+    copies = json.loads(json.dumps([tool, tool]))
+    (tmp_path / "tools.yaml").write_text(yaml.safe_dump({"tools": copies}))
     with pytest.raises(ValueError, match="Duplicate tool names: member_count_by_city"):
         load_suite(tmp_path)
     bad = tool | {"input_schema": {"type": "object"}}

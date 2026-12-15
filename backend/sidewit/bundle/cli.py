@@ -19,7 +19,7 @@ import httpx
 
 from sidewit.bundle.checks import Finding, check_bundle
 from sidewit.bundle.files import BundleError, ContextBundle, load_bundle, write_bundle
-from sidewit.bundle.remote import RemoteError, export_bundles, import_bundles
+from sidewit.bundle.remote import RemoteError, export_bundles, import_bundles, invalid_tools
 from sidewit.cli_args import api_url, positive_timeout
 from sidewit.security import redact
 
@@ -80,6 +80,8 @@ def _validate(args: argparse.Namespace) -> int:
 
 
 async def _remote(args: argparse.Namespace) -> int:
+    if args.api_key and not (args.api_key.isascii() and args.api_key.isprintable()):
+        raise BundleError("the API key must be printable ASCII")
     headers = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else {}
     async with httpx.AsyncClient(
         base_url=args.api_url.rstrip("/") + "/api/v1", headers=headers, timeout=args.timeout
@@ -108,6 +110,14 @@ async def _remote(args: argparse.Namespace) -> int:
         )
         verb = "would apply" if args.dry_run else "applied"
         print(f"{verb} {len(actions)} changes" if actions else "already up to date")
+        if args.dry_run:
+            return 0
+        for name in await invalid_tools(client, bundles):
+            # Not an import failure: these are Tools the bundle does not list.
+            print(
+                f"warning: {name}: enabled but invalid on the server; fix, disable or --prune it",
+                file=sys.stderr,
+            )
         return 0
 
 

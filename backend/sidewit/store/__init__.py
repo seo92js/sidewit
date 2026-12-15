@@ -31,7 +31,6 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -39,6 +38,7 @@ from sidewit.domain.context import ContextDefinition, definition_issues, generat
 from sidewit.domain.dialect import Dialect
 from sidewit.domain.issue import Issue
 from sidewit.domain.metric import MetricBinding
+from sidewit.domain.period import is_timezone
 from sidewit.domain.tool import TOOL_NAME_PATTERN, ToolOperation, ToolStatus
 from sidewit.observability import emit
 from sidewit.validation.input_schema import input_schema_issues
@@ -124,10 +124,8 @@ class _ContextFile(BaseModel):
     @field_validator("timezone")
     @classmethod
     def _timezone(cls, value: str) -> str:
-        try:
-            ZoneInfo(value)
-        except (ValueError, ZoneInfoNotFoundError) as e:
-            raise ValueError("Unknown IANA timezone") from e
+        if not is_timezone(value):
+            raise ValueError("Unknown IANA timezone")
         return value
 
     @field_validator("name")

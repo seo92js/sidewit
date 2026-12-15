@@ -93,6 +93,20 @@ below are relative to earlier release-candidate builds from source.
 
 ### Fixes
 
+- Config bundles and evaluation suites reject a repeated YAML key instead of silently using
+  the last value, reject aliases (which could take minutes to expand) and merge keys, and keep unquoted
+  dates as strings. Malformed bundle files (a non-string key such as `no:`, an integer too
+  long to convert, deep nesting) end in a file error (exit 2) or a finding instead of a
+  traceback. `sidewit export` no longer writes into an existing directory whose name differs
+  only in case (on macOS and Windows that deleted hand-made `tools/*.yaml` files there) or
+  whose name matches the hashed fallback. Text with U+0085, U+2028 or U+2029 survives a round
+  trip. Redirects, non-JSON or unexpected API responses and a non-ASCII `--api-key` are
+  reported instead of crashing, and `sidewit import` warns about enabled Tools of the
+  bundled Contexts that are invalid on the server. A timezone name of 256 or more characters
+  is rejected as unknown instead of returning `500` from the API. Evaluation suites: a date
+  written unquoted (`value: 2026-09-01`) is now compared as the string it is, so such
+  expectations can match; `reference_time` must be ISO 8601.
+
 - The validator closes query shapes that slipped past its checks, and now rejects SQL that
   PostgreSQL rejects (each verified against PostgreSQL 16; revalidate saved Tools):
   - Casts to catalog-lookup types (`'pg_authid'::regclass`, `regrole`, `regproc` and the other

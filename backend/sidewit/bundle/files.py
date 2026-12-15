@@ -12,7 +12,6 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -20,7 +19,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from sidewit.domain.context import ContextDefinition
 from sidewit.domain.dialect import Dialect
 from sidewit.domain.metric import MetricBinding
+from sidewit.domain.period import is_timezone
 from sidewit.domain.tool import TOOL_NAME_PATTERN
+from sidewit.yaml_files import load_yaml
 
 CONTEXT_FILE = "context.yaml"
 TOOLS_DIR = "tools"
@@ -49,10 +50,8 @@ class BundleContext(BaseModel):
     @field_validator("timezone")
     @classmethod
     def _timezone(cls, value: str) -> str:
-        try:
-            ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError) as e:
-            raise ValueError(f"unknown IANA timezone: {value}") from e
+        if not is_timezone(value):
+            raise ValueError(f"unknown IANA timezone: {value}")
         return value
 
 
@@ -123,7 +122,9 @@ def write_bundle(
     Returns the paths written."""
     root.mkdir(parents=True, exist_ok=True)
     existing: dict[str, Path] = {}
-    used = {child.name for child in root.iterdir()}  # never reuse any existing directory
+    # Never reuse any existing directory, compared without case: on macOS and Windows,
+    # `sales` and `Sales` are the same directory.
+    used = {child.name.casefold() for child in root.iterdir()}
     for context_file in sorted(root.glob(f"*/{CONTEXT_FILE}")):
         _no_links(context_file.parent)
         name = _parse(context_file, BundleContext).name  # BundleError: fix the file first
@@ -137,7 +138,7 @@ def write_bundle(
         directory = existing.pop(bundle.context.name, None)
         if directory is None:
             directory = root / _directory_name(bundle.context.name, used)
-            used.add(directory.name)
+            used.add(directory.name.casefold())
         tools_dir = directory / TOOLS_DIR
         tools_dir.mkdir(parents=True, exist_ok=True)
         written.append(_dump(directory / CONTEXT_FILE, bundle.context))
@@ -168,15 +169,21 @@ def _no_links(directory: Path) -> None:
 
 
 def _directory_name(name: str, used: set[str]) -> str:
+    """A new directory name for a Context, unused (case-insensitively) under the root."""
     slug = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-")
-    if not slug or slug in used or slug.startswith("."):
-        slug = f"{slug or 'context'}-{hashlib.sha1(name.encode()).hexdigest()[:8]}"
-    return slug
+    if slug and slug not in used:
+        return slug
+    base = f"{slug or 'context'}-{hashlib.sha1(name.encode()).hexdigest()[:8]}"
+    candidate, counter = base, 1
+    while candidate in used:
+        counter += 1
+        candidate = f"{base}-{counter}"
+    return candidate
 
 
 def _parse(path: Path, model: type[BaseModel]) -> Any:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        data = load_yaml(path.read_text(encoding="utf-8"))
         return model.model_validate(data)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
         raise BundleError(f"{path}: {type(e).__name__}: {e}") from None
@@ -186,19 +193,36 @@ def _parse(path: Path, model: type[BaseModel]) -> Any:
             for error in e.errors()
         )
         raise BundleError(f"{path}: {problems}") from None
+    except RecursionError:
+        raise BundleError(f"{path}: nested too deeply") from None
+    except (TypeError, ValueError) as e:
+        # Shapes the models' own checks do not anticipate, e.g. a non-string property
+        # name (`no:` is YAML false) or an integer too long to convert.
+        raise BundleError(f"{path}: {type(e).__name__}: {e}") from None
 
 
 class _Dumper(yaml.SafeDumper):
     pass
 
 
+# YAML line breaks besides \n: in a plain or block scalar they come back as \n or a space.
+_OTHER_BREAKS = ("\x85", "\u2028", "\u2029", "\r")
+
+
 def _str(dumper: yaml.SafeDumper, value: str) -> yaml.Node:
     # SQL and long descriptions read best (and diff line by line) as literal blocks.
-    style = "|" if "\n" in value and not value.endswith((" ", "\t")) else None
+    if any(c in value for c in _OTHER_BREAKS):
+        style = '"'  # escaped, so they survive a round trip
+    elif "\n" in value and not value.endswith((" ", "\t")):
+        style = "|"
+    else:
+        style = None
     return dumper.represent_scalar("tag:yaml.org,2002:str", value, style=style)
 
 
 _Dumper.add_representer(str, _str)
+# Never write an alias (&id001 / *id001): bundles are loaded with aliases rejected.
+_Dumper.ignore_aliases = lambda self, data: True  # type: ignore[method-assign]
 
 
 def _dump(path: Path, model: BaseModel) -> Path:

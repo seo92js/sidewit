@@ -1,7 +1,6 @@
 import uuid
 from dataclasses import replace
 from datetime import datetime
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Response, status
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -17,6 +16,7 @@ from sidewit.domain.context import (
 )
 from sidewit.domain.dialect import Dialect
 from sidewit.domain.issue import Issue
+from sidewit.domain.period import is_timezone
 from sidewit.errors import SidewitError
 from sidewit.store import ContextRecord, Store
 from sidewit.tools.service import Revalidation, revalidate_context_tools
@@ -48,10 +48,8 @@ class ContextBody(BaseModel):
     @field_validator("timezone")
     @classmethod
     def _valid_timezone(cls, value: str) -> str:
-        try:
-            ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError) as e:
-            raise ValueError(f"unknown IANA timezone: {value}") from e
+        if not is_timezone(value):
+            raise ValueError(f"unknown IANA timezone: {value}")
         return value
 
 
