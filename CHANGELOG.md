@@ -125,6 +125,14 @@ below are relative to earlier release-candidate builds from source.
   written unquoted (`value: 2026-09-01`) is now compared as the string it is, so such
   expectations can match; `reference_time` must be ISO 8601.
 
+- Config bundles: a disabled Tool that a Context change made invalid (how the server parks
+  one) now exports and validates with a warning instead of an error, and re-imports as a
+  no-op; an import that would have to create or change such a Tool stops before any write.
+  Validator messages show numbers compared with numeric fields unquoted (`3`, not `'3'`),
+  check the rows of a bare `ARRAY(VALUES ...)` as values, and treat an array-cast element or
+  array-looking text (`'{A,B}'`) inside an array constructor as array text, which PostgreSQL
+  decodes when another element is an array. DDL import says when it ignores `SET search_path`.
+
 - Generation: Tool calls accept only the `periods` pairs listed as `period_inputs`; a metric
   answer with `date_field` but no period requests repair instead of answering over all time;
   Tool drafts and contract rebuilds keep the allowed values of a placeholder behind a text

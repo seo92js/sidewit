@@ -241,3 +241,37 @@ def test_failed_analysis_still_runs_the_other_checks_without_crashing():
 def test_output_names_inside_grouping_tuples_still_resolve(group_by):
     sql = f"SELECT status AS s, region AS r, count(*) FROM orders GROUP BY {group_by}"
     assert check(sql, PLAIN).errors == []
+
+
+NUMBERED = {
+    "resources": [
+        {
+            "name": "orders",
+            "fields": [
+                {"name": "id", "type": "integer"},
+                {"name": "n", "type": "integer", "allowed_values": [1, 2]},
+                {"name": "status", "type": "text", "allowed_values": ["ACTIVE", "CANCELLED"]},
+            ],
+        }
+    ]
+}
+
+
+def test_messages_show_numbers_as_written_and_constructed_elements_as_values():
+    [error] = check("SELECT id FROM orders WHERE n = 3", NUMBERED).errors
+    assert error.message.startswith("3 is not an allowed value of orders.n.")
+    # ARRAY(VALUES ...) builds an array from rows: each row is one value, checked as such.
+    sql = "SELECT id FROM orders WHERE status = ANY(ARRAY(VALUES ('{v}')))"
+    assert check(sql.format(v="ACTIVE"), NUMBERED).errors == []
+    assert codes(check(sql.format(v="NOPE"), NUMBERED)) == {"value_not_allowed"}
+    # An element that is itself cast to an array is array text again (a 2-D array).
+    nested = check("SELECT id FROM orders WHERE status = ANY(ARRAY['{ACTIVE}'::text[]])", NUMBERED)
+    assert codes(nested) == {"value_unverifiable"}
+
+
+def test_array_looking_text_inside_a_constructor_is_array_text():
+    # With another element of type text[], PostgreSQL decodes '{ACTIVE,NOPE}' to two values.
+    sql = "SELECT id FROM orders WHERE status = ANY(ARRAY['{ACTIVE,NOPE}', 'ACTIVE'])"
+    assert codes(check(sql, NUMBERED)) == {"value_unverifiable"}
+    rows = "SELECT id FROM orders WHERE status = ANY(ARRAY(VALUES ('[1:1]={NOPE}')))"
+    assert codes(check(rows, NUMBERED)) == {"value_unverifiable"}

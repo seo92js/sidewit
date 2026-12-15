@@ -161,7 +161,8 @@ class ValueAnalysis:
         """Values of the elements of `node`, an array operand (of ANY/SOME/ALL or a cast to an
         array type). A constant there is array text ('{A,B}') that PostgreSQL decodes at run
         time; Sidewit does not decode it, so its elements are unknown. Only the elements of an
-        ARRAY[...] or ARRAY(SELECT ...) constructor, and array parameters, are traced."""
+        ARRAY[...], ARRAY(SELECT ...) or bare ARRAY(VALUES ...) constructor (see
+        `_constructed_element`), and array parameters, are traced."""
         return [
             replace(value, kind="unknown")
             if value.kind == "expression"
@@ -222,11 +223,23 @@ class ValueAnalysis:
 
 def _constructed_element(node: exp.Expression) -> bool:
     """Whether a constant is an element of an ARRAY[...] constructor or an output of an
-    ARRAY(SELECT ...) subquery (and so one value), not array text."""
+    ARRAY(SELECT ...) / bare ARRAY(VALUES ...) subquery (and so one value), not array text.
+    A cast to an array type on the way (`ARRAY['{A}'::text[]]`) makes it array text again,
+    and so does text that reads as an array (`'{A,B}'`, `'[1:2]={A,B}'`): when another element
+    is an array (`ARRAY['{A,B}', tags]`), PostgreSQL decodes the literal to match it."""
+    if isinstance(node, exp.Literal) and node.is_string and node.this.lstrip()[:1] in ("{", "["):
+        return False
     child, parent = node, node.parent
     while isinstance(parent, exp.Paren | exp.Cast | exp.Collate | exp.Alias | exp.Neg):
+        if isinstance(parent, exp.Cast) and parent.to.this == exp.DataType.Type.ARRAY:
+            return False
         child, parent = parent, parent.parent
-    if isinstance(parent, exp.Select) and child.arg_key == "expressions":
-        while isinstance(parent, exp.Select | exp.SetOperation | exp.Subquery):
-            parent = parent.parent
+    if isinstance(parent, exp.Tuple) and isinstance(parent.parent, exp.Values):
+        parent = parent.parent
+    elif isinstance(parent, exp.Select) and child.arg_key == "expressions":
+        pass
+    else:
+        return isinstance(parent, exp.Array)
+    while isinstance(parent, exp.Select | exp.Values | exp.SetOperation | exp.Subquery):
+        parent = parent.parent
     return isinstance(parent, exp.Array)
