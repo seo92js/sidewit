@@ -26,6 +26,7 @@ import { SchemaEditor } from "./context/SchemaEditor";
 import { RelationsEditor } from "./context/RelationsEditor";
 import { RulesEditor } from "./context/RulesEditor";
 import { UnsavedChangesGuard } from "@/components/app/UnsavedChangesGuard";
+import { DraftIssuesProvider, useDraftIssues } from "@/components/app/draftIssues";
 import { DdlImport } from "./context/DdlImport";
 
 interface Draft {
@@ -75,6 +76,10 @@ export function ContextEditor({ id }: { id: string }) {
   const [importHasInput, setImportHasInput] = useState(false);
   const [tab, setTab] = useState("schema");
   const [revalidation, setRevalidation] = useState<Revalidation | null>(null);
+  // Editor rows that the draft cannot hold (a repeated alias): unsaved, and they block saving.
+  const [draftIssues, reportDraftIssue] = useDraftIssues();
+  // Remounts the schema editor when edits are discarded, dropping such rows too.
+  const [editorEpoch, setEditorEpoch] = useState(0);
 
   // Derived per keystroke, so each piece is recomputed only when its input changes.
   const saved = useMemo(() => (context.data ? draftOf(context.data) : null), [context.data]);
@@ -91,10 +96,15 @@ export function ContextEditor({ id }: { id: string }) {
     [metricsText],
   );
   const definition = draft?.definition;
-  const valueErrors = useMemo(
+  const definitionErrors = useMemo(
     () => (definition ? contextValueErrors(definition) : []),
     [definition],
   );
+  const valueErrors = useMemo(
+    () => [...new Set([...definitionErrors, ...draftIssues])],
+    [definitionErrors, draftIssues],
+  );
+  const unsaved = dirty || draftIssues.length > 0;
 
   const contextError = splitQueryError(context);
   if (context.isLoading) return <Loading />;
@@ -140,311 +150,331 @@ export function ContextEditor({ id }: { id: string }) {
   const conflict = update.error instanceof ApiError && update.error.error === "version_conflict";
 
   return (
-    <div className="space-y-4">
-      <ErrorAlert error={contextError.notice} title="Could not refresh context" />
-      <UnsavedChangesGuard
-        dirty={!remove.isSuccess && (dirty || importHasInput)}
-        busy={update.isPending || remove.isPending}
-        allowNavigation={(path) => allowedNavigation.current === path}
-      />
-      <div className="flex flex-wrap items-end gap-3">
-        <div className="space-y-1">
-          <Label htmlFor="ctx-name" className="text-xs">
-            Name
-          </Label>
-          <Input
-            id="ctx-name"
-            className="w-56"
-            value={draft.name}
-            onChange={(e) => edit({ name: e.target.value })}
-          />
-        </div>
-        <div className="space-y-1">
-          <Label htmlFor="ctx-tz" className="text-xs">
-            Timezone
-          </Label>
-          <TimezoneInput
-            id="ctx-tz"
-            className="w-48"
-            value={draft.timezone}
-            onChange={(e) => edit({ timezone: e.target.value })}
-          />
-        </div>
-        <label className="flex max-w-72 items-start gap-2 pb-1 text-xs">
-          <Checkbox
-            id="ctx-generated-sql"
-            className="mt-0.5"
-            checked={draft.allow_generated_sql}
-            onCheckedChange={(v) => edit({ allow_generated_sql: v === true })}
-          />
-          <span>
-            <span className="font-medium">Allow model-written SQL</span>
-            <span className="block text-muted-foreground">
-              Saved Tools are tried first, then registered metrics. Off: no new model-written SQL;
-              at least one metric is required.
-            </span>
-          </span>
-        </label>
-      </div>
-      <label className="flex items-center gap-2 text-sm">
-        <Checkbox
-          checked={draft.definition.sql_extensions?.includes("postgis") ?? false}
-          onCheckedChange={(checked) =>
-            setDefinition({
-              ...draft.definition,
-              sql_extensions: checked === true ? ["postgis"] : [],
-            })
-          }
+    <DraftIssuesProvider value={reportDraftIssue}>
+      <div className="space-y-4">
+        <ErrorAlert error={contextError.notice} title="Could not refresh context" />
+        <UnsavedChangesGuard
+          dirty={!remove.isSuccess && (unsaved || importHasInput)}
+          busy={update.isPending || remove.isPending}
+          allowNavigation={(path) => allowedNavigation.current === path}
         />
-        Allow supported PostGIS functions (requires PostGIS in your database)
-      </label>
-      <div className="sticky top-12 z-10 flex flex-wrap items-center gap-3 border-b bg-background/95 py-3 backdrop-blur">
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge variant="outline" className="font-mono">
-            {current.dialect}
-          </Badge>
-          <Badge variant="secondary" className="font-mono">
-            v{current.version}
-          </Badge>
-          {!dirty && !importHasInput && (
-            <span role="status" className="text-xs text-muted-foreground">
-              Saved
-            </span>
-          )}
-          {dirty && <Badge className="bg-amber-500 text-white">Unsaved changes</Badge>}
-          {importHasInput && <Badge variant="outline">DDL not applied</Badge>}
-        </div>
-        <div className="ml-auto flex gap-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={(!dirty && !importHasInput) || update.isPending}
-            onClick={() => {
-              if (window.confirm("Discard all unsaved Context changes and DDL input?")) {
-                setEdits(null);
-                setRevalidation(null);
-                setImportEpoch((n) => n + 1);
-                setImportHasInput(false);
-              }
-            }}
-          >
-            <RotateCcw /> Discard
-          </Button>
-          <Button
-            size="sm"
-            disabled={
-              !dirty ||
-              !!metricsError ||
-              valueErrors.length > 0 ||
-              update.isPending ||
-              remoteChanged ||
-              draft.pendingForeignKeys.length > 0
-            }
-            onClick={save}
-          >
-            <Save /> {update.isPending ? "Saving…" : "Save changes"}
-          </Button>
-          <Button
-            variant="destructive"
-            size="sm"
-            disabled={remove.isPending || update.isPending}
-            onClick={() => {
-              if (confirm(`Delete context "${current.name}"? Its generation log is deleted too.`)) {
-                remove.mutate(id, {
-                  onSuccess: () => {
-                    allowedNavigation.current = "/contexts";
-                    navigate("/contexts");
-                  },
-                });
-              }
-            }}
-          >
-            <Trash2 /> Delete
-          </Button>
-        </div>
-      </div>
-
-      {draft.pendingForeignKeys.length > 0 && tab !== "schema" && (
-        <p role="status" className="text-sm">
-          {draft.pendingForeignKeys.length} pending relation(s) must be resolved before saving.
-          <Button size="sm" variant="link" onClick={() => setTab("schema")}>
-            Review in Schema
-          </Button>
-        </p>
-      )}
-      {remoteChanged && (
-        <Alert variant="destructive">
-          <AlertTitle>A newer Context version is available. Your edits have been kept.</AlertTitle>
-          <AlertDescription>
-            Saving this draft will report a version conflict. Copy your edits before reloading.
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                setEdits(null);
-                update.reset();
-              }}
-            >
-              Reload latest (discards your edits)
-            </Button>
-          </AlertDescription>
-        </Alert>
-      )}
-      {valueErrors.length > 0 && (
-        <Alert variant="destructive">
-          <AlertTitle>Fix input values before saving</AlertTitle>
-          <AlertDescription>
-            <ul>
-              {valueErrors.map((error) => (
-                <li key={error}>{error}</li>
-              ))}
-            </ul>
-          </AlertDescription>
-        </Alert>
-      )}
-      <ErrorAlert
-        error={update.error}
-        resource="Context"
-        title={conflict ? "Version conflict" : "Could not save context"}
-        action={
-          conflict && (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={async () => {
-                update.reset();
-                setEdits(null);
-                await context.refetch();
-              }}
-            >
-              Reload latest (discards your edits)
-            </Button>
-          )
-        }
-      />
-      <ErrorAlert error={remove.error} resource="Context" title="Could not delete context" />
-      {revalidation && <RevalidationNotice revalidation={revalidation} />}
-
-      <Tabs value={tab} onValueChange={setTab}>
-        <TabsList>
-          <TabsTrigger value="schema">Schema ({draft.definition.resources.length})</TabsTrigger>
-          <TabsTrigger value="relations">
-            Relations ({draft.definition.relations.length})
-          </TabsTrigger>
-          <TabsTrigger value="rules">Business rules ({draft.definition.rules.length})</TabsTrigger>
-          <TabsTrigger value="metrics">Metrics ({metrics.length})</TabsTrigger>
-        </TabsList>
-        <TabsContent value="schema" forceMount hidden={tab !== "schema"} className="space-y-4 pt-3">
-          <div className="flex items-center justify-between gap-3">
-            <p className="text-sm text-muted-foreground">
-              {draft.definition.resources.length}{" "}
-              {draft.definition.resources.length === 1 ? "table" : "tables"} · add more, then save
-              when you are done.
-            </p>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => setImportOpen((open) => !open)}
-              aria-expanded={importOpen}
-              aria-controls="ddl-import-panel"
-            >
-              <FileInput /> Import DDL
-            </Button>
-          </div>
-          <div id="ddl-import-panel" hidden={!importOpen}>
-            <DdlImport
-              key={importEpoch}
-              dirty={dirty}
-              contextId={id}
-              contextVersion={current.version}
-              draftVersion={draft.version}
-              definition={{ ...draft.definition, metrics }}
-              pendingForeignKeys={draft.pendingForeignKeys}
-              blocked={!!metricsError || valueErrors.length > 0 || update.isPending}
-              onInputChange={setImportHasInput}
-              onClose={() => setImportOpen(false)}
-              onApply={({ definition, context_version, pending_foreign_keys }) => {
-                if (context_version !== current.version || context_version !== draft.version)
-                  return;
-                edit({
-                  definition: { ...definition, metrics: undefined },
-                  pendingForeignKeys: pending_foreign_keys ?? [],
-                });
-                setRevalidation(null);
-              }}
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="space-y-1">
+            <Label htmlFor="ctx-name" className="text-xs">
+              Name
+            </Label>
+            <Input
+              id="ctx-name"
+              className="w-56"
+              value={draft.name}
+              onChange={(e) => edit({ name: e.target.value })}
             />
           </div>
-          {draft.pendingForeignKeys.length > 0 && (
-            <Alert>
-              <AlertTitle>Resolve pending relations before saving</AlertTitle>
-              <AlertDescription>
-                <p>
-                  Import the referenced tables to connect these relations, or explicitly exclude
-                  each one.
-                </p>
-                <ul className="mt-2 space-y-2">
-                  {draft.pendingForeignKeys.map((fk, index) => (
-                    <li key={index} className="flex flex-wrap items-center justify-between gap-2">
-                      <span>
-                        {fk.table}.{fk.column} → {fk.ref_table}.{fk.ref_column ?? "(primary key)"}
-                      </span>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          edit({
-                            pendingForeignKeys: draft.pendingForeignKeys.filter(
-                              (_, i) => i !== index,
-                            ),
-                          })
-                        }
-                      >
-                        Exclude relation
-                      </Button>
-                    </li>
-                  ))}
-                </ul>
-              </AlertDescription>
-            </Alert>
-          )}
-          <SchemaEditor definition={draft.definition} onChange={setDefinition} />
-        </TabsContent>
-        <TabsContent value="relations" className="pt-3">
-          <RelationsEditor definition={draft.definition} onChange={setDefinition} />
-        </TabsContent>
-        <TabsContent value="rules" className="pt-3">
-          <RulesEditor definition={draft.definition} onChange={setDefinition} />
-        </TabsContent>
-        <TabsContent value="metrics" className="space-y-3 pt-3">
-          <p className="text-sm text-muted-foreground">
-            Register reviewed aggregate contracts. When no saved Tool matches, Generate prioritizes
-            registered metrics: the model chooses a contract and the server builds the SQL. If no
-            metric fits, model-written SQL is available only when allowed by this Context and the
-            request. Fixed filters, aggregation and date fields stay under your control.
-            Business-rule prose is not automatically enforced.
-          </p>
-          <Label htmlFor="metric-contracts">Metric contracts (JSON array)</Label>
-          <Textarea
-            id="metric-contracts"
-            className="font-mono text-xs"
-            rows={18}
-            value={draft.metricsText}
-            onChange={(e) => edit({ metricsText: e.target.value })}
+          <div className="space-y-1">
+            <Label htmlFor="ctx-tz" className="text-xs">
+              Timezone
+            </Label>
+            <TimezoneInput
+              id="ctx-tz"
+              className="w-48"
+              value={draft.timezone}
+              onChange={(e) => edit({ timezone: e.target.value })}
+            />
+          </div>
+          <label className="flex max-w-72 items-start gap-2 pb-1 text-xs">
+            <Checkbox
+              id="ctx-generated-sql"
+              className="mt-0.5"
+              checked={draft.allow_generated_sql}
+              onCheckedChange={(v) => edit({ allow_generated_sql: v === true })}
+            />
+            <span>
+              <span className="font-medium">Allow model-written SQL</span>
+              <span className="block text-muted-foreground">
+                Saved Tools are tried first, then registered metrics. Off: no new model-written SQL;
+                at least one metric is required.
+              </span>
+            </span>
+          </label>
+        </div>
+        <label className="flex items-center gap-2 text-sm">
+          <Checkbox
+            checked={draft.definition.sql_extensions?.includes("postgis") ?? false}
+            onCheckedChange={(checked) =>
+              setDefinition({
+                ...draft.definition,
+                sql_extensions: checked === true ? ["postgis"] : [],
+              })
+            }
           />
-          {metricsError && (
-            <p role="alert" className="text-sm text-destructive">
-              {metricsError}
-            </p>
-          )}
-          <p className="text-xs text-muted-foreground">
-            Example:{" "}
-            {`[{"id":"order_count","description":"All orders, including rows with a null id","resource":"orders","aggregate":{"kind":"row_count"},"time_fields":["orders.paid_at"],"default_time_field":"orders.paid_at"}]`}{" "}
-            · See docs/METRIC_CONTRACTS.md for joins, fixed filters and inputs. The server checks
-            each contract on save. Removing or changing a contract revalidates its saved Tools.
+          Allow supported PostGIS functions (requires PostGIS in your database)
+        </label>
+        <div className="sticky top-12 z-10 flex flex-wrap items-center gap-3 border-b bg-background/95 py-3 backdrop-blur">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="outline" className="font-mono">
+              {current.dialect}
+            </Badge>
+            <Badge variant="secondary" className="font-mono">
+              v{current.version}
+            </Badge>
+            {!unsaved && !importHasInput && (
+              <span role="status" className="text-xs text-muted-foreground">
+                Saved
+              </span>
+            )}
+            {unsaved && <Badge className="bg-amber-500 text-white">Unsaved changes</Badge>}
+            {importHasInput && <Badge variant="outline">DDL not applied</Badge>}
+          </div>
+          <div className="ml-auto flex gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={(!unsaved && !importHasInput) || update.isPending}
+              onClick={() => {
+                if (window.confirm("Discard all unsaved Context changes and DDL input?")) {
+                  setEdits(null);
+                  setEditorEpoch((n) => n + 1);
+                  setRevalidation(null);
+                  setImportEpoch((n) => n + 1);
+                  setImportHasInput(false);
+                }
+              }}
+            >
+              <RotateCcw /> Discard
+            </Button>
+            <Button
+              size="sm"
+              disabled={
+                !dirty ||
+                !!metricsError ||
+                valueErrors.length > 0 ||
+                update.isPending ||
+                remoteChanged ||
+                draft.pendingForeignKeys.length > 0
+              }
+              onClick={save}
+            >
+              <Save /> {update.isPending ? "Saving…" : "Save changes"}
+            </Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              disabled={remove.isPending || update.isPending}
+              onClick={() => {
+                if (
+                  confirm(`Delete context "${current.name}"? Its generation log is deleted too.`)
+                ) {
+                  remove.mutate(id, {
+                    onSuccess: () => {
+                      allowedNavigation.current = "/contexts";
+                      navigate("/contexts");
+                    },
+                  });
+                }
+              }}
+            >
+              <Trash2 /> Delete
+            </Button>
+          </div>
+        </div>
+
+        {draft.pendingForeignKeys.length > 0 && tab !== "schema" && (
+          <p role="status" className="text-sm">
+            {draft.pendingForeignKeys.length} pending relation(s) must be resolved before saving.
+            <Button size="sm" variant="link" onClick={() => setTab("schema")}>
+              Review in Schema
+            </Button>
           </p>
-        </TabsContent>
-      </Tabs>
-    </div>
+        )}
+        {remoteChanged && (
+          <Alert variant="destructive">
+            <AlertTitle>
+              A newer Context version is available. Your edits have been kept.
+            </AlertTitle>
+            <AlertDescription>
+              Saving this draft will report a version conflict. Copy your edits before reloading.
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setEdits(null);
+                  setEditorEpoch((n) => n + 1);
+                  update.reset();
+                }}
+              >
+                Reload latest (discards your edits)
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
+        {valueErrors.length > 0 && (
+          <Alert variant="destructive">
+            <AlertTitle>Fix input values before saving</AlertTitle>
+            <AlertDescription>
+              <ul>
+                {valueErrors.map((error) => (
+                  <li key={error}>{error}</li>
+                ))}
+              </ul>
+            </AlertDescription>
+          </Alert>
+        )}
+        <ErrorAlert
+          error={update.error}
+          resource="Context"
+          title={conflict ? "Version conflict" : "Could not save context"}
+          action={
+            conflict && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={async () => {
+                  update.reset();
+                  setEdits(null);
+                  setEditorEpoch((n) => n + 1);
+                  await context.refetch();
+                }}
+              >
+                Reload latest (discards your edits)
+              </Button>
+            )
+          }
+        />
+        <ErrorAlert error={remove.error} resource="Context" title="Could not delete context" />
+        {revalidation && <RevalidationNotice revalidation={revalidation} />}
+
+        <Tabs value={tab} onValueChange={setTab}>
+          <TabsList>
+            <TabsTrigger value="schema">Schema ({draft.definition.resources.length})</TabsTrigger>
+            <TabsTrigger value="relations">
+              Relations ({draft.definition.relations.length})
+            </TabsTrigger>
+            <TabsTrigger value="rules">
+              Business rules ({draft.definition.rules.length})
+            </TabsTrigger>
+            <TabsTrigger value="metrics">Metrics ({metrics.length})</TabsTrigger>
+          </TabsList>
+          <TabsContent
+            value="schema"
+            forceMount
+            hidden={tab !== "schema"}
+            className="space-y-4 pt-3"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <p className="text-sm text-muted-foreground">
+                {draft.definition.resources.length}{" "}
+                {draft.definition.resources.length === 1 ? "table" : "tables"} · add more, then save
+                when you are done.
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setImportOpen((open) => !open)}
+                aria-expanded={importOpen}
+                aria-controls="ddl-import-panel"
+              >
+                <FileInput /> Import DDL
+              </Button>
+            </div>
+            <div id="ddl-import-panel" hidden={!importOpen}>
+              <DdlImport
+                key={importEpoch}
+                dirty={dirty}
+                contextId={id}
+                contextVersion={current.version}
+                draftVersion={draft.version}
+                definition={{ ...draft.definition, metrics }}
+                pendingForeignKeys={draft.pendingForeignKeys}
+                blocked={!!metricsError || valueErrors.length > 0 || update.isPending}
+                onInputChange={setImportHasInput}
+                onClose={() => setImportOpen(false)}
+                onApply={({ definition, context_version, pending_foreign_keys }) => {
+                  if (context_version !== current.version || context_version !== draft.version)
+                    return;
+                  edit({
+                    definition: { ...definition, metrics: undefined },
+                    pendingForeignKeys: pending_foreign_keys ?? [],
+                  });
+                  setRevalidation(null);
+                }}
+              />
+            </div>
+            {draft.pendingForeignKeys.length > 0 && (
+              <Alert>
+                <AlertTitle>Resolve pending relations before saving</AlertTitle>
+                <AlertDescription>
+                  <p>
+                    Import the referenced tables to connect these relations, or explicitly exclude
+                    each one.
+                  </p>
+                  <ul className="mt-2 space-y-2">
+                    {draft.pendingForeignKeys.map((fk, index) => (
+                      <li key={index} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          {fk.table}.{fk.column} → {fk.ref_table}.{fk.ref_column ?? "(primary key)"}
+                        </span>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() =>
+                            edit({
+                              pendingForeignKeys: draft.pendingForeignKeys.filter(
+                                (_, i) => i !== index,
+                              ),
+                            })
+                          }
+                        >
+                          Exclude relation
+                        </Button>
+                      </li>
+                    ))}
+                  </ul>
+                </AlertDescription>
+              </Alert>
+            )}
+            <SchemaEditor
+              key={editorEpoch}
+              definition={draft.definition}
+              onChange={setDefinition}
+            />
+          </TabsContent>
+          <TabsContent value="relations" className="pt-3">
+            <RelationsEditor definition={draft.definition} onChange={setDefinition} />
+          </TabsContent>
+          <TabsContent value="rules" className="pt-3">
+            <RulesEditor definition={draft.definition} onChange={setDefinition} />
+          </TabsContent>
+          <TabsContent value="metrics" className="space-y-3 pt-3">
+            <p className="text-sm text-muted-foreground">
+              Register reviewed aggregate contracts. When no saved Tool matches, Generate
+              prioritizes registered metrics: the model chooses a contract and the server builds the
+              SQL. If no metric fits, model-written SQL is available only when allowed by this
+              Context and the request. Fixed filters, aggregation and date fields stay under your
+              control. Business-rule prose is not automatically enforced.
+            </p>
+            <Label htmlFor="metric-contracts">Metric contracts (JSON array)</Label>
+            <Textarea
+              id="metric-contracts"
+              className="font-mono text-xs"
+              rows={18}
+              value={draft.metricsText}
+              onChange={(e) => edit({ metricsText: e.target.value })}
+            />
+            {metricsError && (
+              <p role="alert" className="text-sm text-destructive">
+                {metricsError}
+              </p>
+            )}
+            <p className="text-xs text-muted-foreground">
+              Example:{" "}
+              {`[{"id":"order_count","description":"All orders, including rows with a null id","resource":"orders","aggregate":{"kind":"row_count"},"time_fields":["orders.paid_at"],"default_time_field":"orders.paid_at"}]`}{" "}
+              · See docs/METRIC_CONTRACTS.md for joins, fixed filters and inputs. The server checks
+              each contract on save. Removing or changing a contract revalidates its saved Tools.
+            </p>
+          </TabsContent>
+        </Tabs>
+      </div>
+    </DraftIssuesProvider>
   );
 }
 

@@ -34,6 +34,11 @@ export interface RequestOptions {
   answerStatuses?: readonly number[];
   /** Rejects a body of the wrong shape as `invalid_response`. */
   isValid?: (data: unknown) => boolean;
+  /**
+   * Accepts numbers the browser rounds instead of failing with `numeric_precision_loss`.
+   * Only for read-only summaries whose numbers are never shown, edited or sent back.
+   */
+  inexactNumbers?: boolean;
 }
 
 export async function request<T>(
@@ -72,7 +77,7 @@ async function send<T>(
   method: string,
   url: string,
   body?: unknown,
-  { answerStatuses = [], isValid }: RequestOptions = {},
+  { answerStatuses = [], isValid, inexactNumbers = false }: RequestOptions = {},
 ): Promise<T> {
   const headers: Record<string, string> = { "X-Sidewit-Web": "1" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -106,7 +111,7 @@ async function send<T>(
   if (res.status === 204) return undefined as T;
   let data: unknown;
   try {
-    data = text ? parseExactJson(text) : undefined;
+    data = text ? (inexactNumbers ? JSON.parse(text) : parseExactJson(text)) : undefined;
   } catch (error) {
     if (error instanceof JsonPrecisionError) {
       throw new ApiError(res.status, {

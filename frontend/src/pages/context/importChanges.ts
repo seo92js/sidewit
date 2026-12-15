@@ -8,6 +8,8 @@ function fieldValue(field: ContextField) {
     primary_key: field.primary_key ?? false,
     nullable: field.nullable ?? true,
     allowed_values: field.allowed_values ?? [],
+    known_values: field.known_values ?? [],
+    value_aliases: field.value_aliases ?? {},
   };
 }
 
@@ -43,6 +45,21 @@ export function importChanges(before: ContextDefinition, after: ContextDefinitio
           changes.push(
             `allowed values: ${JSON.stringify(previous.allowed_values ?? [])} → ${JSON.stringify(field.allowed_values ?? [])}`,
           );
+        const known = [previous.known_values ?? [], field.known_values ?? []];
+        if (JSON.stringify(known[0]) !== JSON.stringify(known[1]))
+          changes.push(
+            known[1].length
+              ? `known values: ${JSON.stringify(known[0])} → ${JSON.stringify(known[1])}`
+              : `remove ${known[0].length} known value(s)`,
+          );
+        const aliases = [previous.value_aliases ?? {}, field.value_aliases ?? {}];
+        if (JSON.stringify(aliases[0]) !== JSON.stringify(aliases[1])) {
+          const kept = Object.keys(aliases[1]).length;
+          const before = Object.keys(aliases[0]).length;
+          changes.push(
+            kept ? `value aliases: ${before} → ${kept}` : `remove ${before} value alias(es)`,
+          );
+        }
         if ((previous.description ?? "") !== (field.description ?? ""))
           changes.push("description changed");
         if (previous.name !== field.name) changes.push(`name: ${previous.name} → ${field.name}`);

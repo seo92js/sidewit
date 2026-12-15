@@ -266,3 +266,102 @@ def test_warning_codes_preserve_legacy_messages():
         "resource_preserved",
         "pending_foreign_key",
     }
+
+
+PG_DUMP = """
+CREATE TABLE public.customers (id bigint NOT NULL, region text);
+CREATE TABLE public.orders (id bigint NOT NULL, customer_id bigint, code text);
+ALTER TABLE ONLY public.customers ALTER COLUMN id SET DEFAULT nextval('s'::regclass);
+ALTER TABLE ONLY public.customers ADD CONSTRAINT customers_pkey PRIMARY KEY (id);
+ALTER TABLE ONLY public.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id);
+ALTER TABLE ONLY public.orders
+    ADD CONSTRAINT orders_customer_fk FOREIGN KEY (customer_id) REFERENCES public.customers(id);
+"""
+
+
+def test_pg_dump_primary_keys_from_alter_table_are_imported():
+    result = run(PG_DUMP)
+    assert field(result.definition, "customers.id").primary_key
+    assert field(result.definition, "orders.id").primary_key
+    assert not field(result.definition, "orders.code").primary_key
+    assert [(r.from_, r.to) for r in result.definition.relations] == [
+        ("orders.customer_id", "customers.id")
+    ]
+    alters = [w.message for w in result.warning_details if w.code == "unsupported_alter"]
+    assert alters == [
+        "Ignored ALTER TABLE on 'customers': only FOREIGN KEY and PRIMARY KEY are imported."
+    ]
+
+
+def test_a_foreign_key_to_a_primary_key_added_later_resolves():
+    ddl = """
+    CREATE TABLE a (id bigint);
+    CREATE TABLE b (a_id bigint REFERENCES a);
+    ALTER TABLE a ADD PRIMARY KEY (id);
+    """
+    result = run(ddl)
+    assert [(r.from_, r.to) for r in result.definition.relations] == [("b.a_id", "a.id")]
+    assert result.pending_foreign_keys == []
+
+
+def test_alter_table_primary_keys_on_unknown_tables_or_columns_are_reported():
+    result = run(
+        "CREATE TABLE a (id bigint); ALTER TABLE a ADD PRIMARY KEY (nope);"
+        "ALTER TABLE z ADD PRIMARY KEY (id);"
+    )
+    messages = [w.message for w in result.warning_details if w.code == "unsupported_alter"]
+    assert messages == [
+        "Ignored PRIMARY KEY column 'a.nope': no such column.",
+        "Ignored PRIMARY KEY on 'z': the table is not in the DDL or the Context.",
+    ]
+
+
+def test_other_changes_mixed_into_an_alter_table_are_reported():
+    ddl = (
+        "CREATE TABLE a (id bigint PRIMARY KEY); CREATE TABLE b (id bigint, a_id bigint);"
+        "ALTER TABLE b ADD COLUMN extra int, ADD CONSTRAINT f FOREIGN KEY (a_id) REFERENCES a(id);"
+    )
+    result = run(ddl)
+    assert [w.message for w in result.warning_details if w.code == "unsupported_alter"] == [
+        "Ignored 1 of 2 changes in ALTER TABLE on 'b': only FOREIGN KEY and PRIMARY KEY are "
+        "imported."
+    ]
+
+
+def test_merge_keeps_hand_set_primary_keys_when_the_ddl_declares_none():
+    existing = run("CREATE TABLE v (id bigint, name text);").definition
+    field(existing, "v.id").primary_key = True
+    field(existing, "v.id").nullable = False
+    merged = run("CREATE TABLE v (id bigint, name text NOT NULL);", existing).definition
+    assert field(merged, "v.id").primary_key and not field(merged, "v.id").nullable
+    assert not field(merged, "v.name").nullable
+    # A DDL that declares a key replaces the hand-set one.
+    redeclared = run("CREATE TABLE v (id bigint, name text PRIMARY KEY);", existing).definition
+    assert not field(redeclared, "v.id").primary_key
+    assert field(redeclared, "v.name").primary_key
+
+
+def test_post_data_sections_add_keys_and_relations_to_existing_tables():
+    # pg_dump --section=pre-data, then --section=post-data in a second import.
+    existing = run("CREATE TABLE a (id bigint, code text); CREATE TABLE b (a_id bigint);")
+    before = existing.definition.model_dump()
+    result = run(
+        "ALTER TABLE ONLY public.a ADD CONSTRAINT a_pkey PRIMARY KEY (id);"
+        "ALTER TABLE ONLY public.b ADD CONSTRAINT b_a_fk FOREIGN KEY (a_id) REFERENCES public.a;",
+        existing.definition,
+    )
+    assert field(result.definition, "a.id").primary_key
+    assert not field(result.definition, "a.id").nullable
+    assert not field(result.definition, "a.code").primary_key
+    assert [(r.from_, r.to) for r in result.definition.relations] == [("b.a_id", "a.id")]
+    assert existing.definition.model_dump() == before  # the base definition is not modified
+    replaced = run("ALTER TABLE a ADD PRIMARY KEY (id);", existing.definition, mode="replace")
+    assert [w.code for w in replaced.warning_details] == ["unsupported_alter"]
+
+
+def test_a_declared_key_replaces_hand_set_keys_on_fields_the_ddl_omits():
+    existing = run("CREATE TABLE v (legacy bigint, id bigint);").definition
+    field(existing, "v.legacy").primary_key = True
+    merged = run("CREATE TABLE v (id bigint PRIMARY KEY);", existing).definition
+    assert field(merged, "v.id").primary_key
+    assert not field(merged, "v.legacy").primary_key

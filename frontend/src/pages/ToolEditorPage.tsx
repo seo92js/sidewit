@@ -36,7 +36,15 @@ import { SavedToolStatus } from "./tool/SavedToolStatus";
 import { UnsavedChangesGuard } from "@/components/app/UnsavedChangesGuard";
 import { InvokePanel } from "./tool/InvokePanel";
 import { InputsTable } from "./tool/InputsTable";
-import { newRow, type ParamRow, rowsFromSchema, schemaFromRows } from "./tool/paramRows";
+import {
+  canonicalSchema,
+  duplicateNames,
+  newRow,
+  type ParamRow,
+  rowsFromSchema,
+  schemaFromRows,
+  unusedInputName,
+} from "./tool/paramRows";
 
 const NAME_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
 
@@ -235,22 +243,26 @@ function ToolForm({
   const declared = form.rows.map((r) => r.name);
   const missing = used.filter((p) => !declared.includes(p));
   const nameValid = NAME_PATTERN.test(form.name);
+  const duplicates = duplicateNames(form.rows);
+  // Reordering optional inputs changes nothing the server keeps.
   const dirty =
     !saved ||
+    duplicates.length > 0 ||
     JSON.stringify({
       name: form.name,
       description: form.description.trim(),
-      inputSchema,
+      inputSchema: canonicalSchema(inputSchema),
       statement: form.statement,
     }) !==
       JSON.stringify({
         name: saved.name,
         description: saved.description,
-        inputSchema: schemaFromRows(rowsFromSchema(saved.input_schema)),
+        inputSchema: canonicalSchema(saved.input_schema),
         statement: saved.operation.statement,
       });
   const canSave =
     nameValid &&
+    duplicates.length === 0 &&
     !!form.description.trim() &&
     !!form.contextId &&
     (!saved || saved.version === baseVersion) &&
@@ -480,6 +492,12 @@ function ToolForm({
               onMove={moveRow}
               onRemove={(index) => set({ rows: form.rows.filter((_, i) => i !== index) })}
             />
+            {duplicates.length > 0 && (
+              <p role="alert" className="mt-1 text-xs text-destructive">
+                Input names must be unique: {duplicates.join(", ")}. Rename or remove the repeated
+                row before saving.
+              </p>
+            )}
             <Button
               variant="ghost"
               size="xs"
@@ -487,7 +505,7 @@ function ToolForm({
               disabled={bound}
               onClick={() =>
                 set({
-                  rows: [...form.rows, newRow(`input_${form.rows.length + 1}`)],
+                  rows: [...form.rows, newRow(unusedInputName(form.rows))],
                 })
               }
             >
