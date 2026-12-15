@@ -90,7 +90,9 @@ async def _run(args, suite, headers) -> SuiteReport:
             raise EvalSetupError(
                 "Execution evaluation requires the backend dev dependencies."
             ) from e
-        async with PostgresExecutionEvaluator(args.execution_url) as execution:
+        async with PostgresExecutionEvaluator(
+            args.execution_url, suite.context.timezone
+        ) as execution:
             return await run_suite(client, suite, args.cases, execution, repeat=repeat)
 
 

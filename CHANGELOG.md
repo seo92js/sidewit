@@ -107,6 +107,21 @@ below are relative to earlier release-candidate builds from source.
   written unquoted (`value: 2026-09-01`) is now compared as the string it is, so such
   expectations can match; `reference_time` must be ISO 8601.
 
+- The evaluator no longer scores some wrong answers as PASS. The execution-workshops fixture
+  moves some timestamps next to midnight in Seoul and adds rows at the month boundary, so a
+  month bounded in UTC or with an inclusive end returns other rows, plus a workshop whose
+  bookings are all unpaid. The execution oracle runs SQL with both the suite Context's
+  timezone and UTC as the session `TimeZone` and requires the same rows from each, so SQL
+  that is right only in one session (a `date` bound on a timestamp column) fails; a reference
+  that differs is a setup error, as is a timezone PostgreSQL does not know. Structural scoring
+  no longer counts a filter in a LEFT JOIN's `ON` clause, or inside a LEFT-joined subquery,
+  unless the query reads that side; no longer lets `NOT IN (a, b)`, `<> a AND <> b`,
+  `<> ALL(:xs)` or `= b` satisfy "exclude a", or `IN (a, b)`/`IN (a, :p)` satisfy "= a";
+  compares two strings as strings (`'007'` is not `'7'`) while `forbidden_literals` still
+  catches quoted numbers; and parameter expectations can name the parameter (saved Tool
+  period bounds can no longer be swapped). Result rows no longer treat `true` as `1`.
+  Execution results recorded before this change were measured on the earlier fixture.
+
 - The validator closes query shapes that slipped past its checks, and now rejects SQL that
   PostgreSQL rejects (each verified against PostgreSQL 16; revalidate saved Tools):
   - Casts to catalog-lookup types (`'pg_authid'::regclass`, `regrole`, `regproc` and the other
