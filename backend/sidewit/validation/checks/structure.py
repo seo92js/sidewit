@@ -330,7 +330,11 @@ def _leading_names(ast: exp.Expression) -> Iterator[exp.Identifier]:
     """The first identifier of each column, table and FROM-alias name. Names after a dot and
     output labels may be keywords."""
     for node in ast.find_all(exp.Column, exp.Table, exp.TableAlias):
-        first = node.parts[0] if isinstance(node, exp.Column | exp.Table) else node.this
+        if isinstance(node, exp.Column | exp.Table):
+            # `ROWS FROM (...)` parses as a Table with no name parts.
+            first = node.parts[0] if node.parts else None
+        else:
+            first = node.this
         if isinstance(first, exp.Identifier):
             yield first
 

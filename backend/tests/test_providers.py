@@ -7,7 +7,9 @@ from types import SimpleNamespace
 import httpx
 import openai
 import pytest
+from google import genai
 from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 
 from sidewit.config import Settings
 from sidewit.generation.dto import LLMGenerationOutput
@@ -329,6 +331,57 @@ async def test_compatible_server_errors_mask_the_key_it_echoes():
     assert "bad token" in str(error.value)
     assert "real-secret-key" not in str(error.value)
     assert str(error.value).startswith("OpenAI-compatible server request failed")
+
+
+@pytest.mark.parametrize(
+    ("body", "content_type"),
+    [
+        ("<html>proxy login</html>", "text/html"),
+        ("<html>proxy login</html>", "application/json"),
+        ('{"id": "cmpl-1", "choi', "application/json"),
+        ('{"hello": 1}', "application/json"),
+        (
+            '{"id": "c", "object": "chat.completion", "created": 0, "model": "m", "choices": null}',
+            "application/json",
+        ),
+    ],
+)
+async def test_malformed_success_bodies_become_llm_errors(body, content_type):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body.encode(), headers={"content-type": content_type})
+
+    provider = OpenAIProvider(
+        "local-model",
+        None,
+        base_url="http://vllm.internal:8000/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(LLMError, match="OpenAI-compatible server returned a malformed response"):
+        await provider.generate_structured("system", MESSAGES, LLMGenerationOutput)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<html>proxy login</html>",
+        '{"candidates": [{"content": {"parts": [{"text": "x"}]}}',
+        '{"candidates": [{"content": {"parts": "x"}}]}',
+    ],
+)
+async def test_gemini_malformed_success_bodies_become_llm_errors(body):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body.encode(), headers={"content-type": "text/html"})
+
+    provider = GeminiProvider("gemini-test", "fixture-key")
+    provider.client = genai.Client(
+        api_key="fixture-key",
+        http_options=genai_types.HttpOptions(
+            retry_options=genai_types.HttpRetryOptions(attempts=1),
+            httpx_async_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        ),
+    )
+    with pytest.raises(LLMError, match="Gemini returned a malformed response"):
+        await provider.generate_structured("s", MESSAGES, LLMGenerationOutput)
 
 
 def test_official_api_ignores_an_openai_base_url_environment_variable(monkeypatch):

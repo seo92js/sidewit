@@ -12,6 +12,7 @@ contract, null guards, arrays, placeholder safety) and `relative_time`. `_Valida
 combines them over the state declared in `checks/base.py`.
 """
 
+import logging
 from dataclasses import replace
 from typing import Any
 
@@ -58,6 +59,9 @@ from sidewit.validation.sql_analysis import (
     SqlAnalysisError,
 )
 from sidewit.validation.sql_values import ValueAnalysis
+
+log = logging.getLogger(__name__)
+UNEXPECTED_MESSAGE = "Sidewit could not analyze this SQL. Rewrite it with simpler constructs."
 
 __all__ = [
     "CONTRACT_POLICY",
@@ -124,15 +128,24 @@ def analyze_sql_operation(
         )
     except (RecursionError, SqlComplexityError):
         # Includes type parsing and lineage analysis, not just the initial SQL parse.
-        return OperationAnalysis(
-            ValidationResult(
-                valid=False,
-                errors=[Issue(code="sql_analysis_error", message=COMPLEXITY_MESSAGE)],
-                warnings=[],
-                checks=["syntax"],
-            ),
-            {},
-        )
+        return _analysis_failed(COMPLEXITY_MESSAGE)
+    except Exception:
+        # Fail closed: SQL the checks cannot handle is invalid, never a crash. Every caller
+        # (save, invoke, /validate and Generate's repair loop) then sees an ordinary issue.
+        log.error("SQL validation failed unexpectedly", exc_info=True)
+        return _analysis_failed(UNEXPECTED_MESSAGE)
+
+
+def _analysis_failed(message: str) -> OperationAnalysis:
+    return OperationAnalysis(
+        ValidationResult(
+            valid=False,
+            errors=[Issue(code="sql_analysis_error", message=message)],
+            warnings=[],
+            checks=["syntax"],
+        ),
+        {},
+    )
 
 
 def allowed_values_by_parameter(
