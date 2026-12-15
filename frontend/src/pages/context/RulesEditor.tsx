@@ -1,4 +1,4 @@
-import { fieldInputType, scalarValueError } from "@/lib/scalars";
+import { fieldInputType, findField, scalarValueError } from "@/lib/scalars";
 import { ScalarInput } from "@/components/app/ScalarInput";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
 import type { ContextDefinition, Comparison, FixedCondition } from "@/api/types";
@@ -131,7 +131,11 @@ function RuleConditionEditor({
       </Button>
     );
   }
-  const target = fields.find((f) => f.ref === condition.field)?.field;
+  // Refs are case-insensitive, as on the server. A ref to no field is shown as stored rather
+  // than as whichever field happens to be listed first.
+  const resolved = findField(definition, condition.field);
+  const target = resolved?.field;
+  const selected = resolved?.ref ?? condition.field;
   const inputType = fieldInputType(target?.type ?? "text");
   const valueError = scalarValueError(condition.value, inputType);
   const allowed = target?.allowed_values ?? [];
@@ -142,9 +146,14 @@ function RuleConditionEditor({
       <NativeSelect
         className="h-7 font-mono"
         aria-label="Constant field"
-        value={condition.field}
+        value={selected}
         onChange={(e) => onChange({ ...condition, field: e.target.value, value: "" })}
       >
+        {!resolved && (
+          <option value={condition.field} disabled>
+            {condition.field} (not in schema)
+          </option>
+        )}
         {fields.map((f) => (
           <option key={f.ref} value={f.ref}>
             {f.ref}

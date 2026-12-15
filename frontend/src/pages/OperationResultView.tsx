@@ -36,7 +36,10 @@ export function OperationResultView({
               {index + 1}.{" "}
               {step.source === "tool" ? (
                 <>
-                  <Link className="underline" to={`/tools/${step.selected_tool.id}`}>
+                  <Link
+                    className="underline"
+                    to={`/tools/${encodeURIComponent(step.selected_tool.id)}`}
+                  >
                     {step.selected_tool.name}
                   </Link>{" "}
                   · v{step.selected_tool.version}
@@ -76,7 +79,7 @@ export function OperationResultView({
             {step.source !== "tool" && (
               <Link
                 className="inline-block rounded-md border px-3 py-2 text-sm underline"
-                to={`/tools/new?generation=${result.generation_id}&step=${step.id}`}
+                to={`/tools/new?${new URLSearchParams({ generation: result.generation_id, step: step.id })}`}
               >
                 {inputsChanged
                   ? "Create draft from previous result"

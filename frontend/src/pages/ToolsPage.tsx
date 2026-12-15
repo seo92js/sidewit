@@ -82,7 +82,7 @@ function ToolRow({ tool, contextName }: { tool: Tool; contextName: string }) {
       <TableCell>
         <Link
           className="font-mono text-sm underline-offset-2 hover:underline"
-          to={`/tools/${tool.id}`}
+          to={`/tools/${encodeURIComponent(tool.id)}`}
         >
           {tool.name}
         </Link>

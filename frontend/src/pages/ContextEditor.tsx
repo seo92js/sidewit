@@ -12,7 +12,13 @@ import type {
   PendingForeignKey,
   Revalidation,
 } from "@/api/types";
-import { ErrorAlert, IssueList, Loading, splitQueryError } from "@/components/app/common";
+import {
+  ErrorAlert,
+  IssueList,
+  isNotFound,
+  Loading,
+  splitQueryError,
+} from "@/components/app/common";
 import { TimezoneInput } from "@/components/app/TimezoneInput";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -109,7 +115,12 @@ export function ContextEditor({ id }: { id: string }) {
   const contextError = splitQueryError(context);
   if (context.isLoading) return <Loading />;
   if (contextError.blocking)
-    return <ErrorAlert error={contextError.blocking} title="Could not load context" />;
+    return (
+      <ErrorAlert
+        error={contextError.blocking}
+        title={isNotFound(contextError.blocking) ? "Context not found" : "Could not load context"}
+      />
+    );
   if (!context.data || !saved || !draft) return null;
   const current = context.data;
   const remoteChanged = draft.version !== current.version;
@@ -494,7 +505,10 @@ function RevalidationNotice({ revalidation }: { revalidation: Revalidation }) {
         <p>Invalid tools cannot be invoked (409) until the tool or this context is fixed.</p>
         {revalidation.invalid.map((tool) => (
           <div key={tool.name}>
-            <Link className="font-mono text-sm underline" to={`/tools/${tool.id}`}>
+            <Link
+              className="font-mono text-sm underline"
+              to={`/tools/${encodeURIComponent(tool.id)}`}
+            >
               {tool.name}
             </Link>
             <IssueList issues={tool.errors} />

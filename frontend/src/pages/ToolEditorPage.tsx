@@ -17,6 +17,7 @@ import {
 import type { MetricBinding, Tool } from "@/api/types";
 import {
   ErrorAlert,
+  isNotFound,
   JsonBlock,
   Loading,
   SectionTitle,
@@ -82,7 +83,12 @@ export default function ToolEditorPage() {
   const contextsError = splitQueryError(contexts);
   if (tool.isLoading || draft.isLoading || contexts.isLoading) return <Loading />;
   if (toolError.blocking)
-    return <ErrorAlert error={toolError.blocking} title={`Could not load tool ${id}`} />;
+    return (
+      <ErrorAlert
+        error={toolError.blocking}
+        title={isNotFound(toolError.blocking) ? "Tool not found" : `Could not load tool ${id}`}
+      />
+    );
   if (contextsError.blocking)
     return <ErrorAlert error={contextsError.blocking} title="Could not load contexts" />;
 
@@ -303,7 +309,9 @@ function ToolForm({
         },
         {
           onSuccess: (tool) =>
-            goAfterWrite(`/tools/${tool.id}`, { exampleArguments: form.exampleArguments }),
+            goAfterWrite(`/tools/${encodeURIComponent(tool.id)}`, {
+              exampleArguments: form.exampleArguments,
+            }),
         },
       );
     }

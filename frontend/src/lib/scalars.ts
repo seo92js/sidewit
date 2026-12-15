@@ -32,6 +32,22 @@ export function fieldInputType(fieldType: string): ParamType {
   return "string";
 }
 
+/**
+ * The field a `resource.field` ref names, matched case-insensitively like the server
+ * (ContextDefinition.find_field). `ref` is the stored spelling.
+ */
+export function findField(
+  definition: ContextDefinition,
+  ref: string,
+): { ref: string; field: ContextField } | null {
+  const dot = ref.indexOf(".");
+  const resourceName = (dot < 0 ? ref : ref.slice(0, dot)).toLowerCase();
+  const fieldName = (dot < 0 ? "" : ref.slice(dot + 1)).toLowerCase();
+  const resource = definition.resources.find((r) => r.name.toLowerCase() === resourceName);
+  const field = resource?.fields.find((f) => f.name.toLowerCase() === fieldName);
+  return resource && field ? { ref: `${resource.name}.${field.name}`, field } : null;
+}
+
 export function scalarValueError(value: ScalarValue, type: ParamType): string | null {
   if (type === "integer" || type === "number") {
     if (typeof value !== "number" || !Number.isFinite(value))
@@ -108,7 +124,6 @@ export function setFieldType(
   const field = resource.fields[fieldIndex];
   const type = fieldInputType(fieldType);
   const retype = type !== fieldInputType(field.type);
-  const ref = `${resource.name}.${field.name}`;
   const retyped: ContextField = { ...field, type: fieldType };
   if (retype && field.allowed_values)
     retyped.allowed_values = field.allowed_values.map((v) => coerceScalar(v, type));
@@ -119,7 +134,7 @@ export function setFieldType(
     rules: !retype
       ? definition.rules
       : definition.rules.map((rule) =>
-          rule.condition?.field === ref
+          rule.condition && findField(definition, rule.condition.field)?.field === field
             ? {
                 ...rule,
                 condition: { ...rule.condition, value: coerceScalar(rule.condition.value, type) },
@@ -149,10 +164,7 @@ export function contextValueErrors(definition: ContextDefinition): string[] {
   }
   for (const rule of definition.rules) {
     if (!rule.condition) continue;
-    const [resource, name] = rule.condition.field.split(".");
-    const field = definition.resources
-      .find((r) => r.name === resource)
-      ?.fields.find((f) => f.name === name);
+    const field = findField(definition, rule.condition.field)?.field;
     if (field) {
       const error = storedValueError(rule.condition.value, fieldInputType(field.type));
       if (error) errors.push(`Rule ${rule.id}: ${error}`);

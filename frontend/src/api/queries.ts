@@ -31,6 +31,41 @@ const keys = {
   generation: (id: string) => ["generations", id] as const,
 };
 
+type Collection = "contexts" | "tools" | "generations";
+
+const NOT_FOUND: Record<Collection, { error: string; label: string }> = {
+  contexts: { error: "context_not_found", label: "Context" },
+  tools: { error: "tool_not_found", label: "Tool" },
+  generations: { error: "generation_not_found", label: "Generation" },
+};
+
+function notFound(collection: Collection, id: string): ApiError {
+  const { error, label } = NOT_FOUND[collection];
+  return new ApiError(404, { error, message: `${label} '${id}' does not exist.`, details: {} });
+}
+
+/**
+ * `/collection/id[suffix]` with the id encoded as one path segment. Ids come from the URL,
+ * so they can be anything. "." and ".." are dot segments even when percent-encoded, and the
+ * server decodes "%2F" before routing, so such an id would reach another API path; no
+ * resource has one.
+ */
+function itemPath(collection: Collection, id: string, suffix = ""): string {
+  if (!id || id === "." || id === ".." || id.includes("/")) throw notFound(collection, id);
+  return `/${collection}/${encodeURIComponent(id)}${suffix}`;
+}
+
+/** Ids are UUIDs; the server rejects any other id as an invalid request, i.e. not found. */
+async function getItem<T>(collection: Collection, id: string): Promise<T> {
+  try {
+    return await request<T>("GET", itemPath(collection, id));
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 422 && error.error === "invalid_request")
+      throw notFound(collection, id);
+    throw error;
+  }
+}
+
 function isHealth(value: unknown): value is Health {
   const health = value as Partial<Health> | null;
   return typeof health?.status === "string" && typeof health.storage === "string";
@@ -74,7 +109,7 @@ export function useContexts() {
 export function useContextDetail(id: string | undefined) {
   return useQuery({
     queryKey: keys.context(id ?? ""),
-    queryFn: () => request<Context>("GET", `/contexts/${id}`),
+    queryFn: () => getItem<Context>("contexts", id ?? ""),
     enabled: !!id,
   });
 }
@@ -91,7 +126,7 @@ export function useUpdateContext(id: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: ContextUpdate) =>
-      request<ContextUpdateResult>("PUT", `/contexts/${id}`, body),
+      request<ContextUpdateResult>("PUT", itemPath("contexts", id), body),
     onSuccess: (result) => {
       qc.setQueryData(keys.context(id), result.context);
       qc.invalidateQueries({ queryKey: keys.contexts, exact: true });
@@ -104,7 +139,7 @@ export function useUpdateContext(id: string) {
 export function useDeleteContext() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (id: string) => request<void>("DELETE", `/contexts/${id}`),
+    mutationFn: (id: string) => request<void>("DELETE", itemPath("contexts", id)),
     // Not returned: navigation must not wait for the list refetch. Refetching the deleted
     // detail would only 404.
     onSuccess: (_, id) => {
@@ -117,7 +152,7 @@ export function useDeleteContext() {
 export function useImportDdl(id: string) {
   return useMutation({
     mutationFn: (body: ImportDdlRequest) =>
-      request<ImportDdlResult>("POST", `/contexts/${id}/import-ddl`, body),
+      request<ImportDdlResult>("POST", itemPath("contexts", id, "/import-ddl"), body),
   });
 }
 
@@ -160,7 +195,7 @@ export function useGenerate() {
 export function useGeneration(id: string | undefined) {
   return useQuery({
     queryKey: keys.generation(id ?? ""),
-    queryFn: () => request<GenerationDetail>("GET", `/generations/${id}`),
+    queryFn: () => getItem<GenerationDetail>("generations", id ?? ""),
     enabled: !!id,
   });
 }
@@ -177,7 +212,7 @@ export function useTools() {
 export function useTool(id: string | undefined) {
   return useQuery({
     queryKey: keys.tool(id ?? ""),
-    queryFn: () => request<Tool>("GET", `/tools/${id}`),
+    queryFn: () => getItem<Tool>("tools", id ?? ""),
     enabled: !!id,
   });
 }
@@ -222,7 +257,7 @@ export function useCreateTool() {
 export function useUpdateTool(id: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: ToolUpdate) => request<Tool>("PUT", `/tools/${id}`, body),
+    mutationFn: (body: ToolUpdate) => request<Tool>("PUT", itemPath("tools", id), body),
     onError: () => readBackTool(qc, id),
     onSuccess: (tool) => {
       void storeWrittenTool(qc, tool);
@@ -234,7 +269,7 @@ export function useSetToolEnabled(id: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: { expected_version: number; enabled: boolean }) =>
-      request<Tool>("PATCH", `/tools/${id}`, body),
+      request<Tool>("PATCH", itemPath("tools", id), body),
     onError: () => readBackTool(qc, id),
     // Stays pending until the list shows the new availability.
     onSuccess: (tool) => storeWrittenTool(qc, tool),
@@ -244,7 +279,7 @@ export function useSetToolEnabled(id: string) {
 export function useDeleteTool() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (id: string) => request<void>("DELETE", `/tools/${id}`),
+    mutationFn: (id: string) => request<void>("DELETE", itemPath("tools", id)),
     // As for contexts: drop the deleted detail instead of refetching it, and do not wait.
     onSuccess: (_, id) => {
       qc.removeQueries({ queryKey: keys.tool(id), exact: true });
@@ -258,7 +293,7 @@ export function useRefreshContract(id: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (expected_version: number) =>
-      request<Tool>("POST", `/tools/${id}/refresh-contract`, { expected_version }),
+      request<Tool>("POST", itemPath("tools", id, "/refresh-contract"), { expected_version }),
     onError: () => readBackTool(qc, id),
     onSuccess: (tool) => {
       void storeWrittenTool(qc, tool);
@@ -270,7 +305,7 @@ export function useInvokeTool(id: string, expectedVersion: number) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (args: Record<string, unknown>) =>
-      request<InvokeResult>("POST", `/tools/${id}/invoke`, {
+      request<InvokeResult>("POST", itemPath("tools", id, "/invoke"), {
         arguments: args,
         expected_version: expectedVersion,
       }),
