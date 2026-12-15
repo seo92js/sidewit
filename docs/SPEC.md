@@ -1170,8 +1170,11 @@ file must be named `<name>.yaml` (`.yml` files are rejected rather than ignored,
 cannot delete a Tool by accident). `dialect` is required. Descriptions are compared and
 validated stripped, as the API stores them. Context directory names are derived from the
 name for readability and carry no meaning. Unknown keys, invalid YAML, invalid values,
-symlinks and a Context name in two directories fail with the file's path. Multi-line SQL is
-written as a YAML literal block (SQL containing tabs or carriage returns is quoted instead).
+symlinks and a Context name in two directories fail with the file's path. So do a repeated
+key in one mapping (YAML would silently keep the last one), aliases (`*name`, which can expand
+exponentially), merge keys (`<<`) and keys that are not strings (`no:` is YAML false; quote it). Unquoted dates
+stay strings. Multi-line SQL is written as a YAML literal block (SQL containing tabs or
+carriage returns is quoted instead, as is text with other YAML line breaks such as U+0085).
 
 The `sidewit` command (in the API image and the Python package):
 
@@ -1186,8 +1189,10 @@ The `sidewit` command (in the API image and the Python package):
   bundle updates its Context and Tool files in place and removes the files of Tools that no
   longer exist; a full export (no `--context`) also removes Contexts that no longer exist,
   while a partial export leaves other Contexts alone. Other files are left alone, new
-  Contexts never reuse an existing directory, and a bundle with an unreadable `context.yaml`
-  is not written to.
+  Contexts never reuse an existing directory (compared without case, as on macOS and
+  Windows), and a bundle with an unreadable `context.yaml` is not written to. A redirect or
+  a response that is not the Sidewit API stops it with an error; redirects are not followed,
+  so the API key is not sent elsewhere.
 - `sidewit import <bundle> --api-url URL [--context NAME ...] [--dry-run] [--prune]` first
   validates the bundle offline (any error stops it before a request), then checks for
   conflicts before any write: a Tool name owned by another Context, or a changed
@@ -1197,8 +1202,10 @@ The `sidewit` command (in the API image and the Python package):
   Context missing from the bundle are deleted only with `--prune`; Contexts missing from the
   bundle are never changed. Each action prints as it is applied; `--dry-run` prints the same
   actions without writing. An API error stops the import and names the request; the actions
-  printed before it stay applied. Exit 0 on success, 1
-  for findings, conflicts or API errors, 2 for usage, connection or file errors.
+  printed before it stay applied. Afterwards it warns about enabled Tools of the bundled
+  Contexts that are invalid on the server (for example ones the bundle does not list that a
+  Context change broke); disabled Tools are left out. Exit 0 on success (warnings
+  included), 1 for findings, conflicts or API errors, 2 for usage, connection or file errors.
 
 Import uses the same validation as the UI and API, so a bundle that passes `validate`
 normally imports; the server still decides (for example after a concurrent change, which

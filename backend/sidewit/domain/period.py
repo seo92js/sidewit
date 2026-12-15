@@ -2,11 +2,24 @@
 
 from datetime import datetime, timedelta
 from typing import Literal, Self
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, StrictInt, model_validator
 
 from sidewit.domain.params import ParamType
+
+
+def is_timezone(name: str) -> bool:
+    """An IANA zone name the system knows. ZoneInfo reads it as a file path, so a name too
+    long for one raises OSError instead of ZoneInfoNotFoundError."""
+    if not name or len(name) > 255:
+        return False
+    try:
+        ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return False
+    return True
+
 
 PeriodKind = Literal["rolling_days", "previous_day", "previous_week", "previous_month"]
 MAX_ROLLING_DAYS = 3660

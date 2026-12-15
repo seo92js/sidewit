@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx
+from pydantic import ValidationError
 
 from sidewit.bundle.files import BundleContext, BundleTool, ContextBundle
 
@@ -41,6 +42,13 @@ class Action:
 async def export_bundles(
     client: httpx.AsyncClient, names: list[str] | None = None
 ) -> list[ContextBundle]:
+    try:
+        return await _export(client, names)
+    except (KeyError, TypeError, ValidationError) as e:
+        raise RemoteError(_unexpected(e)) from None
+
+
+async def _export(client: httpx.AsyncClient, names: list[str] | None) -> list[ContextBundle]:
     contexts = await _get(client, "/contexts")
     tools = await _get(client, "/tools")
     selected = [c for c in contexts if names is None or c["name"] in names]
@@ -79,6 +87,35 @@ async def import_bundles(
     the bundle are never touched. With dry_run, returns the actions without writing.
     report is called for each action as it is applied, so a failure leaves a record of
     what already changed."""
+    try:
+        return await _import(client, bundles, prune, dry_run, report)
+    except (KeyError, TypeError) as e:
+        raise RemoteError(_unexpected(e)) from None
+
+
+async def invalid_tools(client: httpx.AsyncClient, bundles: list[ContextBundle]) -> list[str]:
+    """`context/tool` for each enabled, invalid Tool of the bundled Contexts on the server,
+    e.g. one the bundle does not list that a Context change broke (`import` without
+    --prune). A disabled Tool is left out: disabling is how a broken Tool is parked."""
+    try:
+        names = {b.context.name for b in bundles}
+        contexts = {c["id"]: c["name"] for c in await _get(client, "/contexts")}
+        return sorted(
+            f"{contexts[t['context_id']]}/{t['name']}"
+            for t in await _get(client, "/tools")
+            if contexts.get(t["context_id"]) in names and t["status"] == "invalid" and t["enabled"]
+        )
+    except (KeyError, TypeError) as e:
+        raise RemoteError(_unexpected(e)) from None
+
+
+async def _import(
+    client: httpx.AsyncClient,
+    bundles: list[ContextBundle],
+    prune: bool,
+    dry_run: bool,
+    report: Callable[[Action], None],
+) -> list[Action]:
     contexts = {c["name"]: c for c in await _get(client, "/contexts")}
     tools = await _get(client, "/tools")
     _check_conflicts(bundles, contexts, tools)
@@ -104,8 +141,9 @@ async def import_bundles(
                     f"/contexts/{current['id']}",
                     body | {"expected_version": current["version"]},
                 )
+            record(Action("update_context", name))  # applied: report it before reading on
+            if not dry_run:
                 current = response["context"]
-            record(Action("update_context", name))
         # Re-read Tools after a Context write: revalidation may have changed them.
         existing = (
             {}
@@ -214,14 +252,32 @@ def _context_body(context: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _unexpected(error: Exception) -> str:
+    detail = str(error).splitlines()[0][:200] if str(error) else ""
+    return (
+        f"Unexpected API response ({type(error).__name__}: {detail}); is --api-url a Sidewit "
+        "server of the same version?"
+    )
+
+
 async def _get(client: httpx.AsyncClient, path: str) -> list[dict[str, Any]]:
-    return (await _send(client, "GET", path))["items"]
+    items = (await _send(client, "GET", path)).get("items")
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        raise RemoteError(f"GET {path}: unexpected response; is --api-url the Sidewit API?")
+    return items
 
 
 async def _send(
     client: httpx.AsyncClient, method: str, path: str, body: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     response = await client.request(method, path, json=body)
+    if response.is_redirect:
+        # Not followed: the API key would go to wherever it points.
+        raise RemoteError(
+            f"{method} {path}: HTTP {response.status_code} redirect"
+            + (f" to {response.headers['location']}" if "location" in response.headers else "")
+            + "; point --api-url at the server's final address (for example https://)"
+        )
     if response.status_code >= 400:
         try:
             error = response.json()
@@ -234,8 +290,11 @@ async def _send(
     if not response.content:
         return {}
     try:
-        return response.json()
+        data = response.json()
     except ValueError:
+        data = None
+    if not isinstance(data, dict):
         raise RemoteError(
-            f"{method} {path}: the response is not JSON; is --api-url the Sidewit API?"
-        ) from None
+            f"{method} {path}: the response is not a JSON object; is --api-url the Sidewit API?"
+        )
+    return data

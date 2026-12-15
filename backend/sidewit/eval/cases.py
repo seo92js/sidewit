@@ -4,16 +4,16 @@ optional `tools.yaml` with the saved Tools the suite's Context must hold."""
 import json
 from pathlib import Path
 from typing import Any, Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import yaml
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from sidewit.domain.context import ContextDefinition, definition_issues, generation_issues
 from sidewit.domain.dialect import Dialect
 from sidewit.domain.params import InputType
+from sidewit.domain.period import is_timezone
 from sidewit.domain.tool import TOOL_NAME_PATTERN
 from sidewit.validation.input_schema import ArgumentSource, input_schema_issues
+from sidewit.yaml_files import load_yaml
 
 Op = Literal["=", "!=", ">", ">=", "<", "<=", "in", "not in"]
 Construct = Literal["select_star", "relative_time_function"]
@@ -155,10 +155,8 @@ class SuiteContext(_Strict):
     @field_validator("timezone")
     @classmethod
     def validate_timezone(cls, value: str) -> str:
-        try:
-            ZoneInfo(value)
-        except (ZoneInfoNotFoundError, ValueError) as e:
-            raise ValueError(f"unknown IANA timezone: {value}") from e
+        if not is_timezone(value):
+            raise ValueError(f"unknown IANA timezone: {value}")
         return value
 
     @model_validator(mode="after")
@@ -206,14 +204,14 @@ class Suite(BaseModel):
 def load_suite(directory: str | Path) -> Suite:
     path = Path(directory)
     context = SuiteContext.model_validate(json.loads((path / "context.json").read_text()))
-    cases = CasesFile.model_validate(yaml.safe_load((path / "cases.yaml").read_text()))
+    cases = CasesFile.model_validate(load_yaml((path / "cases.yaml").read_text()))
     ids = [c.id for c in cases.cases]
     duplicates = sorted({i for i in ids if ids.count(i) > 1})
     if duplicates:
         raise ValueError(f"Duplicate case ids: {', '.join(duplicates)}")
     tools = None
     if (path / "tools.yaml").exists():
-        tools = ToolsFile.model_validate(yaml.safe_load((path / "tools.yaml").read_text())).tools
+        tools = ToolsFile.model_validate(load_yaml((path / "tools.yaml").read_text())).tools
         names = [t.name for t in tools]
         if repeated := sorted({n for n in names if names.count(n) > 1}):
             raise ValueError(f"Duplicate tool names: {', '.join(repeated)}")
