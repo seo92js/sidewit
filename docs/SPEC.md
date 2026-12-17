@@ -349,7 +349,7 @@ the container with the new environment. See [deployment and recovery](DEPLOYMENT
 
 `import-ddl`:
 - If the optional request `expected_version` differs from the current Context version, return 409 `version_conflict`. The response `context_version` identifies the preview's base version; use it as the subsequent PUT's `expected_version`. Do not combine edits from different versions. The UI prevents applying an old preview when the Context version, DDL or mode changes, or while a request is pending or has failed.
-- Parse `CREATE TABLE` using the specified dialect to populate resources, fields, primary keys and nullability, plus relations for foreign keys. `ALTER TABLE` contributes `FOREIGN KEY` and `PRIMARY KEY` constraints (pg_dump writes both as `ALTER TABLE ONLY ... ADD CONSTRAINT`), also for tables created by an earlier import (pg_dump `--section=post-data`), where the listed columns become the table's key. Its other changes are ignored with an `unsupported_alter` warning; forms SQLGlot reads as plain commands (`OWNER TO`, `ATTACH PARTITION`, `ENABLE ROW LEVEL SECURITY`, `PRIMARY KEY USING INDEX`) are ignored as statements. Unsupported statements (`CREATE EXTENSION`, indexes, etc.) are ignored with warnings. pg_dump psql meta-commands such as `\restrict` are also ignored.
+- Parse `CREATE TABLE` using the specified dialect to populate resources, fields, primary keys and nullability, plus relations for foreign keys. `ALTER TABLE` contributes `FOREIGN KEY` and `PRIMARY KEY` constraints (pg_dump writes both as `ALTER TABLE ONLY ... ADD CONSTRAINT`), also for tables created by an earlier import (pg_dump `--section=post-data`), where the listed columns become the table's key. Its other changes are ignored with an `unsupported_alter` warning; forms SQLGlot reads as plain commands (`OWNER TO`, `ATTACH PARTITION`, `ENABLE ROW LEVEL SECURITY`, `PRIMARY KEY USING INDEX`) are ignored as statements. Unsupported statements (`CREATE EXTENSION`, indexes, etc.) are ignored with warnings. `SET search_path` is not evaluated (a warning says so): names without a schema are read as schema `public`, so qualify them, as pg_dump does, when they live elsewhere. pg_dump psql meta-commands such as `\restrict` are also ignored.
 - Populate `allowed_values` from `CREATE TYPE ... AS ENUM` and value-list CHECKs: `col IN (...)`, `col = a OR col = b`, pg_dump's `col = ANY (ARRAY[...])`, and `(col)::text = ANY (...)` for varchar columns.
   - Evaluate literal casts as PostgreSQL does (§7.3, shared with the validator): `'1'::integer` becomes 1, `'ABC'::varchar(1)` becomes `'A'`, and `1.235::numeric(4,2)` becomes 1.24. Casts that PostgreSQL rejects (`'1.5'::integer`, overflow) and unsupported casts are skipped with warnings.
   - On the column side, only casts to unbounded text (`::text`) are treated as value lists for the original column. `col::varchar(1) IN (...)` does not constrain the original column's values and is not imported.
@@ -888,7 +888,7 @@ Allowed-value and constant checks apply anywhere in a SELECT: WHERE, HAVING, JOI
 
 Value provenance (`validation/sql_values.py`) tracks outputs through CTEs, derived tables, VALUES, column aliases, single-column subqueries (`(SELECT :s)`, `ANY(SELECT ...)`, `IN (VALUES ...)`) and set operations. It distinguishes literals/parameters with cast chains, database values, and values with unknown provenance or transformations. Unknown values are never treated as database values to bypass checks.
 
-The array operand of `= ANY/SOME(...)` and `<> ALL(...)`, and the operand of a cast to an array type, contributes its elements: those of an `ARRAY[...]` or `ARRAY(SELECT ...)` constructor, or an array parameter's values. A constant there is PostgreSQL array text (`ANY('{ACTIVE}')`, `'{A,B}'::text[]`), which PostgreSQL decodes at run time and Sidewit does not; its elements are unknown, so a constrained field compared with it fails with `value_unverifiable` (write `ARRAY['A', 'B']` or use an array parameter). `= ANY((SELECT ...))` is a subquery: its rows are the values.
+The array operand of `= ANY/SOME(...)` and `<> ALL(...)`, and the operand of a cast to an array type, contributes its elements: those of an `ARRAY[...]`, `ARRAY(SELECT ...)` or bare `ARRAY(VALUES ...)` constructor, or an array parameter's values. An element cast to an array type, or text that reads as an array (`'{A,B}'`, which PostgreSQL decodes when another element is an array), counts as array text. A constant there is PostgreSQL array text (`ANY('{ACTIVE}')`, `'{A,B}'::text[]`), which PostgreSQL decodes at run time and Sidewit does not; its elements are unknown, so a constrained field compared with it fails with `value_unverifiable` (write `ARRAY['A', 'B']` or use an array parameter). `= ANY((SELECT ...))` is a subquery: its rows are the values.
 
 Column lineage: direct projections retain the original field's allowed-value and constant constraints through aliases, CTEs, derived tables, `*` and set operations whose arms all reference the same field. Aggregates, arithmetic, function results and set-operation columns with different origins do not inherit them. Parentheses, `COLLATE` and unbounded text casts (`::text`, `::varchar`) preserve **string-field** values and therefore field identity; boolean `flag::text` becomes a string and no longer inherits the original allowed values. Casting a column to the same enum preserves provenance. Quoted literals compared with boolean fields use PostgreSQL boolean input rules (`'true'`, `'t'`, `'yes'`, `'on'`, `'1'`, etc.).
 
@@ -1191,8 +1191,10 @@ The `sidewit` command (in the API image and the Python package):
   integrity, size and generation policy, then each Tool's `input_schema`, SQL validation,
   allowed-value conflicts and metric binding against its bundled Context — with no server,
   database or LLM. Tool names must be unique across the bundle. Tools of a Context with errors
-  are not checked. Exit 0 without errors (warnings allowed unless `--strict`), 1 with
-  findings, 2 for unreadable bundles. Findings print as `severity: path: code: message`.
+  are not checked. A disabled Tool that fails these checks is a warning, not an error: that
+  is how the server parks a Tool a Context change broke, so its export must validate (and
+  `--strict` fails on it). Exit 0
+  without errors (warnings allowed unless `--strict`), 1 with findings, 2 for unreadable bundles. Findings print as `severity: path: code: message`.
 - `sidewit export <bundle> --api-url URL [--context NAME ...]` writes the server's Contexts
   and Tools through the public API (`SIDEWIT_API_KEY` or `--api-key`). Rewriting an existing
   bundle updates its Context and Tool files in place and removes the files of Tools that no
@@ -1204,8 +1206,9 @@ The `sidewit` command (in the API image and the Python package):
   so the API key is not sent elsewhere.
 - `sidewit import <bundle> --api-url URL [--context NAME ...] [--dry-run] [--prune]` first
   validates the bundle offline (any error stops it before a request), then checks for
-  conflicts before any write: a Tool name owned by another Context, or a changed
-  `metric_binding` (which cannot change in place). It then creates or updates each Context
+  conflicts before any write: a Tool name owned by another Context, a changed
+  `metric_binding` (which cannot change in place), or a disabled Tool that fails validation
+  and that the server does not already hold unchanged (the server cannot save it). It then creates or updates each Context
   (`expected_version` from the current read), re-reads that Context's Tools, and creates,
   updates (`expected_version`), enables or disables Tools to match. Tools of a bundled
   Context missing from the bundle are deleted only with `--prune`; Contexts missing from the

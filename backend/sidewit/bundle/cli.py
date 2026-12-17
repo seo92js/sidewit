@@ -100,6 +100,8 @@ async def _remote(args: argparse.Namespace) -> int:
             _print_findings(errors)
             print(f"not imported: {len(errors)} errors", file=sys.stderr)
             return 1
+        unsavable = [f for f in findings if f.unsavable is not None]
+        _print_findings(unsavable)  # why such a Tool can only stay as the server has it
         prefix = "would " if args.dry_run else ""
         actions = await import_bundles(
             client,
@@ -107,6 +109,7 @@ async def _remote(args: argparse.Namespace) -> int:
             prune=args.prune,
             dry_run=args.dry_run,
             report=lambda action: print(prefix + action.describe(), flush=True),
+            unsavable=frozenset(f.unsavable for f in unsavable if f.unsavable is not None),
         )
         verb = "would apply" if args.dry_run else "applied"
         print(f"{verb} {len(actions)} changes" if actions else "already up to date")

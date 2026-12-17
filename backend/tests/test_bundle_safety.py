@@ -7,6 +7,7 @@ import httpx
 import pytest
 import yaml
 
+from sidewit.bundle.checks import check_bundle
 from sidewit.bundle.cli import main
 from sidewit.bundle.files import (
     BundleContext,
@@ -253,3 +254,37 @@ def test_dumped_bundles_never_contain_aliases(tmp_path):
     write_bundle(tmp_path, [ContextBundle(BundleContext(name="x", dialect="postgresql"), [tool])])
     assert "&id" not in (tmp_path / "x/tools/t.yaml").read_text()
     load_bundle(tmp_path)
+
+
+async def test_a_disabled_broken_tool_survives_an_export_round_trip(eval_client, workshops):
+    await import_bundles(eval_client, [workshops])
+    changed = copy.deepcopy(workshops)
+    resource = next(r for r in changed.context.definition.resources if r.name == "members")
+    resource.fields = [f for f in resource.fields if f.name != "city"]
+    changed.tools = [t for t in changed.tools if "city" not in t.statement]
+    await import_bundles(eval_client, [changed])
+    broken = []
+    for tool in (await eval_client.get("tools")).json()["items"]:
+        if tool["status"] == "invalid":
+            broken.append(tool)
+            res = await eval_client.patch(
+                f"tools/{tool['id']}", json={"enabled": False, "expected_version": tool["version"]}
+            )
+            assert res.status_code == 200
+    assert broken
+
+    # The parked Tools validate (as warnings) and re-import as a no-op.
+    exported = await export_bundles(eval_client, ["Workshops (prod)"])
+    findings = check_bundle(exported)
+    assert not [f for f in findings if f.severity == "error"]
+    unsavable = frozenset(f.unsavable for f in findings if f.unsavable is not None)
+    assert {tool for _, tool in unsavable} == {t["name"] for t in broken}
+    assert await import_bundles(eval_client, exported, unsavable=unsavable) == []
+
+    # Where the server would have to save one, the import stops before any write.
+    gone = broken[0]
+    assert (await eval_client.delete(f"tools/{gone['id']}")).status_code == 204
+    applied = []
+    with pytest.raises(RemoteError, match=f"Tool {gone['name']} fails validation"):
+        await import_bundles(eval_client, exported, unsavable=unsavable, report=applied.append)
+    assert applied == []

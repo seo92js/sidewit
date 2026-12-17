@@ -81,14 +81,16 @@ async def import_bundles(
     prune: bool = False,
     dry_run: bool = False,
     report: Callable[[Action], None] = lambda action: None,
+    unsavable: frozenset[tuple[str, str]] = frozenset(),
 ) -> list[Action]:
     """Brings the server in line with the bundles, Context by Context. Tools of a bundled
     Context that the bundle does not list are deleted only with prune. Contexts missing from
     the bundle are never touched. With dry_run, returns the actions without writing.
     report is called for each action as it is applied, so a failure leaves a record of
-    what already changed."""
+    what already changed. unsavable lists (context, tool) pairs that fail validation: the
+    import refuses before any write unless the server already has each exactly."""
     try:
-        return await _import(client, bundles, prune, dry_run, report)
+        return await _import(client, bundles, prune, dry_run, report, unsavable)
     except (KeyError, TypeError) as e:
         raise RemoteError(_unexpected(e)) from None
 
@@ -115,10 +117,11 @@ async def _import(
     prune: bool,
     dry_run: bool,
     report: Callable[[Action], None],
+    unsavable: frozenset[tuple[str, str]],
 ) -> list[Action]:
     contexts = {c["name"]: c for c in await _get(client, "/contexts")}
     tools = await _get(client, "/tools")
-    _check_conflicts(bundles, contexts, tools)
+    _check_conflicts(bundles, contexts, tools, unsavable)
     actions: list[Action] = []
 
     def record(action: Action) -> None:
@@ -176,11 +179,7 @@ async def _sync_tools(
                     await _send(client, "DELETE", f"/tools/{item['id']}")
                 record(Action("delete_tool", context_name, name))
     for tool in wanted:
-        body = {
-            "description": tool.description,
-            "input_schema": tool.input_schema,
-            "operation": {"type": "sql", "statement": tool.statement},
-        }
+        body = _tool_body(tool)
         item = existing.get(tool.name)
         if item is None:
             if not dry_run:
@@ -217,8 +216,19 @@ async def _sync_tools(
             )
 
 
+def _tool_body(tool: BundleTool) -> dict[str, Any]:
+    return {
+        "description": tool.description,
+        "input_schema": tool.input_schema,
+        "operation": {"type": "sql", "statement": tool.statement},
+    }
+
+
 def _check_conflicts(
-    bundles: list[ContextBundle], contexts: dict[str, dict[str, Any]], tools: list[dict[str, Any]]
+    bundles: list[ContextBundle],
+    contexts: dict[str, dict[str, Any]],
+    tools: list[dict[str, Any]],
+    unsavable: frozenset[tuple[str, str]] = frozenset(),
 ) -> None:
     """Problems found before any write, so an import never stops halfway on them."""
     context_names = {c["id"]: name for name, c in contexts.items()}
@@ -227,6 +237,17 @@ def _check_conflicts(
         context = contexts.get(bundle.context.name)
         for tool in bundle.tools:
             owner = next((t for t in tools if t["name"] == tool.name), None)
+            if (bundle.context.name, tool.name) in unsavable and (
+                owner is None
+                or context is None
+                or owner["context_id"] != context["id"]
+                or any(owner[key] != value for key, value in _tool_body(tool).items())
+            ):
+                problems.append(
+                    f"Tool {tool.name} fails validation; the server keeps such a Tool only "
+                    "disabled and unchanged, so fix it before importing it here."
+                )
+                continue
             if owner is None:
                 continue
             if context is None or owner["context_id"] != context["id"]:
