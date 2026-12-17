@@ -201,10 +201,16 @@ class ValueChecks(ValidatorBase):
         ref = ".".join(field)
         listed = ", ".join(sql_literal(a) for a in allowed[:30])
         listed += ", ..." if len(allowed) > 30 else ""
+        # A numeric literal arrives as its text; against numbers, show it as written (3, not '3').
+        numeric = all(isinstance(a, int | float) and not isinstance(a, bool) for a in allowed)
+        shown = (
+            value
+            if numeric and isinstance(value, str) and exact_number(value) is not None
+            else sql_literal(value)
+        )
         self._error(
             "value_not_allowed",
-            f"{sql_literal(value)} is not an allowed value of {ref}. "
-            f"Use one of these exactly: {listed}.",
+            f"{shown} is not an allowed value of {ref}. Use one of these exactly: {listed}.",
             ref,
         )
 

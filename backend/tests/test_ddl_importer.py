@@ -461,3 +461,24 @@ def test_a_declared_key_replaces_hand_set_keys_on_fields_the_ddl_omits():
     merged = run("CREATE TABLE v (id bigint PRIMARY KEY);", existing).definition
     assert field(merged, "v.id").primary_key
     assert not field(merged, "v.legacy").primary_key
+
+
+@pytest.mark.parametrize(
+    "statement",
+    ["SET search_path = app, public;", "SET search_path TO app;", "SET LOCAL search_path TO app;"],
+)
+def test_search_path_is_reported_as_not_evaluated(statement):
+    result = run(statement + " CREATE TABLE a (id bigint);")
+    assert [w.message for w in result.warning_details] == [
+        "Ignored SET search_path: names without a schema are read as schema public. Qualify "
+        "them (as pg_dump does) if they live elsewhere."
+    ]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    ["SET x.search_path = 1;", "SET search_path TO DEFAULT;", "SET TIME ZONE 'UTC';"],
+)
+def test_other_settings_are_not_reported_as_search_path(statement):
+    result = run(statement + " CREATE TABLE a (id bigint);")
+    assert not any("Ignored SET search_path" in w.message for w in result.warning_details)

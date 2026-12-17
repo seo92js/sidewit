@@ -194,6 +194,15 @@ def _parse(ddl: str, dialect: Dialect) -> _Parsed:
             _parse_create_table(statement.this, parsed)
         elif isinstance(statement, exp.Alter) and statement.kind == "TABLE":
             _parse_alter_table(statement, parsed)
+        elif _sets_search_path(statement):
+            # Not evaluated: unqualified tables and types are read as schema public.
+            parsed.warnings.append(
+                Issue(
+                    code="ignored_statement",
+                    message="Ignored SET search_path: names without a schema are read as "
+                    "schema public. Qualify them (as pg_dump does) if they live elsewhere.",
+                )
+            )
         else:
             parsed.warnings.append(
                 Issue(
@@ -204,6 +213,29 @@ def _parse(ddl: str, dialect: Dialect) -> _Parsed:
     for table, columns in parsed.altered_primary_keys:
         _add_primary_key(table, columns, parsed)
     return parsed
+
+
+def _sets_search_path(statement: exp.Expression) -> bool:
+    """`SET search_path ...` in any form SQLGlot reads (a Set, or a Command for lists), but not
+    pg_dump's `set_config('search_path', '', false)`, which qualifies every later name."""
+    if isinstance(statement, exp.Set):
+        return any(
+            isinstance(item.this, exp.EQ)
+            and isinstance(item.this.this, exp.Column)
+            and not item.this.this.table  # not a custom setting such as x.search_path
+            and item.this.this.name.lower() == "search_path"
+            and item.this.expression.name.upper() != "DEFAULT"
+            for item in statement.expressions
+            if isinstance(item, exp.SetItem)
+        )
+    if isinstance(statement, exp.Command) and statement.name.upper() == "SET":
+        rest = statement.args.get("expression")  # the text after SET (a str or a Literal)
+        text = rest if isinstance(rest, str) else rest.name if rest is not None else ""
+        return bool(
+            re.match(r"\s*(?:(?:SESSION|LOCAL)\s+)?search_path\s*(?:=|\bTO\b)", text, re.I)
+            and not re.search(r"(?:=|\bTO\b)\s*DEFAULT\s*$", text, re.I)
+        )
+    return False
 
 
 def _add_primary_key(table: str, columns: list[str], parsed: _Parsed) -> None:

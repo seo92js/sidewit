@@ -14,6 +14,10 @@ class Finding:
     severity: str  # error | warning
     code: str
     message: str
+    # Set for a disabled Tool that fails validation: (context, tool). Such a Tool is how the
+    # server parks one a Context change broke, so an export of it must validate; only an
+    # import that would have to save it fails (see remote.import_bundles).
+    unsavable: tuple[str, str] | None = None
 
 
 def check_bundle(bundles: list[ContextBundle]) -> list[Finding]:
@@ -70,7 +74,20 @@ def check_bundle(bundles: list[ContextBundle]) -> list[Finding]:
                 record, definition, tool.input_schema, tool.statement, tool.metric_binding
             )
             for issue in result.errors:
-                add(tool_path, "error", issue.code, _with_ref(issue.message, issue.ref))
+                message = _with_ref(issue.message, issue.ref)
+                if tool.enabled:
+                    add(tool_path, "error", issue.code, message)
+                else:
+                    findings.append(
+                        Finding(
+                            tool_path,
+                            "warning",
+                            issue.code,
+                            f"{message} (disabled Tool: kept as the server has it; it cannot "
+                            "be created or changed until fixed)",
+                            unsavable=(name, tool.name),
+                        )
+                    )
             for issue in result.warnings:
                 add(tool_path, "warning", issue.code, _with_ref(issue.message, issue.ref))
     return findings
