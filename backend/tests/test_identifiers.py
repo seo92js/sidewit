@@ -8,7 +8,7 @@ import sqlglot
 
 from sidewit.ddl.importer import import_ddl
 from sidewit.domain.context import ContextDefinition, definition_issues
-from sidewit.domain.dialect import identifier, render_sql
+from sidewit.domain.dialect import identifier
 from sidewit.domain.metric import MetricBinding, MetricDefinition
 from sidewit.generation.prompt import render_context
 from sidewit.validation.metric_contract import binding_issues, metric_template
@@ -69,12 +69,7 @@ def test_merge_adopts_the_database_name_and_keeps_descriptions():
     ],
 )
 def test_identifiers_are_quoted_only_when_needed(name, sql):
-    assert identifier(name, "postgresql").sql(dialect="postgres") == sql
-
-
-def test_render_sql_uses_canonical_named_placeholders():
-    query = sqlglot.parse_one("SELECT 1 FROM t WHERE a = :a AND b < :b_2", read="postgres")
-    assert render_sql(query, "postgresql") == "SELECT 1 FROM t WHERE a = :a AND b < :b_2"
+    assert identifier(name).sql(dialect="postgres") == sql
 
 
 def metric_definition(ddl):
@@ -154,3 +149,41 @@ def test_audit_timestamps_do_not_make_a_period_ambiguous():
     assert "tickets dates with no documented period basis: created_at, closed_at." in rendered(
         business
     )
+
+
+def _period_choices(*names: str) -> str:
+    fields = [{"name": name, "type": "timestamptz"} for name in names]
+    definition = ContextDefinition.model_validate(
+        {"resources": [{"name": "tickets", "fields": fields}]}
+    )
+    return render_context(definition)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "updated_at",
+        "updatedAt",
+        "updatedat",  # what PostgreSQL stores for an unquoted updatedAt
+        "UPDATED_AT",
+        "last_modified_date",
+        "lastModifiedDate",
+        "date_updated",
+        "update_time",
+        "row_updated_ts",
+        "deletedAt",
+        "deletion_date",
+        "syncedAtUtc",
+        "archivedOn",
+    ],
+)
+def test_bookkeeping_dates_are_recognized_in_any_naming_convention(name):
+    assert "no documented period basis" not in _period_choices("openedAt", name)
+
+
+@pytest.mark.parametrize(
+    "name", ["closed_at", "deliveryDate", "outdated_at", "validatedOn", "candidate_date", "upd_dt"]
+)
+def test_other_dates_stay_a_choice(name):
+    # Abbreviations are left to the model: del_dt may be a deletion or a delivery.
+    assert f"no documented period basis: opened_at, {name}." in _period_choices("opened_at", name)

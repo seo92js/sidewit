@@ -3,16 +3,14 @@
 This layer has no provider, model output or database dependency.
 """
 
-import sqlglot
 from sqlglot import exp
-from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 
 from sidewit.domain.context import ContextDefinition
-from sidewit.domain.dialect import Dialect, identifier, render_sql, to_sqlglot
+from sidewit.domain.dialect import Dialect, identifier
 from sidewit.domain.issue import Issue
 from sidewit.domain.metric import MetricBinding, MetricDefinition, field_for, field_type
 from sidewit.domain.params import DATE_TYPES, ParamType
-from sidewit.sql import parse_sql
+from sidewit.sql import parse_query, render_sql
 
 _COMPARISONS = {"=": exp.EQ, "!=": exp.NEQ, ">": exp.GT, ">=": exp.GTE, "<": exp.LT, "<=": exp.LTE}
 
@@ -24,13 +22,9 @@ def canonical_ref(definition: ContextDefinition, ref: str) -> str:
     return canonical
 
 
-def _column(definition: ContextDefinition, ref: str, dialect: Dialect) -> exp.Column:
+def _column(definition: ContextDefinition, ref: str) -> exp.Column:
     resource, field = canonical_ref(definition, ref).split(".")
-    return exp.Column(this=identifier(field, dialect), table=identifier(resource, dialect))
-
-
-def _table(name: str, dialect: Dialect) -> exp.Table:
-    return exp.Table(this=identifier(name, dialect))
+    return exp.Column(this=identifier(field), table=identifier(resource))
 
 
 def metric_template(
@@ -42,7 +36,7 @@ def metric_template(
     """Canonical SQL + required parameters; trusted input only, no runtime values.
     Identifiers are quoted only when the database would otherwise resolve a different name."""
     aggregate = metric.aggregate
-    target = _column(definition, aggregate.field, dialect) if aggregate.field else exp.Star()
+    target = _column(definition, aggregate.field) if aggregate.field else exp.Star()
     if aggregate.distinct:
         target = exp.Distinct(expressions=[target])
     function = {
@@ -53,11 +47,13 @@ def metric_template(
         "min": exp.Min,
         "max": exp.Max,
     }[aggregate.kind](this=target)
-    groups = [_column(definition, ref, dialect) for ref in metric.group_by]
+    groups = [_column(definition, ref) for ref in metric.group_by]
     root = definition.find_resource(metric.resource)
     if root is None:
         raise ValueError("Unknown metric resource.")
-    query = exp.select(*groups, exp.alias_(function, "value")).from_(_table(root.name, dialect))
+    query = exp.select(*groups, exp.alias_(function, "value")).from_(
+        exp.Table(this=identifier(root.name))
+    )
     available = {root.name.lower()}
     for join in metric.joins:
         left, right = (ref.partition(".")[0] for ref in (join.from_, join.to))
@@ -65,10 +61,10 @@ def metric_template(
         if resource is None:
             raise ValueError("Unknown metric join resource.")
         query = query.join(
-            _table(resource.name, dialect),
+            exp.Table(this=identifier(resource.name)),
             on=exp.EQ(
-                this=_column(definition, join.from_, dialect),
-                expression=_column(definition, join.to, dialect),
+                this=_column(definition, join.from_),
+                expression=_column(definition, join.to),
             ),
             join_type="INNER",
         )
@@ -78,14 +74,14 @@ def metric_template(
     for fixed in metric.fixed_filters:
         predicates.append(
             _COMPARISONS[fixed.op](
-                this=_column(definition, fixed.field, dialect),
+                this=_column(definition, fixed.field),
                 expression=exp.convert(fixed.value),
             )
         )
     for param in metric.inputs:
         predicates.append(
             _COMPARISONS[param.op](
-                this=_column(definition, param.field, dialect),
+                this=_column(definition, param.field),
                 expression=exp.Placeholder(this=param.name),
             )
         )
@@ -101,7 +97,7 @@ def metric_template(
         for name, comparison in (("start_at", exp.GTE), ("end_at", exp.LT)):
             predicates.append(
                 comparison(
-                    this=_column(definition, canonical, dialect),
+                    this=_column(definition, canonical),
                     expression=exp.Placeholder(this=name),
                 )
             )
@@ -129,21 +125,10 @@ def binding_issues(
         if metric is None:
             raise ValueError("Missing metric.")
         expected, required = metric_template(definition, metric, binding.time_field, dialect)
-        if _canonical(statement, dialect) != _canonical(expected, dialect) or types != required:
+        # Names in a parsed tree are the ones the database stores, however they were quoted.
+        same = parse_query(statement, dialect).tree == parse_query(expected, dialect).tree
+        if not same or types != required:
             raise ValueError(message)
-    except (ValueError, sqlglot.errors.SqlglotError, RecursionError):
+    except ValueError:
         return [Issue(code="metric_contract_mismatch", message=message, ref=binding.metric_id)]
     return []
-
-
-def _canonical(statement: str, dialect: Dialect) -> exp.Expression:
-    """AST with comments removed and every identifier reduced to the name it resolves to."""
-    statements = parse_sql(statement, to_sqlglot(dialect))
-    if len(statements) != 1 or statements[0] is None:
-        raise ValueError("Expected one statement.")
-    tree = normalize_identifiers(statements[0], dialect=to_sqlglot(dialect))
-    for node in tree.walk():
-        node.comments = None
-        if isinstance(node, exp.Identifier):
-            node.set("quoted", False)
-    return tree

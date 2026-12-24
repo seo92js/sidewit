@@ -47,6 +47,14 @@ def request_issues(sql, question, definition=None):
         ("SELECT id FROM members WHERE fee BETWEEN 10 AND 20", "10~20 사이", "fee"),
         ("SELECT id FROM members WHERE fee < -10", "이용료 -10 미만", "fee"),
         ("SELECT id FROM members LIMIT 3", "상위 3개", "limit"),
+        # words that only begin like a unit of time
+        ("SELECT id FROM members WHERE fee > 10", "이용료 10 초과 회원", "fee"),
+        ("SELECT id FROM members WHERE fee > 10", "이용료 10초과 회원", "fee"),
+        ("SELECT id FROM members LIMIT 5", "주문이 5 주문 이상", "limit"),
+        ("SELECT id FROM members LIMIT 30", "30 일반 회원", "limit"),
+        ("SELECT id FROM members LIMIT 3", "3 주인 이상", "limit"),
+        ("SELECT id FROM members WHERE fee >= 100", "100달러 이상 낸 회원", "fee"),
+        ("SELECT id FROM members LIMIT 5", "5 secondary members", "limit"),
         ("SELECT id FROM members OFFSET 5", "5개 건너뛰기", "offset"),
         (
             "SELECT m.id FROM members m WHERE m.zone = CAST('Oslo' AS TEXT)",
@@ -119,6 +127,13 @@ def test_field_descriptions_can_define_fixed_constants_without_a_rule():
         ("SELECT id FROM members WHERE fee > 30 LIMIT 30", "최근 30일 가입 회원"),
         ("SELECT id FROM members LIMIT 7", "last 7 days of members"),
         ("SELECT id FROM members LIMIT 2", "2 weeks of signups"),
+        ("SELECT id FROM members LIMIT 30", "30-day retention"),
+        # a unit with the endings of its word
+        ("SELECT id FROM members LIMIT 30", "최근 30일간의 가입 회원"),
+        ("SELECT id FROM members LIMIT 30", "가입한 지 30일이내인 회원과 30 일 지난 회원"),
+        ("SELECT id FROM members LIMIT 3", "3분기에 가입한, 가입 3년차 회원"),
+        ("SELECT id FROM members LIMIT 90", "90년대생 회원"),
+        ("SELECT id FROM members LIMIT 10", "10초 초과, 10시반부터 10시간씩"),
     ],
 )
 def test_numbers_in_date_or_duration_expressions_are_not_request_values(sql, question):

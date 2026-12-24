@@ -1,7 +1,9 @@
 """Deterministic scoring of one generation against a golden case. No LLM, no SQL strings."""
 
+import re
+from collections.abc import Iterator
 from dataclasses import replace
-from datetime import date, datetime, time
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -10,7 +12,8 @@ from pydantic import BaseModel
 
 from sidewit.domain.context import ContextDefinition
 from sidewit.domain.operation import SqlOperation
-from sidewit.eval.analysis import AnalysisError, SqlFacts, analyze
+from sidewit.domain.params import parse_date_time
+from sidewit.eval.analysis import AnalysisError, Comparison, Parameter, SqlFacts, analyze
 from sidewit.eval.cases import ConstraintExpectation, OperationExpectations
 from sidewit.validation.sql_validator import (
     CONTRACT_POLICY,
@@ -37,12 +40,12 @@ def score_operation(
     """Failures of an `ok` operation against `expect` (empty list: the case passes).
     `source` is the API's provenance: SQL compiled from a metric contract is re-checked with
     the policy Generate used for it. `tool` and `argument_sources` describe a saved Tool step."""
+    nulls = frozenset(name for name, value in operation.parameters.items() if value is None)
     if source == "tool":
         # An omitted optional input binds null; its uses must sit inside a null guard.
-        nullable = frozenset(n for n, v in operation.parameters.items() if v is None)
-        policy = replace(DEFAULT_POLICY, nullable_parameters=nullable)
+        policy = replace(DEFAULT_POLICY, nullable_parameters=nulls)
     else:
-        policy = {"metric": CONTRACT_POLICY}.get(source or "", GENERATE_POLICY)
+        policy = CONTRACT_POLICY if source == "metric" else GENERATE_POLICY
     validation = validate_sql_operation(
         operation.statement,
         operation.dialect,
@@ -57,7 +60,7 @@ def score_operation(
     ]
     failures += _provenance_failures(expect, source, tool, argument_sources or {})
     try:
-        facts = analyze(operation.statement, operation.dialect, context)
+        facts = analyze(operation.statement, operation.dialect, context, nulls)
     except AnalysisError as e:
         return failures + [Failure(expectation="analysis", detail=str(e))]
 
@@ -94,9 +97,8 @@ def score_operation(
     for ref in expect.group_by:
         if ref.lower() not in facts.group_by:
             fail("group_by", f"{ref} is not grouped")
-    for constraint in expect.constraints:
-        if not _has_constraint(constraint, facts, values, tz):
-            fail("constraints", _describe(constraint))
+    for detail in _constraint_failures(expect.constraints, facts, values, tz):
+        fail("constraints", detail)
     for param in expect.parameters:
         if not any(
             _same(param.value, actual, tz)
@@ -156,48 +158,81 @@ def _provenance_failures(
 
 
 _EXCLUDING = frozenset({"!=", "not in"})
+_LIST_OF_ONE = {"=": "in", "!=": "not in"}
 
 
-def _has_constraint(
-    expected: ConstraintExpectation, facts: SqlFacts, values: dict[str, Any], tz: ZoneInfo
+def _constraint_failures(
+    constraints: list[ConstraintExpectation],
+    facts: SqlFacts,
+    values: dict[str, Any],
+    tz: ZoneInfo,
+) -> Iterator[str]:
+    for expected in constraints:
+        field = expected.field.lower()
+        table = field.rpartition(".")[0]
+        met = [
+            any(_meets(expected, comparison, values, tz) for comparison in read.comparisons)
+            for read in facts.reads
+            if read.table == table
+        ]
+        if not any(met):
+            yield f"no condition {_describe(expected)}"
+        elif not all(met):
+            yield f"not every part of the answer has the condition {_describe(expected)}"
+        elif _excludes(expected):
+            # Leaving out one value keeps all others. Whatever else tests the field drops rows
+            # the question keeps, unless the case expects that test too.
+            others = [
+                _shown(test)
+                for test in facts.tests
+                if test.field == field
+                and test.op != "is not null"
+                and not any(_meets(other, test, values, tz) for other in constraints)
+            ]
+            if others:
+                yield f"{_describe(expected)} is not the only test: {'; '.join(sorted(others))}"
+
+
+def _excludes(expected: ConstraintExpectation) -> bool:
+    """Whether it names what to leave out."""
+    named = expected.value is not None or expected.parameter_value is not None or expected.parameter
+    return named and set(expected.ops()) <= _EXCLUDING
+
+
+def _meets(
+    expected: ConstraintExpectation, found: Comparison, values: dict[str, Any], tz: ZoneInfo
 ) -> bool:
-    field = expected.field.lower()
-    if expected.value is not None and set(expected.ops()) <= _EXCLUDING:
-        # Excluding one value: any other test of the same field drops rows the question
-        # keeps, whether `NOT IN (a, b)`, `<> a AND <> b`, `<> ALL(:xs)` or `= b`.
-        for comparison in facts.comparisons:
-            if comparison.field != field:
-                continue
-            if (
-                comparison.op not in _EXCLUDING
-                or comparison.parameter is not None
-                or comparison.opaque
-                or not all(_same(expected.value, v, tz) for v in comparison.literals)
-            ):
-                return False
-    for comparison in facts.comparisons:
-        if comparison.field != field or comparison.op not in expected.ops():
-            continue
-        if expected.value is not None:
-            # `IN (a, b)` is not `= a`: every listed literal must be the expected value.
-            literals = comparison.literals
-            if (
-                literals
-                and not comparison.opaque
-                and all(_same(expected.value, literal, tz) for literal in literals)
-            ):
-                return True
-        elif expected.parameter_value is not None:
-            if comparison.parameter in values and _same(
-                expected.parameter_value, values[comparison.parameter], tz
-            ):
-                return True
-        elif expected.parameter:
-            if comparison.parameter in values:
-                return True
+    ops, value = set(expected.ops()), expected.value
+    if isinstance(value, bool) and found.op == "=" and ops <= _EXCLUDING:
+        ops, value = {"="}, not value  # leaving out one boolean is asking for the other
+    if found.field != expected.field.lower() or not ops & {found.op, _LIST_OF_ONE.get(found.op)}:
+        return False
+    if value is not None:
+        # `IN (a, b)` is not `= a`: every listed operand must be the expected value.
+        return all(_same(value, operand, tz) for operand in found.operands)
+    if expected.parameter_value is None and not expected.parameter:
+        return True
+    # A list of several parameters stands for none of them.
+    bound = [
+        values[o.name] for o in found.operands if isinstance(o, Parameter) and o.name in values
+    ]
+    return len(bound) == len(found.operands) == 1 and (
+        expected.parameter_value is None or _same(expected.parameter_value, bound[0], tz)
+    )
+
+
+def _shown(test: Comparison) -> str:
+    if test.op == "other":
+        return f"{test.field} is used in another condition"
+    operands = []
+    for operand in test.operands:
+        if isinstance(operand, Parameter):
+            operands.append(f":{operand.name}")
+        elif operand is None:
+            operands.append("an expression")
         else:
-            return True
-    return False
+            operands.append(repr(operand) if isinstance(operand, str) else str(operand))
+    return f"{test.field} {test.op} {', '.join(operands)}".rstrip()
 
 
 def _describe(constraint: ConstraintExpectation) -> str:
@@ -210,7 +245,7 @@ def _describe(constraint: ConstraintExpectation) -> str:
         target = "a parameter"
     else:
         target = "anything"
-    return f"no condition {constraint.field} {ops} {target}"
+    return f"{constraint.field} {ops} {target}"
 
 
 def _same(expected: Any, actual: Any, tz: ZoneInfo) -> bool:
@@ -254,16 +289,21 @@ def _same_literal(forbidden: str, actual: Any, tz: ZoneInfo) -> bool:
     return number is not None and other is not None and number == other
 
 
+_LOCAL_TIME = re.compile(r"\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?)?")
+
+
 def _instant(value: Any, tz: ZoneInfo) -> datetime | None:
-    if not isinstance(value, str) or len(value) < 10 or value[4] != "-":
+    """A date-time; without an offset, and for a date (its midnight), in the Context timezone."""
+    if not isinstance(value, str):
+        return None
+    if (instant := parse_date_time(value)) is not None:
+        return instant
+    if not _LOCAL_TIME.fullmatch(value):
         return None
     try:
-        if len(value) == 10:
-            return datetime.combine(date.fromisoformat(value), time(), tz)
-        parsed = datetime.fromisoformat(value)
+        return datetime.fromisoformat(value).replace(tzinfo=tz)
     except ValueError:
         return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=tz)
 
 
 def _number(value: Any) -> Decimal | None:

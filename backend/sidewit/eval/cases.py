@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 
 from sidewit.domain.context import ContextDefinition, definition_issues, generation_issues
 from sidewit.domain.dialect import Dialect
+from sidewit.domain.operation import MAX_PLAN_OPERATIONS
 from sidewit.domain.params import InputType
 from sidewit.domain.period import is_timezone
 from sidewit.domain.tool import TOOL_NAME_PATTERN
@@ -24,8 +25,8 @@ class _Strict(BaseModel):
 
 
 class ConstraintExpectation(_Strict):
-    """A comparison on `field` that removes rows (WHERE, HAVING, inner-join ON; see
-    analysis.py for outer joins). `op` may list alternatives.
+    """A comparison on `field` that every row of the answer had to meet (see analysis.py). `op`
+    may list alternatives.
     At most one of `value` (SQL literal), `parameter_value` (bound parameter value) or
     `parameter` (any parameter) narrows the other side."""
 
@@ -79,9 +80,7 @@ class OperationExpectations(_Strict):
     forbidden_parameter_values: list[Any] = []  # e.g. Business Rule constants
     forbidden_literals: list[str] = []  # e.g. user values that must be parameters
     forbidden_constructs: list[Construct] = []
-    # Provenance of the operation. `tool` names the saved Tool it must reuse; for such a
-    # step, constraints see the Tool's SQL (an optional input's condition sits in a null
-    # guard), so check its values with `parameters` and `argument_sources`.
+    # Provenance of the operation. `tool` names the saved Tool it must reuse.
     origin: Literal["tool", "generated_sql", "metric"] | None = None
     tool: str | None = None
     argument_sources: dict[str, ArgumentSource] = {}
@@ -98,7 +97,9 @@ class OperationExpectations(_Strict):
 class Expectations(OperationExpectations):
     status: Literal["ok", "ambiguous", "unanswerable"]
     source: Literal["metric", "generated_sql", "plan"] | None = None
-    steps: list[OperationExpectations] | None = Field(default=None, min_length=1, max_length=5)
+    steps: list[OperationExpectations] | None = Field(
+        default=None, min_length=1, max_length=MAX_PLAN_OPERATIONS
+    )
 
     @model_validator(mode="after")
     def validate_steps(self):

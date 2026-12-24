@@ -2,6 +2,7 @@ import asyncio
 import os
 from pathlib import Path
 
+import asyncpg
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
@@ -47,6 +48,18 @@ def database_url() -> str:
 
     asyncio.run(recreate())
     return url.render_as_string(hide_password=False)
+
+
+@pytest.fixture
+async def connection(database_url):
+    """A connection to PostgreSQL in a transaction that leaves nothing behind."""
+    url = make_url(database_url).set(drivername="postgresql")
+    found = await asyncpg.connect(url.render_as_string(hide_password=False), statement_cache_size=0)
+    transaction = found.transaction()
+    await transaction.start()
+    yield found
+    await transaction.rollback()
+    await found.close()
 
 
 @pytest.fixture

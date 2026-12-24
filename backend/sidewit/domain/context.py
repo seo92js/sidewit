@@ -197,6 +197,18 @@ def allowed_value_issues(resource: Resource, field: ContextField) -> list[Issue]
     return issues
 
 
+def misfit_aliases(field: ContextField) -> tuple[list[str], list[str]]:
+    """Aliases spelled like a stored value, and aliases of a value that is not stored (known
+    only for a field that lists its values)."""
+    stored = [v for v in [*field.allowed_values, *field.known_values] if isinstance(v, str)]
+    stored_keys = {value_key(v) for v in stored}
+    lists_values = bool(field.allowed_values or field.known_values)
+    return (
+        sorted(a for a in field.value_aliases if value_key(a) in stored_keys),
+        sorted(a for a, v in field.value_aliases.items() if lists_values and v not in stored),
+    )
+
+
 def value_hint_issues(resource: Resource, field: ContextField) -> list[Issue]:
     """known_values and value_aliases must describe stored text values unambiguously."""
     ref = f"{resource.name}.{field.name}"
@@ -220,8 +232,6 @@ def value_hint_issues(resource: Resource, field: ContextField) -> list[Issue]:
             bad("invalid_known_values", f"Known values of '{ref}' must not be blank.")
         if len(set(keys)) != len(keys):
             bad("invalid_known_values", f"'{ref}' repeats a known value.")
-    stored = [v for v in [*field.allowed_values, *field.known_values] if isinstance(v, str)]
-    stored_keys = {value_key(v) for v in stored}
     alias_keys = [value_key(a) for a in field.value_aliases]
     if any(not k for k in alias_keys):
         bad("invalid_value_aliases", f"Aliases of '{ref}' must not be blank.")
@@ -232,17 +242,17 @@ def value_hint_issues(resource: Resource, field: ContextField) -> list[Issue]:
         bad("invalid_value_aliases", f"Aliases of '{ref}' must map to a non-blank value.")
     if set(targets) & set(alias_keys):
         bad("invalid_value_aliases", f"Aliases of '{ref}' must map to stored values, not aliases.")
-    if overlap := sorted(a for a in field.value_aliases if value_key(a) in stored_keys):
+    same, unknown = misfit_aliases(field)
+    if same:
         bad(
             "invalid_value_aliases",
-            f"Aliases of '{ref}' must differ from its stored values: {', '.join(overlap)}",
+            f"Aliases of '{ref}' must differ from its stored values: {', '.join(same)}",
         )
-    if (field.allowed_values or field.known_values) and (
-        unknown := sorted({v for v in field.value_aliases.values() if v not in stored})
-    ):
+    if unknown:
         bad(
             "invalid_value_aliases",
-            f"Aliases of '{ref}' must map to its allowed or known values: {', '.join(unknown)}",
+            f"Aliases of '{ref}' must map to its allowed or known values: "
+            + ", ".join(sorted({field.value_aliases[a] for a in unknown})),
         )
     return issues
 
@@ -298,9 +308,14 @@ def registered_constants(definition: ContextDefinition) -> list[RegisteredConsta
     ]
 
 
+def check_field_count(resources: int, fields: int) -> None:
+    """Part of check_context_size that a DDL import can apply before it has built them all."""
+    if resources > 100 or fields > 1000:
+        raise ValueError("Context supports at most 100 resources and 1000 fields.")
+
+
 def check_context_size(definition: ContextDefinition) -> None:
     """Bound write/generation inputs; keep reads available for inspection and recovery."""
-    if len(definition.resources) > 100 or sum(len(r.fields) for r in definition.resources) > 1000:
-        raise ValueError("Context supports at most 100 resources and 1000 fields.")
+    check_field_count(len(definition.resources), sum(len(r.fields) for r in definition.resources))
     if len(definition.model_dump_json().encode("utf-8")) > 128 * 1024:
         raise ValueError("Context definition exceeds 128 KiB of JSON.")

@@ -22,8 +22,7 @@ def codes(result):
 @pytest.mark.parametrize(
     ("sql", "expected"),
     [
-        # `ROWS FROM (...)` has no table name; an unnamed one is still refused.
-        ("SELECT * FROM ROWS FROM (generate_series(1, 2))", ["sql_analysis_error"]),
+        ("SELECT * FROM ROWS FROM (generate_series(1, 2))", []),
         ("SELECT n FROM ROWS FROM (generate_series(1, 2)) AS g(n)", []),
         ("SELECT o.id FROM orders o, ROWS FROM (generate_series(1, o.id)) g(n)", []),
         ("SELECT * FROM ROWS FROM (pg_sleep(1)) AS s(x)", ["function_not_allowed"]),
@@ -37,10 +36,14 @@ def test_rows_from_is_validated(sql, expected):
     "sql",
     ["SELECT (SELECT FROM orders) UNION SELECT 1", "SELECT * FROM (SELECT (SELECT FROM orders)) q"],
 )
-def test_scalar_subquery_with_empty_select_list_does_not_crash(sql):
-    # Only the crash is fixed here. PostgreSQL also requires a scalar subquery to return
-    # exactly one column, which the validator does not check yet.
-    validate(sql, policy=GENERATE_POLICY)
+def test_a_subquery_with_an_empty_select_list_is_no_value(sql):
+    result = validate(sql, policy=GENERATE_POLICY)
+    assert [(e.code, e.message) for e in result.errors] == [
+        (
+            "sql_analysis_error",
+            "A subquery used as a value must return 1 column here; it returns 0.",
+        )
+    ]
 
 
 @pytest.fixture

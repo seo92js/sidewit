@@ -3,138 +3,62 @@
 import re
 from collections.abc import Collection, Iterator
 
-import sqlglot
 from sqlglot import exp
-from sqlglot.errors import SqlglotError
-from sqlglot.optimizer.normalize_identifiers import normalize_identifiers
 from sqlglot.optimizer.scope import Scope, traverse_scope
-from sqlglot.tokens import TokenType
 
-from sidewit.domain.dialect import (
-    Dialect,
-    reserved_keyword,
-    to_sqlglot,
-)
+from sidewit.domain.dialect import Dialect
 from sidewit.domain.issue import Issue
-from sidewit.sql import COMMA_JOIN, parse_sql
-from sidewit.validation.checks.base import ValidatorBase
-
-_FORBIDDEN_NODES = (
-    exp.Insert,
-    exp.Update,
-    exp.Delete,
-    exp.Merge,
-    exp.Create,
-    exp.Drop,
-    exp.Alter,
-    exp.TruncateTable,
-    exp.Command,
+from sidewit.domain.operation import MAX_STATEMENT_CHARACTERS
+from sidewit.sql import (
+    MultipleStatementsError,
+    Query,
+    SqlError,
+    StatementNotAllowedError,
+    UnsupportedStringError,
+    parse_query,
+    render_sql,
 )
+from sidewit.validation.checks.base import ValidatorBase
+from sidewit.validation.functions import is_aggregate
+from sidewit.validation.sql_analysis import OutputColumn
 
 
 class StructureChecks(ValidatorBase):
-    # syntax ---------------------------------------------------------------------------
+    # syntax, statement_policy ---------------------------------------------------------
 
-    def _parse(self) -> exp.Expression | None:
+    def _parse(self) -> Query | None:
         self.checks.append("syntax")
-        if len(self.statement) > 64000:
-            self._error("sql_parse_error", "SQL exceeds 64000 characters.")
+        if len(self.statement) > MAX_STATEMENT_CHARACTERS:
+            self._error("sql_parse_error", f"SQL exceeds {MAX_STATEMENT_CHARACTERS} characters.")
             return None
         try:
-            statements = [s for s in parse_sql(self.statement, self.dialect) if s]
-        except SqlglotError as e:
-            self._error("sql_parse_error", f"SQL could not be parsed: {e}")
-            return None
-        if not statements:
-            self._error("sql_parse_error", "SQL statement is empty.")
-            return None
-        if len(statements) > 1:
-            self._error(
-                "multiple_statements",
-                f"Exactly one statement is allowed; found {len(statements)}.",
-            )
-            return None
-        # Dollar strings have literal contents. Escape/Unicode strings require a complete
-        # PostgreSQL decoder; fail closed instead of letting them bypass value policies.
-        for node in list(statements[0].walk()):
-            if isinstance(node, exp.RawString):
-                node.replace(exp.Literal.string(node.this))
-            elif isinstance(node, (exp.ByteString, exp.UnicodeString)):
-                self._error(
-                    "unsupported_string_literal",
-                    "Escape and Unicode SQL strings are unsupported; use a bound parameter "
-                    "or an ordinary quoted string.",
-                )
-        if (problem := _grammar_problem(statements[0], self.statement, self.dialect)) is not None:
-            self._error("sql_parse_error", problem)
-            return None
-        # 'to'<newline>'day' is one constant to PostgreSQL ('today'); SQLGlot keeps the parts
-        # in a Concat (CONCAT() is marked safe). Every value check must see the whole text.
-        for node in list(statements[0].find_all(exp.Concat)):
-            parts = node.expressions
-            if (
-                not node.args.get("safe")
-                and parts
-                and all(isinstance(p, exp.Literal) and p.is_string for p in parts)
-            ):
-                node.replace(exp.Literal.string("".join(p.this for p in parts)))
-        # Fold unquoted identifiers as PostgreSQL does; every later check (and error refs)
-        # sees the names the database would resolve.
-        ast = normalize_identifiers(statements[0], dialect=self.dialect)
-        # SQLGlot misreads unsupported syntax such as `TABLE t` as names; PostgreSQL never
-        # accepts an unquoted reserved keyword as a table, column or FROM alias.
-        for name in _leading_names(ast):
-            if not name.quoted and reserved_keyword(name.name, self.sidewit_dialect):
-                self._error(
-                    "sql_parse_error",
-                    f"'{name.name.upper()}' is a reserved keyword here; this syntax is not "
-                    "supported. Quote the name if it is a column or table.",
-                    name.name,
-                )
-                return None
-        return ast
-
-    # statement_policy -----------------------------------------------------------------
-
-    def _check_statement_policy(self, ast: exp.Expression) -> bool:
-        """Returns False when the top-level statement is not a query at all, in which case
-        the remaining checks are meaningless."""
-        self.checks.append("statement_policy")
-        root = ast.unnest() if isinstance(ast, exp.Subquery) else ast
-        if not isinstance(root, (exp.Select, exp.SetOperation)):
-            self._error(
-                "statement_not_allowed",
-                f"Only SELECT queries are allowed; got {root.key.upper()}.",
-            )
-            return False
-
-        for node in ast.find_all(*_FORBIDDEN_NODES):
-            self._error(
-                "statement_not_allowed",
-                f"{node.key.upper()} is not allowed inside a query.",
-            )
-        for select in ast.find_all(exp.Select):
-            if select.args.get("into"):
-                self._error("statement_not_allowed", "SELECT INTO is not allowed.")
-            if select.args.get("locks"):
-                self._error(
-                    "statement_not_allowed", "Locking clauses (FOR UPDATE/SHARE) are not allowed."
-                )
-        return True
+            query = parse_query(self.statement, self.dialect)
+        except StatementNotAllowedError as e:
+            self.checks.append("statement_policy")
+            self._error("statement_not_allowed", str(e))
+        except MultipleStatementsError as e:
+            self._error("multiple_statements", str(e))
+        except UnsupportedStringError as e:
+            self._error("unsupported_string_literal", str(e))
+        except SqlError as e:
+            self._error("sql_parse_error", str(e))
+        else:
+            self.checks.append("statement_policy")
+            return query
+        return None
 
     # resources ------------------------------------------------------------------------
 
     def _check_resources(self, ast: exp.Expression) -> None:
         self.checks.append("resources")
-        self.errors += resource_issues(ast, self.fields, self.sidewit_dialect)
+        self.errors += resource_issues(ast, self.fields, self.dialect)
 
     # fields ---------------------------------------------------------------------------
 
     def _check_fields(self, scopes: list[Scope]) -> None:
         self.checks.append("fields")
         for scope in scopes:
-            if isinstance(scope.expression, exp.SetOperation):
-                self._check_set_order(scope.expression)
+            output_references = self._check_output_references(scope)
             for problem in self.analysis.using_problems(scope):
                 if problem.ambiguous:
                     code, issue = "ambiguous_field", "appears more than once"
@@ -147,6 +71,8 @@ class StructureChecks(ValidatorBase):
                     problem.name,
                 )
             for column in self.analysis.owned(scope, exp.Column):
+                if id(column) in output_references:
+                    continue
                 if column.is_star:
                     if (
                         column.table
@@ -167,7 +93,7 @@ class StructureChecks(ValidatorBase):
             # `schema.table.column`: schema-qualified names are outside the Context policy.
             self._error(
                 "unknown_resource",
-                f"'{column.sql(dialect=self.dialect)}' is schema-qualified; refer to the "
+                f"'{render_sql(column, self.dialect)}' is schema-qualified; refer to the "
                 "column through its table or alias.",
                 column.table,
             )
@@ -216,9 +142,9 @@ class StructureChecks(ValidatorBase):
                 return
             if matches or opaque:
                 return
-            if current is scope and self._is_output_reference(scope, column):
+        if (source := self.analysis.find_source(scope, name, column)) is not None:
+            if self.analysis.only_column(source) is not None:
                 return
-        if self.analysis.find_source(scope, name, column) is not None:
             # PostgreSQL reads a bare table alias as the whole row (every column). Value
             # policies cannot follow a row value, so it is not accepted.
             self._error(
@@ -234,74 +160,61 @@ class StructureChecks(ValidatorBase):
             column.name,
         )
 
-    def _check_set_order(self, query: exp.SetOperation) -> None:
-        """PostgreSQL sorts a UNION/INTERSECT/EXCEPT only by output names or positions."""
-        order = query.args.get("order")
-        for ordered in order.expressions if order else []:
-            item = ordered.this.unnest()
-            if not (
-                isinstance(item, exp.Column) or (isinstance(item, exp.Literal) and item.is_int)
-            ):
+    def _check_output_references(self, scope: Scope) -> set[int]:
+        """ORDER BY, GROUP BY and DISTINCT ON items that PostgreSQL looks up in the select list
+        (parse_clause.c, findTargetlistEntrySQL92): a constant is a position there, and a bare
+        name an output column, in GROUP BY only if no column of FROM has it. Any other item is
+        an expression on the columns of FROM. Returns the ids of the names of output columns."""
+        outputs = self.analysis.outputs(scope)
+        named = self.analysis.named_outputs(scope)
+        in_set = isinstance(scope.expression, exp.SetOperation)
+        references = set()
+        for clause, item in _list_items(scope.expression):
+            found: list[OutputColumn] = []
+            if isinstance(item, exp.Column) and not item.table:
+                if clause != "GROUP BY" or not self.analysis.candidates(scope, None, item.name)[0]:
+                    found = [output for output in named if output.name == item.name]
+                if len(found) > 1 and (in_set or not self.analysis.same_value(found)):
+                    self._error(
+                        "ambiguous_field",
+                        f"{clause} '{item.name}' names more than one output column.",
+                        item.name,
+                    )
+                if found:
+                    references.add(id(item))
+            elif (constant := _constant(item)) is not None:
+                position = int(constant) if _WHOLE_NUMBER.fullmatch(constant) else 0
+                if position > 0 and (outputs is None or position <= len(outputs)):
+                    found = outputs[position - 1 : position] if outputs else []
+                else:
+                    self._error(
+                        "sql_analysis_error",
+                        f"{clause} position {constant} is not in the select list.",
+                    )
+                    continue
+            if in_set and outputs is not None and not found:
+                references |= {id(column) for column in item.find_all(exp.Column)}
                 self._error(
                     "sql_analysis_error",
                     "ORDER BY of UNION/INTERSECT/EXCEPT takes only output column names or "
                     "positions.",
                 )
+            grouped = found[0].expression if found else item
+            if clause == "GROUP BY" and grouped is not None and self._computes(scope, grouped):
+                self._error(
+                    "sql_analysis_error",
+                    f"GROUP BY {render_sql(item, self.dialect)} has an aggregate or window "
+                    "function, which is computed after grouping.",
+                )
+        return references
 
-    def _is_output_reference(self, scope: Scope, column: exp.Column) -> bool:
-        """PostgreSQL resolves an output column name only as a whole GROUP BY / ORDER BY /
-        DISTINCT ON item of the same query (not inside an expression such as `a + 1`)."""
-        query = scope.expression
-        if column.table:
-            return False
-        item: exp.Expression = column
-        while isinstance(item.parent, exp.Paren):
-            item = item.parent
-        holder = item.parent
-        if isinstance(holder, exp.Ordered):
-            order = holder.parent
-            clause = order if holder.this is item and isinstance(order, exp.Order) else None
-        elif isinstance(holder, exp.Distinct) or (
-            isinstance(holder, exp.Tuple) and isinstance(holder.parent, exp.Distinct)
-        ):
-            # DISTINCT ON (a, b): sqlglot keeps the list in a Tuple under Distinct's `on`.
-            distinct = holder.parent if isinstance(holder, exp.Tuple) else holder
-            target = holder if isinstance(holder, exp.Tuple) else item
-            clause = (
-                distinct
-                if isinstance(distinct, exp.Distinct) and distinct.args.get("on") is target
-                else None
-            )
-        else:
-            # GROUP BY a, ROLLUP (a), CUBE (a), GROUPING SETS ((a), (a, b))
-            while isinstance(
-                holder, exp.Tuple | exp.Paren | exp.Rollup | exp.Cube | exp.GroupingSets
-            ):
-                holder = holder.parent
-            clause = holder if isinstance(holder, exp.Group) else None
-        if clause is None or clause.parent is not query:
-            return False
-        outputs = self.analysis.outputs(scope)
-        if not isinstance(query, exp.Select):
-            return outputs is None or column.name in {c.name for c in outputs}
-        if outputs is None:  # unknown star expansion: explicit aliases only
-            return column.name in {e.alias for e in query.expressions if e.alias}
-        named = [c for c in outputs if c.name == column.name]
-        if len(named) != 1:  # PostgreSQL: absent, or ambiguous
-            return False
-        target = named[0].expression
-        if (
-            isinstance(clause, exp.Group)
-            and target is not None
-            and target.find(exp.AggFunc, exp.Window)
-        ):
-            self._error(
-                "sql_analysis_error",
-                f"GROUP BY '{column.name}' refers to an output with an aggregate or window "
-                "function.",
-                column.name,
-            )
-        return True
+    def _computes(self, scope: Scope, expression: exp.Expression) -> bool:
+        """With an aggregate or window function of this query, not of a subquery."""
+        return any(
+            self.analysis.scope_of(node) is scope
+            for node in expression.walk()
+            if isinstance(node, exp.Window) or is_aggregate(node)
+        )
 
     # relations (warning) --------------------------------------------------------------
 
@@ -352,7 +265,7 @@ def resource_issues(
         if not _is_named_table(table):
             continue
         if table.args.get("db") is not None or table.args.get("catalog") is not None:
-            name = table.sql(dialect=to_sqlglot(dialect))
+            name = render_sql(table, dialect)
             issues.append(
                 Issue(
                     code="unknown_resource",
@@ -372,61 +285,40 @@ def resource_issues(
     return issues
 
 
-def _grammar_problem(ast: exp.Expression, statement: str, dialect: str) -> str | None:
-    """Syntax SQLGlot accepts but PostgreSQL rejects, so a Tool would fail when executed."""
-    for join in ast.find_all(exp.Join):
-        if join.meta.get(COMMA_JOIN):
-            if not isinstance(join.parent, exp.Select):
-                # `(a, b)` or `a JOIN b, c ON ...`: commas separate top-level FROM items only.
-                return "A comma may separate only top-level FROM items, not join operands."
-            continue
-        qualified = bool(join.args.get("on") or join.args.get("using"))
-        if join.kind == "CROSS" or join.method == "NATURAL":
-            if qualified:
-                kind = "CROSS" if join.kind == "CROSS" else "NATURAL"
-                return f"{kind} JOIN takes no ON or USING clause."
-        elif not qualified:
-            return "JOIN requires an ON or USING clause (use CROSS JOIN for a cross product)."
-    for subquery in ast.find_all(exp.Subquery):
-        if _bad_parentheses(subquery):
-            return "Parentheses in FROM may only enclose a JOIN or a subquery."
-    # PostgreSQL joins adjacent string constants only across a newline; `'a' 'b'` on one line
-    # is a syntax error that SQLGlot reads as a concatenation.
-    tokens = sqlglot.tokenize(statement, read=dialect)
-    for first, second in zip(tokens, tokens[1:], strict=False):
-        if first.token_type == second.token_type == TokenType.STRING:
-            # `--` comments count as whitespace here; block comments do not.
-            gap = re.sub(r"--[^\n\r]*", "", statement[first.end + 1 : second.start])
-            if gap.strip() or not any(c in gap for c in "\n\r"):
-                return (
-                    "Adjacent string constants must be separated by a newline; use || to "
-                    "concatenate on one line."
-                )
-    return None
+def _list_items(query: exp.Expression) -> Iterator[tuple[str, exp.Expression]]:
+    """(clause, item) of GROUP BY, DISTINCT ON and ORDER BY."""
 
-
-def _bad_parentheses(node: exp.Subquery) -> bool:
-    """`FROM (t)`, `FROM ((SELECT 1) q)` and `FROM (f(x))`: PostgreSQL parenthesizes only a
-    join or a query, which SQLGlot does not enforce."""
-    inner = node.this
-    if isinstance(inner, exp.Subquery):
-        return bool(inner.alias) or _bad_parentheses(inner)
-    if isinstance(inner, exp.Table):
-        return not inner.args.get("joins")
-    return False
-
-
-def _leading_names(ast: exp.Expression) -> Iterator[exp.Identifier]:
-    """The first identifier of each column, table and FROM-alias name. Names after a dot and
-    output labels may be keywords."""
-    for node in ast.find_all(exp.Column, exp.Table, exp.TableAlias):
-        if isinstance(node, exp.Column | exp.Table):
-            # `ROWS FROM (...)` parses as a Table with no name parts.
-            first = node.parts[0] if node.parts else None
+    def grouped(item: exp.Expression) -> Iterator[exp.Expression]:
+        item = item.unnest()
+        if isinstance(item, exp.Tuple | exp.Rollup | exp.Cube | exp.GroupingSets):
+            for part in item.expressions:
+                yield from grouped(part)
         else:
-            first = node.this
-        if isinstance(first, exp.Identifier):
-            yield first
+            yield item
+
+    if group := query.args.get("group"):
+        for item in group.expressions:
+            yield from (("GROUP BY", part) for part in grouped(item))
+    distinct = query.args.get("distinct")  # of UNION: a boolean
+    if isinstance(distinct, exp.Distinct) and (on := distinct.args.get("on")) is not None:
+        yield from (("DISTINCT ON", item.unnest()) for item in on.expressions)
+    if order := query.args.get("order"):
+        yield from (("ORDER BY", item.this.unnest()) for item in order.expressions)
+
+
+_WHOLE_NUMBER = re.compile(r"-?[0-9]+")
+
+
+def _constant(item: exp.Expression) -> str | None:
+    """The text of a constant. PostgreSQL's parser makes one of `- 1`."""
+    if isinstance(item, exp.Neg):
+        number = item.this.unnest()
+        return f"-{number.this}" if number.is_number else None
+    if isinstance(item, exp.Null):
+        return "NULL"
+    if not isinstance(item, exp.Literal):
+        return None
+    return f"'{item.this}'" if item.is_string else item.this
 
 
 def _is_named_table(table: exp.Table) -> bool:

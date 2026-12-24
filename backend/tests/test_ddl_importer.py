@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from sidewit.ddl.importer import DdlParseError, import_ddl
@@ -43,6 +45,16 @@ def field(definition: ContextDefinition, ref: str):
 
 def relations(definition: ContextDefinition) -> list[tuple[str, str]]:
     return [(r.from_, r.to) for r in definition.relations]
+
+
+def columns(definition: ContextDefinition, table: str) -> list[tuple[str, str]]:
+    resource = definition.find_resource(table)
+    assert resource is not None
+    return [(f.name, f.type) for f in resource.fields]
+
+
+def codes(result) -> list[str]:
+    return [w.code for w in result.warning_details]
 
 
 def test_parses_resources_fields_and_types():
@@ -168,9 +180,40 @@ def test_duplicate_table_and_column_keep_first():
     assert len([w.message for w in result.warning_details]) == 2
 
 
-def test_parse_error():
-    with pytest.raises(DdlParseError):
-        run("CREATE TABLE (")
+@pytest.mark.parametrize(
+    ("ddl", "message"),
+    [
+        ("CREATE TABLE (", "Line 1: expected a table name, found '('."),
+        ("CREATE TABLE t (id int\n", "Line 1: this parenthesis is not closed."),
+        ("CREATE TABLE t (\n  id int,\n);", "Line 2: nothing between two commas or after the "),
+        ("CREATE TABLE t (id int,, x int);", "Line 1: nothing between two commas or after the "),
+        ("CREATE TABLE t (\n  id\n);", "Line 2: expected a type, found the end."),
+        ("CREATE TABLE t (id NOT NULL);", "Line 1: expected a type, found 'NOT'."),
+        ("CREATE TABLE t (\n order int);", "Line 2: expected a column name (a keyword needs doub"),
+        ("CREATE TABLE user (id int);", "Line 1: expected a table name (a keyword needs double q"),
+        ("CREATE TABLE t (id int, CONSTRAINT x);", "Line 1: expected a constraint, found the end."),
+        ("CREATE TABLE t (id int, FOREIGN KEY (id));", "Line 1: expected REFERENCES, found the en"),
+        ("CREATE TABLE t (id int, PRIMARY KEY (id id));", "Line 1: expected a comma or ), found '"),
+        ("CREATE TYPE m AS ENUM ('a', b);", "Line 1: expected a string, found 'b'."),
+        ("CREATE TYPE m AS ENUM ('a'\n 'b' 'c');", "Line 2: expected a comma or ), found 'c'."),
+        ("CREATE TYPE m AS ENUM (E'a');", "Line 1: expected a string without a prefix such as E'"),
+        ("ALTER TYPE m RENAME VALUE 'a' 'b';", "Line 1: expected TO, found 'b'."),
+        ("CREATE TABLE s. (id int);", "Line 1: expected a table name, found '('."),
+        ("CREATE TABLE t (id int, PRIMARY KEY id);", "Line 1: expected (, found 'id'."),
+        ("CREATE TYPE m AS ENUM ('a')\n x;", "Line 2: expected the end of the statement, found '"),
+        ("ALTER TYPE m ADD VALUE 'a' FIRST;", "Line 1: expected the end of the statement, found '"),
+        ("CREATE TABLE t (a int) INHERITS (b c);", "Line 1: expected a comma or ), found 'c'."),
+        ("CREATE TABLE t (\n a varchar(max));", "Line 2: expected a whole number, found 'max'."),
+        ("CREATE TABLE t (a int[3);", "Line 1: expected ], found the end."),
+        ("CREATE TABLE t (a numeric(p + 1));", "Line 1: the parentheses after a type hold only c"),
+        ("SELECT 1;\n\nCRAETE TABLE t (id int);", "Line 3: 'CRAETE' does not start a PostgreSQL "),
+    ],
+)
+def test_syntax_errors_name_the_line(ddl, message):
+    with pytest.raises(DdlParseError) as error:
+        run(ddl)
+    assert str(error.value).startswith(message)
+    assert "\x1b" not in str(error.value)
 
 
 EXISTING = ContextDefinition.model_validate(
@@ -482,3 +525,320 @@ def test_search_path_is_reported_as_not_evaluated(statement):
 def test_other_settings_are_not_reported_as_search_path(statement):
     result = run(statement + " CREATE TABLE a (id bigint);")
     assert not any("Ignored SET search_path" in w.message for w in result.warning_details)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "CREATE UNIQUE INDEX ON ONLY public.a USING btree (id DESC NULLS LAST) INCLUDE (x)",
+        "COMMENT ON CONSTRAINT a_pk ON public.a IS 'x; y'",
+        "COMMENT ON COLUMN public.a.id IS 'digits\n\\d+ ('",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$",
+        "CREATE FUNCTION f(x int) RETURNS int BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; END",
+        "CREATE TRIGGER t BEFORE UPDATE OF id ON public.a FOR EACH ROW EXECUTE FUNCTION f()",
+        "CREATE POLICY p ON public.a USING (id = current_setting('x')::int)",
+        "CREATE STATISTICS s (ndistinct) ON id, x FROM public.a",
+        "CREATE SEQUENCE s AS integer START WITH 1 CACHE 1 OWNED BY public.a.id",
+        "CREATE VIEW v AS SELECT id FROM a WHERE x = 'CREATE TABLE z (i int);'",
+        "CREATE TYPE address AS (street text, zip text)",
+        "CREATE DOMAIN score AS integer CHECK (VALUE >= 0)",
+        "CREATE TABLE made AS SELECT 1 AS id",
+        "CREATE TABLE made (id, x) AS SELECT 1, 'x'",
+        "CREATE TABLE typed OF address",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE app GRANT SELECT ON TABLES TO viewer",
+        "ALTER TABLE ALL IN TABLESPACE x SET TABLESPACE y",
+        "GRANT SELECT ON TABLE public.a TO viewer",
+        "SELECT pg_catalog.setval('s', 1, false)",
+        "INSERT INTO a VALUES (1, 'x''; DROP TABLE b')",
+        "DO $body$ BEGIN CREATE TABLE inner_table (id int); END $body$",
+    ],
+)
+def test_a_statement_that_is_not_read_leaves_the_others_alone(statement):
+    result = run(f"CREATE TABLE a (id int, x text);\n{statement};\nCREATE TABLE b (id int);")
+    assert [r.name for r in result.definition.resources] == ["a", "b"]
+    assert codes(result) == ["ignored_statement"]
+
+
+def test_a_schema_and_its_pg_dump_import_alike():
+    results = []
+    for name in ("shop.sql", "shop_pg_dump.sql"):
+        script = (Path(__file__).parent / "data" / name).read_text()
+        result = run(script)
+        assert definition_issues(result.definition) == []
+        assert result.pending_foreign_keys == []
+        tables = {r.name: r.model_dump() for r in result.definition.resources}
+        results.append((tables, sorted(relations(result.definition))))
+    assert results[0] == results[1]
+    tables, links = results[0]
+    assert sorted(tables) == [
+        *["accounts", "clicks", "events", "orders", "orders_archive", "readings", "users"]
+    ]
+    assert links == [("orders.created_by", "accounts.id"), ("orders.user_id", "users.id")]
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "CREATE TABLE users (id uuid PRIMARY KEY);"
+        "CREATE TABLE orders (user_id uuid REFERENCES auth.users(id));",
+        "CREATE TABLE users (id uuid PRIMARY KEY);"
+        "CREATE TABLE orders (user_id uuid, FOREIGN KEY (user_id) REFERENCES auth.users);",
+        "CREATE TABLE public.users (id uuid PRIMARY KEY); CREATE TABLE orders (user_id uuid);"
+        "ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES auth.users(id);",
+        "CREATE TABLE auth.users (id uuid PRIMARY KEY);"
+        "CREATE TABLE orders (user_id uuid REFERENCES users(id));",
+        "CREATE TABLE users (id uuid PRIMARY KEY); CREATE TABLE orders (user_id uuid);"
+        "ALTER TABLE app.orders ADD FOREIGN KEY (user_id) REFERENCES users(id);",
+    ],
+)
+def test_a_foreign_key_to_a_table_of_another_schema_is_not_a_relation(ddl):
+    result = run(ddl)
+    assert relations(result.definition) == []
+    assert result.pending_foreign_keys == []
+    assert codes(result).count("schema_mismatch") == 1
+
+
+def test_changes_to_a_table_of_another_schema_are_not_applied():
+    result = run("CREATE TABLE users (id uuid); ALTER TABLE auth.users ADD PRIMARY KEY (id);")
+    assert not field(result.definition, "users.id").primary_key
+    assert [w.message for w in result.warning_details] == [
+        "Ignored PRIMARY KEY on 'auth.users': in this Context, 'users' is 'public.users'."
+    ]
+
+
+def test_a_pending_foreign_key_remembers_the_schema_it_names():
+    first = run("CREATE TABLE orders (user_id uuid REFERENCES auth.users(id));")
+    assert [fk.ref_table for fk in first.pending_foreign_keys] == ["auth.users"]
+
+    def then(ddl):
+        return import_ddl(first.definition, ddl, "postgresql", "merge", first.pending_foreign_keys)
+
+    same = then("CREATE TABLE auth.users (id uuid PRIMARY KEY);")
+    assert relations(same.definition) == [("orders.user_id", "users.id")]
+    other = then("CREATE TABLE users (id uuid PRIMARY KEY);")
+    assert relations(other.definition) == [] and "schema_mismatch" in codes(other)
+
+
+def test_tables_of_several_schemas_with_one_name_are_not_guessed():
+    # Neither table is created here, so the Context's `users` could be either one.
+    existing = run("CREATE TABLE users (id uuid PRIMARY KEY);").definition
+    result = run(
+        "CREATE TABLE orders (a uuid REFERENCES auth.users(id), b uuid REFERENCES users(id));"
+        "ALTER TABLE auth.users ADD PRIMARY KEY (id);",
+        existing,
+    )
+    assert relations(result.definition) == []
+    assert [fk.ref_table for fk in result.pending_foreign_keys] == ["auth.users", "users"]
+    assert "ambiguous_table" in codes(result)
+    alone = run("CREATE TABLE orders (a uuid REFERENCES auth.users(id));", existing)
+    assert relations(alone.definition) == [("orders.a", "users.id")]
+
+
+def test_like_and_inherits_bring_the_columns_of_the_other_table():
+    result = run("""
+        CREATE TABLE base (id bigint PRIMARY KEY, kind text NOT NULL);
+        CREATE TABLE part (url text) INHERITS (base);
+        CREATE TABLE copy (first int, LIKE base INCLUDING ALL, last int);
+    """)
+    assert columns(result.definition, "part") == [
+        *[("id", "bigint"), ("kind", "text"), ("url", "text")]
+    ]
+    assert columns(result.definition, "copy") == [
+        *[("first", "int"), ("id", "bigint"), ("kind", "text"), ("last", "int")]
+    ]
+    assert field(result.definition, "copy.id").primary_key
+    assert not field(result.definition, "part.id").primary_key
+    assert not field(result.definition, "part.kind").nullable
+    assert codes(result) == []
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        "CREATE TABLE part (url text) INHERITS (base);",
+        "CREATE TABLE part (LIKE base, url text);",
+        "CREATE TABLE auth.base (id int); CREATE TABLE part (LIKE base, url text);",
+        "CREATE TABLE part (url text) INHERITS (base); CREATE TABLE base (id int);",
+    ],
+)
+def test_columns_of_a_table_that_is_not_there_are_reported(ddl):
+    result = run(ddl)
+    assert columns(result.definition, "part") == [("url", "text")]
+    assert "missing_source_table" in codes(result)
+
+
+def test_partitions_are_not_tables_of_their_own():
+    result = run("""
+        CREATE TABLE m (id int, at date) PARTITION BY RANGE (at);
+        CREATE TABLE m_1 PARTITION OF m FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+        CREATE TABLE m_2 (id int, at date);
+        ALTER TABLE ONLY m ATTACH PARTITION m_2 DEFAULT;
+        ALTER TABLE ONLY m_2 ADD CONSTRAINT m_2_pk PRIMARY KEY (id);
+        CREATE TABLE lone (id int);
+        ALTER TABLE elsewhere ATTACH PARTITION lone DEFAULT;
+    """)
+    assert [r.name for r in result.definition.resources] == ["m", "lone"]
+    assert set(codes(result)) == {"ignored_statement"}
+
+
+def test_a_clause_that_is_not_known_is_reported_and_the_rest_is_read():
+    result = run(
+        "CREATE TABLE t (id int SPARKLE NOT NULL, a text GLOW (1, 2) CHECK (a IN ('x')), "
+        "PRIMARY KEY (id) TWINKLE) SHINE (x = 1) WITH (fillfactor = 70);"
+    )
+    assert field(result.definition, "t.id").primary_key
+    assert field(result.definition, "t.a").allowed_values == ["x"]
+    assert [(w.code, w.message) for w in result.warning_details] == [
+        (
+            "ignored_clause",
+            "Ignored in CREATE TABLE 't': SHINE; (x = 1); id: SPARKLE; a: GLOW; a: (1, 2); TWINKLE",
+        )
+    ]
+
+
+def test_words_of_other_databases_after_a_type_are_reported():
+    result = run("CREATE TABLE t (id int(11) unsigned NOT NULL, a double DEFAULT 1);")
+    assert columns(result.definition, "t") == [("id", "int"), ("a", "double")]
+    assert field(result.definition, "t.id").nullable is False
+    assert [w.message for w in result.warning_details] == [
+        "Ignored in CREATE TABLE 't': id: (11); id: unsigned"
+    ]
+
+
+def test_words_after_a_key_that_is_added_later_are_reported():
+    result = run("""
+        CREATE TABLE a (id int, b_id int);
+        CREATE TABLE b (id int PRIMARY KEY);
+        ALTER TABLE a ADD PRIMARY KEY (id) TWINKLE, ADD FOREIGN KEY (b_id) REFERENCES b GLOW (1);
+    """)
+    assert field(result.definition, "a.id").primary_key
+    assert relations(result.definition) == [("a.b_id", "b.id")]
+    assert [(w.code, w.message) for w in result.warning_details] == [
+        ("ignored_clause", "Ignored in ALTER TABLE 'a': TWINKLE; GLOW (1)")
+    ]
+
+
+@pytest.mark.parametrize("name", ["mood", "variant", "object", '"Mood"', '"int4 "', "app.mood"])
+def test_a_column_has_the_values_of_its_enum_whatever_the_name(name):
+    result = run(
+        f"CREATE TYPE {name} AS ENUM ('ok', 'bad'); CREATE TABLE t (a {name}, b {name}[]);"
+    )
+    assert field(result.definition, "t.a").allowed_values == ["ok", "bad"]
+    assert columns(result.definition, "t") == [("a", name), ("b", f"{name}[]")]
+    assert codes(result) == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "OWNER TO app",
+        "ENABLE ROW LEVEL SECURITY",
+        "ADD CONSTRAINT u UNIQUE (id)",
+        "ADD EXCLUDE USING gist (id WITH =)",
+        "CLUSTER ON a_idx",
+        "SET (fillfactor = 70)",
+        "SET LOGGED",
+        "REPLICA IDENTITY FULL",
+        "VALIDATE CONSTRAINT c",
+    ],
+)
+def test_an_alter_that_keeps_the_columns_is_only_an_ignored_statement(change):
+    result = run(f"CREATE TABLE a (id int); ALTER TABLE ONLY a {change};")
+    assert codes(result) == ["ignored_statement"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "ADD COLUMN x int",
+        "ADD x int NOT NULL",
+        "ADD CHECK (id IN (1, 2))",
+        "ADD CONSTRAINT k PRIMARY KEY USING INDEX a_idx",
+        "DROP COLUMN id",
+        "DROP CONSTRAINT k",
+        "ALTER COLUMN id TYPE bigint USING id::bigint",
+        "ALTER id SET NOT NULL",
+        "RENAME COLUMN id TO key",
+        "RENAME TO b",
+        "INHERIT parent",
+        "SET SCHEMA app",
+    ],
+)
+def test_an_alter_that_changes_the_columns_is_reported(change):
+    result = run(f"CREATE TABLE a (id int); ALTER TABLE a {change};")
+    assert columns(result.definition, "a") == [("id", "int")]
+    assert codes(result) == ["unsupported_alter"]
+
+
+def test_enum_labels_added_and_renamed_later_are_followed():
+    result = run("""
+        CREATE TABLE t (a mood, b app.mood);
+        CREATE TYPE mood AS ENUM ('ok', 'bad');
+        ALTER TYPE mood ADD VALUE 'fine' BEFORE 'bad';
+        ALTER TYPE public.mood ADD VALUE IF NOT EXISTS 'ok';
+        ALTER TYPE mood ADD VALUE 'good' AFTER 'ok';
+        ALTER TYPE mood RENAME VALUE 'bad' TO 'sad';
+        ALTER TYPE app.mood ADD VALUE 'other';
+        ALTER TYPE mood OWNER TO app;
+    """)
+    assert field(result.definition, "t.a").allowed_values == ["ok", "good", "fine", "sad"]
+    assert field(result.definition, "t.b").allowed_values == []
+    assert codes(result) == ["ignored_statement", "ignored_statement"]
+
+
+def test_what_a_replaced_schema_breaks_is_reported_before_saving():
+    existing = ContextDefinition.model_validate(
+        {
+            **RULED.model_dump(by_alias=True),
+            "metrics": [
+                {
+                    "id": "paid_orders",
+                    "description": "Paid orders",
+                    "resource": "orders",
+                    "aggregate": {"kind": "row_count"},
+                    "fixed_filters": [{"field": "orders.paid", "op": "=", "value": True}],
+                }
+            ],
+        }
+    )
+    assert definition_issues(existing) == []
+    result = run("CREATE TABLE orders (id int, status text);", existing, "replace")
+    assert {i.code for i in definition_issues(result.definition)} == {
+        "invalid_metric_contract",
+        "invalid_rule_condition",
+    }
+    assert codes(result) == ["rule_condition_invalid", "metric_invalid"]
+
+
+@pytest.mark.parametrize(
+    "ddl",
+    [
+        # Every table copies all earlier ones, with their keys and CHECKs.
+        "CREATE TABLE a0 (c int PRIMARY KEY, d int CHECK (d IN (1, 2)));"
+        + "".join(
+            f"CREATE TABLE a{i} ({', '.join(f'LIKE a{j} INCLUDING ALL' for j in range(i))});"
+            for i in range(1, 100)
+        ),
+        "CREATE TABLE a0 (c int CHECK (c IN (1, 2)));"
+        + "".join(
+            f"CREATE TABLE a{i} () INHERITS ({', '.join(f'a{j}' for j in range(i))});"
+            for i in range(1, 100)
+        ),
+        "CREATE TABLE t (a int, " + "CHECK (a = 1), " * 15000 + "b int)",
+        "CREATE TABLE t (" + ", ".join(f"c{i} t{i}" for i in range(18000)) + ")",
+        "CREATE TABLE a (" + ", ".join(f"c{i} int" for i in range(900)) + ");"
+        "CREATE TABLE b (" + ", ".join(["LIKE a"] * 900) + ")",
+        "CREATE TYPE m AS ENUM (" + ", ".join(f"'{i}'" for i in range(20000)) + ");"
+        "CREATE TABLE t (" + ", ".join(f"c{i} m" for i in range(900)) + ")",
+        "CREATE TABLE t (a int " + "WOBBLE " * 30000 + ")",
+        "CREATE TABLE t (a int CHECK (" + "(" * 100000 + ")" * 100000 + "))",
+    ],
+    ids=["like", "inherits", "checks", "types", "copies", "labels", "unknown", "nested"],
+)
+def test_a_short_script_cannot_ask_for_unlimited_work(ddl):
+    # Without a limit, the first two and "labels" run for more than 20 s, the others for seconds.
+    assert len(ddl) <= 256_000
+    try:
+        run(ddl)
+    except (DdlParseError, ValueError) as error:
+        assert "at most 100 resources" in str(error) or "complexity limit" in str(error)

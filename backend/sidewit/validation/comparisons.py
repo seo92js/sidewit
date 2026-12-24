@@ -38,7 +38,7 @@ class Comparison:
     left: exp.Expression
     op: str
     right: exp.Expression | None  # None: no single value can be isolated
-    column: int | None = None  # set when `right` is a subquery or VALUES list
+    column: int | None = None  # set when `right` is a subquery
 
 
 def scope_comparisons(analysis: SqlAnalysis) -> list[tuple[Scope, Comparison]]:
@@ -82,11 +82,11 @@ def _rebuilt(operand: exp.Expression, column: exp.Column, alias: str) -> exp.Exp
     """`operand` with its merged column read through `alias`, wrappers kept."""
     if operand is column:
         return _ref(column.name, alias, operand.parent)
-    copy = operand.copy()
-    inner, _ = unwrap_preserving(copy)
+    rebuilt = operand.copy()
+    inner, _ = unwrap_preserving(rebuilt)
     inner.replace(exp.column(column.name, table=alias, quoted=True))
-    copy.parent = operand.parent
-    return copy
+    rebuilt.parent = operand.parent
+    return rebuilt
 
 
 def _ref(name: str, alias: str, parent: exp.Expression | None) -> exp.Column:
@@ -101,13 +101,11 @@ def comparisons(node: exp.Expression) -> list[Comparison]:
 
 
 def _comparisons(node: exp.Expression) -> Iterator[Comparison]:
-    negated = _negated(node)
+    negated = is_negated(node)
     if type(node) in _BINARY:
         op = _BINARY[type(node)]
         yield from _pairs(node, node.this, NEGATED[op] if negated else op, node.expression)
     elif isinstance(node, exp.In):
-        if node.args.get("unnest") is not None:
-            return  # `IN UNNEST(...)` is not PostgreSQL syntax
         op = "!=" if negated else "="
         query = node.args.get("query")
         for value in [query] if query is not None else node.expressions:
@@ -128,7 +126,7 @@ def _comparisons(node: exp.Expression) -> Iterator[Comparison]:
         yield from _pairs(node, node.this, "=", node.expression)
 
 
-def _negated(node: exp.Expression) -> bool:
+def is_negated(node: exp.Expression) -> bool:
     """Odd number of NOTs on the path through boolean connectives: by De Morgan,
     `NOT (a = 1 AND b = 2)` tests `a != 1` and `b != 2`."""
     negated = False
@@ -170,13 +168,10 @@ def _row_ops(op: str, last: bool) -> tuple[str, ...]:
 
 def _row(node: exp.Expression) -> list[exp.Expression] | None:
     node = node.unnest()
-    if isinstance(node, exp.Anonymous) and not isinstance(node.this, exp.Identifier):
-        if node.name.lower() == "row":
-            return list(node.expressions)  # ROW(a, b); "row"(a, b) is a function call
-    return list(node.expressions) if isinstance(node, exp.Tuple) else None
+    return node.expressions if isinstance(node, exp.Tuple) else None
 
 
 def _query(node: exp.Expression) -> exp.Expression | None:
     while isinstance(node, exp.Paren | exp.Subquery):
         node = node.this
-    return node if isinstance(node, exp.Query | exp.Values) else None
+    return node if isinstance(node, exp.Query) else None

@@ -6,10 +6,12 @@ import logging
 from uuid import UUID
 
 import pytest
+import sqlglot
 
 from sidewit.generation.providers.base import LLMError, StructuredResult
 from sidewit.generation.providers.observed import ObservedProvider
 from sidewit.observability import JsonLogFormatter, current, observe
+from tests.test_contexts_api import create
 from tests.test_generate_api import ask, ok
 from tests.test_generate_api import context as context
 from tests.test_generate_api import fake as fake
@@ -454,3 +456,24 @@ async def test_failed_header_send_does_not_claim_a_status_was_sent(events):
     assert entry["status_code"] == 500 and entry["error_type"] == "OSError"
     assert entry["response_complete"] is True
     assert "PRIVATE" not in json.dumps(entry) + str(sent)
+
+
+async def test_ddl_and_generation_sql_never_leak_through_dependency_logs(client, fake, caplog):
+    caplog.set_level(logging.WARNING, logger="sqlglot")
+    context = await create(client)
+    sql = "CREATE POLICY private_policy ON private_table USING (owner = 'REVIEW_PRIVATE_VALUE')"
+    response = await client.post(f"/api/v1/contexts/{context['id']}/import-ddl", json={"ddl": sql})
+    assert response.status_code == 200
+    assert response.json()[
+        "warning_details"
+    ]  # Reviewable details remain in the authenticated response.
+    fake(ok(sql, []), ok(sql, []))
+    generated = await client.post(
+        "/api/v1/generate", json={"context_id": context["id"], "question": "count"}
+    )
+    assert generated.status_code == 422
+    assert generated.json()["error"] == "generation_invalid"
+    sqlglot.parse_one(sql, read="postgres")  # logs its text; Sidewit does not give it such SQL
+    assert any(r.name == "sqlglot" for r in caplog.records)
+    for private in ("REVIEW_PRIVATE_VALUE", "private_table", "private_policy", "CREATE POLICY"):
+        assert private not in caplog.text

@@ -1,8 +1,10 @@
 """Release review regressions: verification evidence, concurrency, bounds and retention."""
 
 import asyncio
+import tomllib
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import UUID
 
 from sidewit.application.runtime import get_llm_provider
@@ -13,6 +15,13 @@ from tests.test_validation_boundaries import create_context, create_tool
 from tests.tool_urls import tool_path
 
 DEFINITION = {"resources": [{"name": "orders", "fields": [{"name": "id", "type": "bigint"}]}]}
+
+
+async def test_the_server_reports_the_version_in_pyproject(client):
+    # check-release.sh compares a tag with pyproject.toml, so nothing else may state a version.
+    project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]
+    schema = (await client.get("/openapi.json")).json()
+    assert schema["info"]["version"] == project["version"]
 
 
 async def test_tool_updates_require_the_editor_version(client):

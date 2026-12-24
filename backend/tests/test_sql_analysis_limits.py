@@ -1,13 +1,23 @@
-"""Small CTE graphs must not expand into exponential lineage work."""
+"""The limits of what is analyzed: nesting, depth and lineage work. SQL beyond them is invalid,
+not a crash, and small CTE graphs do not expand into exponential work."""
 
 import pytest
 
 import sidewit.sql as sql
 from sidewit.domain.context import ContextDefinition
+from sidewit.postgres.grammar import MAX_NESTING
 from sidewit.validation.input_schema import input_schema_for
 from sidewit.validation.sql_analysis import SqlAnalysis
-from sidewit.validation.sql_validator import validate_sql_operation
+from sidewit.validation.sql_kinds import KindAnalysis
+from sidewit.validation.sql_validator import (
+    DEFAULT_POLICY,
+    GENERATE_POLICY,
+    validate_sql_operation,
+)
 from sidewit.validation.sql_values import ValueAnalysis
+from tests.test_contexts_api import create
+from tests.test_generate_api import fake as fake
+from tests.test_generate_api import ok
 
 DEFINITION = ContextDefinition.model_validate(
     {
@@ -21,6 +31,16 @@ DEFINITION = ContextDefinition.model_validate(
 )
 
 
+def renamed_ctes(levels: int = 24) -> str:
+    """Each reads the one before it twice, under a column name of that reference."""
+    ctes = ["t0 AS (SELECT status AS c0 FROM orders)"]
+    ctes += [
+        f"t{i} AS (SELECT a.x AS c{i} FROM t{i - 1} AS a(x) JOIN t{i - 1} AS b(y) ON a.x = b.y)"
+        for i in range(1, levels + 1)
+    ]
+    return "WITH " + ", ".join(ctes)
+
+
 def repeated_ctes(first: str, column: str, levels: int = 24) -> str:
     ctes = [f"t0 AS ({first})"]
     ctes += [
@@ -30,9 +50,39 @@ def repeated_ctes(first: str, column: str, levels: int = 24) -> str:
     return "WITH " + ", ".join(ctes)
 
 
-@pytest.mark.parametrize("origins", [False, True])
-def test_repeated_cte_branches_have_bounded_work(monkeypatch, origins):
-    owner, method = (ValueAnalysis, "output") if origins else (SqlAnalysis, "_source_field")
+@pytest.mark.parametrize(
+    "owner, method, sql, policy",
+    [
+        (
+            SqlAnalysis,
+            "_column_fields",
+            repeated_ctes("SELECT status FROM orders", "status")
+            + " SELECT status FROM t24 WHERE status = :status",
+            DEFAULT_POLICY,
+        ),
+        (
+            SqlAnalysis,
+            "_column_fields",
+            renamed_ctes() + " SELECT z FROM t24 AS t(z) WHERE z = :status",
+            DEFAULT_POLICY,
+        ),
+        (
+            ValueAnalysis,
+            "column",
+            repeated_ctes("SELECT :status AS v", "v")
+            + " SELECT status FROM orders WHERE status = (SELECT v FROM t24)",
+            DEFAULT_POLICY,
+        ),
+        (
+            KindAnalysis,
+            "column",
+            repeated_ctes("SELECT status FROM orders", "status")
+            + " SELECT status::date FROM t24 WHERE status = :status",
+            GENERATE_POLICY,
+        ),
+    ],
+)
+def test_repeated_cte_branches_have_bounded_work(monkeypatch, owner, method, sql, policy):
     original = getattr(owner, method)
     calls = 0
 
@@ -44,16 +94,23 @@ def test_repeated_cte_branches_have_bounded_work(monkeypatch, origins):
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(owner, method, counted)
-    if origins:
-        statement = repeated_ctes("SELECT :status AS v", "v")
-        statement += " SELECT status FROM orders WHERE status = (SELECT v FROM t24)"
-    else:
-        statement = repeated_ctes("SELECT status FROM orders", "status")
-        statement += " SELECT status FROM t24 WHERE status = :status"
     result = validate_sql_operation(
-        statement, "postgresql", DEFINITION, {"status": "string"}, {"status": "A"}
+        sql, "postgresql", DEFINITION, {"status": "string"}, {"status": "A"}, policy
     )
     assert result.valid, result.errors
+    assert calls > 24
+
+
+def test_a_renamed_reference_stays_the_same_object():
+    """The caches of an analysis go by the identity of its scopes."""
+    query = sql.parse_query(
+        "WITH a AS (SELECT status FROM orders) SELECT r.x FROM a AS r(x), a", "postgresql"
+    )
+    analysis = SqlAnalysis(query.tree, {"orders": ["status"]}, set())
+    first, second = (analysis.selected(analysis.scopes[-1]) for _ in range(2))
+    assert first["r"] is second["r"]
+    assert first["r"] is not first["a"]
+    assert [analysis.source_names(first[name]) for name in "ra"] == [["x"], ["status"]]
 
 
 def test_distinct_union_values_are_not_lost():
@@ -132,3 +189,57 @@ async def test_runtime_analysis_failure_cannot_be_ignored_by_cached_tool_checks(
     assert response.status_code == 422
     assert response.json()["error"] == "invalid_arguments"
     assert response.json()["details"]["errors"][0]["code"] == "sql_analysis_error"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT " + "(" * 50 + "1" + ")" * 50,
+        "SELECT " + " + ".join(["1"] * (sql.MAX_AST_DEPTH + 5)),
+        "SELECT " + "CASE WHEN TRUE THEN " * 100 + "1" + " END" * 100,
+    ],
+)
+async def test_complex_sql_returns_validation_error_and_generation_can_repair(client, fake, sql):
+    context = await create(client)
+    response = await client.post(
+        "/api/v1/validate",
+        json={
+            "context_id": context["id"],
+            "operation": {"statement": sql},
+        },
+    )
+    assert response.status_code == 200
+    assert not response.json()["valid"]
+    assert "limit" in response.json()["errors"][0]["message"]
+    # No uncaught error in Tool save either, and no file is saved.
+    tool = await client.post(
+        "/api/v1/tools",
+        json={
+            "name": "nested",
+            "context_id": context["id"],
+            "description": "nested",
+            "operation": {"statement": sql},
+            "input_schema": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+    )
+    assert tool.status_code == 422
+    assert (await client.get("/api/v1/tools")).json()["items"] == []
+    provider = fake(ok(sql, []), ok("SELECT 1", []))
+    generated = await client.post(
+        "/api/v1/generate", json={"context_id": context["id"], "question": "count"}
+    )
+    assert generated.status_code == 200
+    assert generated.json()["status"] == "ok"
+    assert len(provider.calls) == 2
+
+
+def test_nesting_limit_ignores_literals_and_comments():
+    sql = "SELECT '" + "(" * 100 + "' /*" + "(" * 100 + "*/"
+    assert validate_sql_operation(sql, "postgresql", ContextDefinition(), {}).valid
+    sql = "SELECT " + "(" * MAX_NESTING + "1" + ")" * MAX_NESTING
+    assert validate_sql_operation(sql, "postgresql", ContextDefinition(), {}).valid

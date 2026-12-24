@@ -1,0 +1,25 @@
+{
+  "integer": [
+    "smallint", "int2", "integer", "int", "int4", "INT8", "bigint",
+    "smallserial", "serial2", "serial", "serial4", "bigserial", "serial8"
+  ],
+  "number": [
+    "numeric", "numeric(10,2)", "NUMERIC (10, 2)", "decimal(10, 2)", "dec(5,2)",
+    "real", "float", "float(24)", "float4", "float8", "double precision", "Double  Precision"
+  ],
+  "boolean": ["boolean", "bool"],
+  "string": [
+    "text", "TEXT", "varchar", "varchar(20)", "character varying", "character varying (20)",
+    "char", "char(3)", "character(3)", "nchar(3)", "bpchar", "uuid"
+  ],
+  "date": ["date", " Date "],
+  "date-time": [
+    "timestamp", "timestamp(3)", "timestamp(6) without time zone", "timestamptz", "timestamptz(6)",
+    "timestamp with time zone", "timestamp (3) with time zone"
+  ],
+  "unknown": [
+    "integer[]", "text[]", "varchar(20)[]", "json", "jsonb", "bytea", "time", "timetz",
+    "time with time zone", "interval", "money", "inet", "int4range", "citext", "public.mood",
+    "order_status", "date_format", "timezone_name", ""
+  ]
+}

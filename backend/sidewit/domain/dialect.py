@@ -3,42 +3,15 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 from functools import lru_cache
 from typing import Literal
 
-import sqlglot
 from sqlglot import exp
-from sqlglot.dialects.dialect import Dialect as SqlglotDialect
-from sqlglot.errors import SqlglotError
 
-from sidewit.domain.params import exact_number
+from sidewit.domain.params import ParamType, exact_number
+from sidewit.postgres.errors import SqlError
+from sidewit.postgres.keywords import FUNCTION_OR_TYPE, RESERVED
+from sidewit.postgres.tokens import needs_quotes
+from sidewit.postgres.types import TypeName, parse_type
 
-Dialect = Literal["postgresql"]
-
-# Sidewit dialect name -> sqlglot dialect name. v0.1 officially supports PostgreSQL only.
-_SQLGLOT_DIALECTS: dict[str, str] = {"postgresql": "postgres"}
-
-# Keywords that cannot be used as unquoted table/column names. sqlglot's parser is lenient
-# (it accepts `SELECT order FROM t`), so the database's own list decides. PostgreSQL:
-# "reserved" and "reserved (can be function or type)" in the SQL Key Words appendix.
-_RESERVED: dict[str, frozenset[str]] = {
-    "postgresql": frozenset(
-        """
-        all analyse analyze and any array as asc asymmetric authorization binary both case
-        cast check collate collation column concurrently constraint create cross
-        current_catalog current_date current_role current_schema current_time
-        current_timestamp current_user default deferrable desc distinct do else end except
-        false fetch for foreign freeze from full grant group having ilike in initially inner
-        intersect into is isnull join lateral leading left like limit localtime
-        localtimestamp natural not notnull null offset on only or order outer overlaps
-        placing primary references returning right select session_user similar some
-        symmetric system_user table tablesample then to trailing true union unique user
-        using variadic verbose when where window with
-        """.split()
-    )
-}
-
-
-def reserved_keyword(name: str, dialect: Dialect) -> bool:
-    return name.lower() in _RESERVED[dialect]
-
+Dialect = Literal["postgresql"]  # v0.1 officially supports PostgreSQL only
 
 _BOOLEAN_WORDS = {"true": True, "yes": True, "false": False, "no": False}
 
@@ -54,56 +27,9 @@ def postgres_bool(text: str) -> bool | None:
     return matches.pop() if len(matches) == 1 else None
 
 
-def to_sqlglot(dialect: Dialect) -> str:
-    return _SQLGLOT_DIALECTS[dialect]
-
-
-@lru_cache
-def _sqlglot_dialect(dialect: Dialect) -> SqlglotDialect:
-    return SqlglotDialect.get_or_raise(to_sqlglot(dialect))
-
-
-def normalized_name(identifier: exp.Identifier, dialect: Dialect) -> str:
-    """The name the database stores: PostgreSQL folds unquoted identifiers to lower case and
-    keeps quoted ones as written."""
-    return _sqlglot_dialect(dialect).normalize_identifier(identifier.copy()).this
-
-
-def identifier(name: str, dialect: Dialect) -> exp.Identifier:
-    """An identifier that resolves to exactly `name` (a stored, already normalized name).
-    Quoted only when required: unsafe characters, a name the dialect would case-fold, or a
-    keyword that does not parse back as the same table and column name."""
-    return exp.to_identifier(name, quoted=_needs_quotes(name, dialect))
-
-
-@lru_cache(maxsize=4096)
-def _needs_quotes(name: str, dialect: Dialect) -> bool:
-    unquoted = exp.to_identifier(name)
-    if unquoted.quoted or normalized_name(unquoted, dialect) != name:
-        return True
-    if reserved_keyword(name, dialect):
-        return True
-    read = to_sqlglot(dialect)
-    try:
-        column = sqlglot.parse_one(f"SELECT {name} FROM t", read=read).expressions[0]
-        table = sqlglot.parse_one(f"SELECT 1 FROM {name}", read=read).find(exp.Table)
-    except (SqlglotError, IndexError):
-        return True
-    return not (
-        isinstance(column, exp.Column)
-        and column.name == name
-        and isinstance(table, exp.Table)
-        and table.name == name
-    )
-
-
-def render_sql(expression: exp.Expression, dialect: Dialect) -> str:
-    """SQL text with Sidewit's canonical `:name` placeholders, whatever style the dialect's
-    generator would use (psycopg's %(name)s for PostgreSQL)."""
-    named = expression.transform(
-        lambda node: exp.var(f":{node.name}") if isinstance(node, exp.Placeholder) else node
-    )
-    return named.sql(dialect=to_sqlglot(dialect))
+def identifier(name: str) -> exp.Identifier:
+    """An identifier that resolves to exactly `name`, as the database stores it."""
+    return exp.to_identifier(name, quoted=needs_quotes(name, RESERVED | FUNCTION_OR_TYPE))
 
 
 def unbounded_text(to: exp.DataType) -> bool:
@@ -219,43 +145,42 @@ def _type_params(to: exp.DataType) -> list[int] | None:
     return params
 
 
-def user_type_identity(type_: str | exp.DataType) -> tuple[str, str] | None:
-    """(schema, name) a user-defined type name refers to, as PostgreSQL stores it: `mood`,
-    `public.mood` and `"Public"."Mood"` are distinct only by their normalized parts; an
-    unqualified name is taken as `public`. A Context field type (text) and a cast target in
-    SQL (sqlglot DataType) map to the same identity. None for built-in or other types."""
-    if isinstance(type_, str):
-        return _text_type_identity(type_)
-    return _data_type_identity(type_)
+_SCALAR_TYPES: dict[str, ParamType] = {
+    **dict.fromkeys(("int2", "int4", "int8"), "integer"),
+    **dict.fromkeys(("smallserial", "serial", "bigserial"), "integer"),
+    **dict.fromkeys(("serial2", "serial4", "serial8"), "integer"),
+    **dict.fromkeys(("numeric", "float4", "float8"), "number"),
+    "bool": "boolean",
+    **dict.fromkeys(("text", "varchar", "bpchar", "uuid"), "string"),
+    "date": "date",
+    **dict.fromkeys(("timestamp", "timestamptz"), "date-time"),
+}
+
+
+def parsed_type(type_: str | exp.DataType) -> TypeName | None:
+    """The type that a text or a cast in a query names, or None if the text names none."""
+    return _parsed_type(type_ if isinstance(type_, str) else type_.sql(dialect="postgres"))
 
 
 @lru_cache(maxsize=4096)
-def _text_type_identity(text: str) -> tuple[str, str] | None:
+def _parsed_type(text: str) -> TypeName | None:
     try:
-        data_type = exp.DataType.build(text, dialect="postgres", udt=True)
-    except (SqlglotError, ValueError):
+        return parse_type(text)
+    except SqlError:
         return None
-    return _data_type_identity(data_type)
 
 
-def _data_type_identity(type_: exp.DataType) -> tuple[str, str] | None:
-    if type_.this != exp.DataType.Type.USERDEFINED:
+def scalar_type(text: str) -> ParamType | None:
+    """The kind of value a column of this type holds. None for the rest, which fails closed:
+    arrays, json, time, interval, money, and user-defined or extension types such as citext."""
+    type_ = parsed_type(text)
+    if type_ is None or type_.dimensions or not type_.built_in:
         return None
-    kind = type_.args.get("kind")
-    # DataType.build stores unknown names as text; parsed CAST targets use AST nodes.
-    if isinstance(kind, str):
-        try:
-            column = sqlglot.parse_one(kind, read="postgres", into=exp.Column)
-        except SqlglotError:
-            return None
-        parts = list(column.parts)
-    else:
-        parts = []
-        while isinstance(kind, exp.Dot):
-            parts.insert(0, kind.expression)
-            kind = kind.this
-        parts.insert(0, kind)
-    if not 1 <= len(parts) <= 2 or not all(isinstance(p, exp.Identifier) for p in parts):
-        return None
-    names = [normalized_name(p, "postgresql") for p in parts]
-    return (names[0], names[1]) if len(names) == 2 else ("public", names[0])
+    return _SCALAR_TYPES.get(type_.name)
+
+
+def user_type_identity(type_: str | exp.DataType) -> tuple[str, str] | None:
+    """(schema, name) of the user-defined type of a Context field (text) or of a cast in a
+    query. None for built-in types and arrays."""
+    named = parsed_type(type_)
+    return None if named is None or named.built_in or named.dimensions else named.identity

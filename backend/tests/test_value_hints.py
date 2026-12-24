@@ -146,6 +146,16 @@ def test_aliases_need_a_comparison_and_agreement():
     assert values == {"v": "취소"} and warnings == []
 
 
+@pytest.mark.parametrize("value", [None, 3, "somewhere"])
+def test_a_value_without_an_alias_is_left_alone(value):
+    sql = "SELECT id FROM customers WHERE CAST(:r AS text) IS NULL OR region = :r"
+    assert aliased(sql, {"r": value}, {"r": "string"}) == ({"r": value}, [])
+
+
+def test_a_statement_that_is_not_sql_changes_no_value():
+    assert aliased("SELECT region = FROM", {"r": "교토"}, {"r": "string"}) == ({"r": "교토"}, [])
+
+
 @pytest.fixture
 async def hinted_context(client):
     res = await client.post(
@@ -349,6 +359,15 @@ def test_ddl_merge_drops_aliases_whose_target_is_no_longer_stored():
     assert codes.count("value_hints_dropped") == 2
 
 
+def test_ddl_merge_drops_aliases_that_are_stored_values_now():
+    field, codes = merged(
+        {"value_aliases": {"complete": "DONE", "끝": "DONE"}},
+        "CREATE TABLE items (state TEXT CHECK (state IN ('DONE', 'COMPLETE')));",
+    )
+    assert field.value_aliases == {"끝": "DONE"}
+    assert codes.count("value_hints_dropped") == 1
+
+
 def test_ddl_merge_to_a_non_text_type_drops_hints():
     field, codes = merged(
         {"known_values": ["1"], "value_aliases": {"하나": "1"}},
@@ -359,10 +378,10 @@ def test_ddl_merge_to_a_non_text_type_drops_hints():
 
 
 def test_ddl_merge_keeps_known_values_when_the_ddl_list_is_rejected():
-    # A repeated value makes the imported list invalid, so it is dropped (not applied).
+    # Numbers are not values of a text field, so the list is dropped (not applied).
     field, codes = merged(
         {"known_values": ["open"]},
-        "CREATE TABLE items (state TEXT CHECK (state IN ('open', 'open')));",
+        "CREATE TABLE items (state TEXT CHECK (state IN (1, 2)));",
     )
     assert "allowed_values_rejected" in codes
     assert field.allowed_values == [] and field.known_values == ["open"]

@@ -2,6 +2,7 @@ import copy
 
 import pytest
 
+from sidewit.domain.params import value_matches_type
 from sidewit.validation.input_schema import (
     input_order,
     input_schema_for,
@@ -156,6 +157,36 @@ def test_missing_and_unexpected_arguments():
 )
 def test_argument_type_mismatch(name, bad):
     assert codes(GOOD_ARGS | {name: bad}) == [("argument_type_mismatch", name)]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-W01-1T10:00+09:00",
+        "2024-01-01T10+09:00",
+        "20240101T100000+0900",
+        "2024-01-01T10:00:00",
+        "2024-01-01 10:00:00+09:00",
+        "2024-01-01T10:00:00.1234567+09:00",
+    ],
+)
+def test_date_time_rejects_forms_outside_the_documented_grammar(value):
+    assert not value_matches_type(value, "date-time")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-01-01T10:00:00+09:00",
+        "2024-01-01T10:00+09:00",
+        "2024-01-01T10:00:00Z",
+        "2024-01-01T10:00:00.123456-05:30",
+        "2024-01-01t10:00:00z",
+        "1890-01-01T10:00:00+08:27:52",
+    ],
+)
+def test_date_time_accepts_absolute_iso_forms(value):
+    assert value_matches_type(value, "date-time")
 
 
 def test_argument_not_in_enum():

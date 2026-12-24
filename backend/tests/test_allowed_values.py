@@ -16,6 +16,7 @@ from sidewit.validation.sql_validator import (
 )
 from tests.test_generate_api import ok
 from tests.test_metric_api import ask, install
+from tests.test_validation_boundaries import create_context
 from tests.tool_urls import tool_path
 
 # importer -------------------------------------------------------------------------------
@@ -136,6 +137,10 @@ def errors(sql, params=None, values=None):
         "SELECT r.member_id FROM rentals r "
         "JOIN members m ON m.id = r.member_id AND m.zone = 'Kyoto'",
         "SELECT id FROM members WHERE id IN (SELECT id FROM members WHERE zone = 'Kyoto')",
+        # IS binds less tightly than a comparison, and NOT less than IS.
+        "SELECT id FROM members WHERE zone = 'Kyoto' IS TRUE",
+        "SELECT id FROM members WHERE NOT zone = 'Kyoto' IS NOT FALSE",
+        "SELECT id FROM members WHERE zone IN ('Kyoto') IS NOT NULL",
     ],
 )
 def test_literal_outside_allowed_values_is_rejected(sql):
@@ -159,6 +164,7 @@ def test_rejection_lists_the_allowed_values_for_repair():
         "SELECT id FROM members WHERE grade = '2'",
         "SELECT id FROM members WHERE grade > 9",
         "SELECT id FROM members WHERE zone LIKE 'K%'",
+        "SELECT id FROM members WHERE zone = '京都' IS TRUE",
     ],
 )
 def test_allowed_or_unchecked_comparisons_pass(sql):
@@ -354,6 +360,63 @@ def test_check_lists_are_read_and_combined(column, expected):
     assert definition.resources[0].fields[0].allowed_values == expected
 
 
+@pytest.mark.parametrize(
+    ("condition", "expected"),
+    [
+        # The same rule in the forms people, pg_dump and other tools write it.
+        ("s IS NULL OR s IN ('A', 'B')", ["A", "B"]),
+        ("s IN ('A', 'B') OR s IS NULL", ["A", "B"]),
+        ("s IS NOT NULL AND s IN ('A', 'B')", ["A", "B"]),
+        ("((s = 'A') OR ('B' = s))", ["A", "B"]),
+        ("(s)::text = ANY (ARRAY[('A'::character varying)::text, 'B'::text])", ["A", "B"]),
+        ("s = ANY (ARRAY['A'::bpchar, 'B '::bpchar])", ["A", "B"]),
+        ("s IN ('A', 'B', 'C') AND s IN ('D', 'C', 'B')", ["B", "C"]),
+        ("s IN ('A', 'B') AND length(s) < 9 AND n > 0", ["A", "B"]),
+        # Only one of the branches can hold, and each limits the column.
+        ("(s = 'A' AND n = 1) OR (s = 'B' AND n = 2)", ["A", "B"]),
+        # Some branch lets any value pass, or the values are not the column's own.
+        ("s = 'A' OR n = 1", []),
+        ("(s = 'A' AND n = 1) OR n = 2", []),
+        ("s IS NOT NULL OR s IN ('A')", []),
+        ("NOT (s IN ('A', 'B'))", []),
+        ("(s = 'A') IS NOT TRUE", []),
+        ("s = 'A' IS NULL", []),
+        ("s <> 'A' AND s > 'B'", []),
+        ("s <> ALL (ARRAY['A'])", []),
+        ("lower(s) IN ('a', 'b')", []),
+        ("s = other", []),
+        ("s IN ('A', other)", []),
+        ("s LIKE 'A%'", []),
+    ],
+)
+def test_only_conditions_that_list_every_value_are_lists(condition, expected):
+    result = imported(f"CREATE TABLE t (s text, n int, other text, CHECK ({condition}));")
+    assert values(result.definition, "t.s") == expected
+    assert values(result.definition, "t.other") == []
+    assert result.warning_details == []
+
+
+def test_a_check_that_is_not_enforced_does_not_list_the_values():
+    ddl = "CREATE TABLE t (s text CHECK (s IN ('A')) NOT ENFORCED, r text CHECK (r IN ('A')));"
+    result = imported(ddl)
+    assert values(result.definition, "t.s") == [] and values(result.definition, "t.r") == ["A"]
+    assert [w.code for w in result.warning_details] == ["unsupported_check"]
+
+
+def test_checks_follow_the_columns_other_tables_copy():
+    ddl = """
+    CREATE TABLE a (s text CHECK (s IN ('A', 'B')), r text CHECK (r IN ('X')) NO INHERIT);
+    CREATE TABLE child (CHECK (s IN ('B', 'C'))) INHERITS (a);
+    CREATE TABLE plain (LIKE a);
+    CREATE TABLE checked (LIKE a INCLUDING CONSTRAINTS);
+    """
+    d = imported(ddl).definition
+    assert (values(d, "child.s"), values(d, "child.r")) == (["B"], [])
+    assert (values(d, "plain.s"), values(d, "plain.r")) == ([], [])
+    assert (values(d, "checked.s"), values(d, "checked.r")) == (["A", "B"], ["X"])
+    assert (values(d, "a.s"), values(d, "a.r")) == (["A", "B"], ["X"])
+
+
 def test_combined_table_and_column_checks_intersect():
     ddl = "CREATE TABLE t (s text CHECK (s IN ('A', 'B', 'C')), CHECK (s IN ('C', 'A')));"
     assert imported(ddl).definition.resources[0].fields[0].allowed_values == ["A", "C"]
@@ -460,3 +523,27 @@ def test_real_pg_dump_output_is_imported():
     assert not any(
         "t.m" in warning for warning in [warning.message for warning in result.warning_details]
     )
+
+
+@pytest.mark.parametrize(
+    "ddl,expected",
+    [
+        ("CREATE TABLE t(status text CHECK(status IN ('ABC'::varchar(1))))", ["A"]),
+        ("CREATE TABLE t(amount numeric CHECK(amount IN (1.234::numeric(4,2))))", [1.23]),
+    ],
+)
+async def test_cast_modifiers_preserved(client, ddl, expected):
+    ctx = await create_context(client, {"resources": []})
+    r = await client.post("/api/v1/contexts/" + ctx["id"] + "/import-ddl", json={"ddl": ddl})
+    assert r.status_code == 200, r.text
+    assert r.json()["definition"]["resources"][0]["fields"][0]["allowed_values"] == expected, r.text
+
+
+async def test_transformed_column_not_original_domain(client):
+    ctx = await create_context(client, {"resources": []})
+    r = await client.post(
+        "/api/v1/contexts/" + ctx["id"] + "/import-ddl",
+        json={"ddl": "CREATE TABLE t(status text CHECK(status::varchar(1) IN ('A','B')))"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["definition"]["resources"][0]["fields"][0]["allowed_values"] == [], r.text

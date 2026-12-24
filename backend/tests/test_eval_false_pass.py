@@ -13,10 +13,10 @@ from sqlalchemy.pool import NullPool
 
 from sidewit.domain.operation import SqlOperation
 from sidewit.eval.analysis import analyze
-from sidewit.eval.cases import ConstraintExpectation, GoldenCase, load_suite
+from sidewit.eval.cases import GoldenCase, load_suite
 from sidewit.eval.execution import PostgresExecutionEvaluator, _same_rows
 from sidewit.eval.runner import EvalSetupError
-from sidewit.eval.scoring import _has_constraint, _same, score_operation
+from sidewit.eval.scoring import _same, score_operation
 
 EVALS = Path(__file__).resolve().parents[2] / "evals"
 SEOUL = ZoneInfo("Asia/Seoul")
@@ -127,10 +127,9 @@ def test_excluding_one_value_means_only_that_value(condition, passes):
     ],
 )
 def test_in_lists_do_not_satisfy_a_single_value(condition, passes):
-    commerce = load_suite(EVALS / "commerce").context.definition
-    facts = analyze(f"SELECT 1 FROM orders WHERE {condition}", "postgresql", commerce)
-    expected = ConstraintExpectation(field="orders.status", op=["=", "in"], value="COMPLETED")
-    assert _has_constraint(expected, facts, {}, SEOUL) is passes
+    sql = f"SELECT SUM(amount) FROM orders WHERE {condition}"
+    parameters = ({"s": "x"}, {"s": "string"}) if ":s" in condition else ()
+    assert (failures("commerce", "total_revenue", sql, *parameters) == []) is passes
 
 
 def test_strings_compare_as_strings_and_numbers_as_numbers():
