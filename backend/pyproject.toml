@@ -10,6 +10,9 @@ dependencies = [
     "certifi>=2026.10.19",
     # Keep Google Auth's ASN.1 parser above the vulnerable 0.6.4 release.
     "pyasn1>=0.6.5",
+    # The OpenAI SDK's TLS: before 0.10.5, connections opened at the same time could fail or
+    # leave certificate verification off (GHSA-pmqj-r2x2-vx88).
+    "truststore>=0.10.5",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
     "pydantic>=2.8",
