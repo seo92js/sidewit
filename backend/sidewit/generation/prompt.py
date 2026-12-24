@@ -2,10 +2,10 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from sidewit.domain.context import ContextDefinition, ContextField, Rule
+from sidewit.domain.context import ContextDefinition, ContextField, Rule, metric_conditions
 from sidewit.domain.dialect import Dialect, identifier
 from sidewit.domain.issue import Issue
-from sidewit.domain.metric import field_type
+from sidewit.domain.metric import condition_sql, field_type
 from sidewit.domain.params import DATE_TYPES, sql_literal
 from sidewit.generation.clarification import CLARIFICATION_INSTRUCTIONS
 from sidewit.generation.periods import PERIOD_KINDS, PERIOD_LIMITS
@@ -134,11 +134,9 @@ def render_metrics(definition: ContextDefinition) -> str:
         if metric.joins:
             joins = ", ".join(f"{j.from_} = {j.to}" for j in metric.joins)
             lines.append(f"  inner joins: {joins}")
-        if metric.fixed_filters:
-            fixed = " AND ".join(
-                f"{f.field} {f.op} {sql_literal(f.value)}" for f in metric.fixed_filters
-            )
-            lines.append(f"  fixed filters: {fixed}")
+        if fixed := metric_conditions(definition, metric):
+            filters = " AND ".join(condition_sql(f.field, f) for f in fixed)
+            lines.append(f"  fixed filters: {filters}")
         if metric.inputs:
             inputs = ", ".join(
                 f"{i.name} ({i.type}): {i.field} {i.op} :{i.name}" for i in metric.inputs
@@ -217,10 +215,17 @@ def _is_bookkeeping(name: str) -> bool:
 
 
 def _render_rule(rule: Rule) -> str:
-    """A rule's constant is appended so the model writes it as a literal."""
+    """A rule's constant is appended so the model writes it as a literal, and where the
+    condition belongs if it always applies."""
     line = f"- [{rule.id}] {rule.text}"
     if rule.condition is not None:
-        c = rule.condition
-        literal = sql_literal(c.value)
-        line += f" (fixed: {c.field} {c.op} {literal}; always a SQL literal, never an input)"
+        condition = condition_sql(rule.condition.field, rule.condition)
+        line += f" (fixed: {condition}; always a SQL literal, never an input)"
+    if rule.always and rule.condition is not None:
+        resource = rule.condition.field.partition(".")[0]
+        line += (
+            f" (required: every SELECT that reads {resource}, subqueries included, has this as its "
+            "own AND condition in its WHERE, or, for a table that an outer join adds, in that ON. "
+            "A question about the rows it leaves out is unanswerable.)"
+        )
     return line

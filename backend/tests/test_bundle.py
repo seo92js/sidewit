@@ -18,7 +18,8 @@ from sidewit.bundle.files import (
     write_bundle,
 )
 from sidewit.bundle.remote import RemoteError, export_bundles, import_bundles
-from sidewit.domain.context import Relation
+from sidewit.domain.context import Relation, Rule
+from sidewit.domain.metric import FixedCondition
 from sidewit.eval.cases import load_suite
 from tests.test_eval_api import eval_client as eval_client
 
@@ -61,6 +62,14 @@ def test_bundle_files_round_trip_with_readable_sql(tmp_path, workshops):
     assert "statement: |-\n  SELECT COUNT(*) AS member_count\n  FROM members\n" in text
     assert "metric_binding" not in text
     assert normalized(load_bundle(tmp_path)) == normalized([workshops])
+
+
+def test_an_is_null_rule_keeps_its_null(tmp_path, workshops):
+    condition = FixedCondition(field="members.city", op="!=", value=None)
+    rule = Rule(id="has_city", text="Members have a city.", condition=condition, always=True)
+    workshops.context.definition.rules.append(rule)
+    write_bundle(tmp_path, [workshops])
+    assert load_bundle(tmp_path)[0].context.definition.rules[-1] == rule
 
 
 def test_rewrite_removes_deleted_tools_and_contexts_but_keeps_other_files(tmp_path, workshops):

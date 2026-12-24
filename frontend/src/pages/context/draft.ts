@@ -98,22 +98,20 @@ export function setFieldType(
   if (type === null || type === fieldInputType(field.type)) return next;
   if (field.allowed_values)
     retyped.allowed_values = field.allowed_values.map((v) => coerceScalar(v, type));
-  next.rules = definition.rules.map((rule) =>
-    rule.condition && findField(definition, rule.condition.field)?.field === field
-      ? {
-          ...rule,
-          condition: { ...rule.condition, value: coerceScalar(rule.condition.value, type) },
-        }
-      : rule,
-  );
+  next.rules = definition.rules.map((rule) => {
+    const { condition } = rule;
+    if (!condition || condition.value === null) return rule;
+    if (findField(definition, condition.field)?.field !== field) return rule;
+    return { ...rule, condition: { ...condition, value: coerceScalar(condition.value, type) } };
+  });
   return next;
 }
 
 /** Why a value does not fit its field, also for text that did not convert while typing. A
- * type the browser does not know is left to the server. */
-export function fieldValueError(value: ScalarValue, fieldType: string): string | null {
+ * type the browser does not know is left to the server, and any field can be null. */
+export function fieldValueError(value: ScalarValue | null, fieldType: string): string | null {
   const type = fieldInputType(fieldType);
-  if (type === null) return null;
+  if (type === null || value === null) return null;
   const parsed = typeof value === "string" ? parseScalarInput(value, type) : null;
   return parsed?.error ?? scalarValueError(value, type);
 }

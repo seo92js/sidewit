@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from sidewit.domain.context import ContextDefinition
+from sidewit.domain.context import ContextDefinition, Rule, metric_conditions
 from sidewit.domain.metric import MetricDefinition, field_for
 from sidewit.domain.period import Period
 from sidewit.generation.clarification import CLARIFICATION_INSTRUCTIONS, LLMClarification
@@ -58,8 +58,7 @@ def metric_prompt(
 ) -> str:
     context = {
         "metrics": [_metric_json(definition, m) for m in definition.metrics],
-        # exclude_none: a rule without a condition has no `condition` key.
-        "rules": [r.model_dump(mode="json", exclude_none=True) for r in definition.rules],
+        "rules": [_rule_json(rule) for rule in definition.rules],
         "timezone": timezone,
         "reference_time": reference_time.isoformat(),
         "required_metric_id": metric_id,
@@ -74,9 +73,20 @@ def metric_prompt(
     )
 
 
+def _rule_json(rule: Rule) -> dict:
+    data: dict = {"id": rule.id, "text": rule.text}
+    if rule.condition is not None:
+        data["condition"] = rule.condition.model_dump(mode="json")
+    return data
+
+
 def _metric_json(definition: ContextDefinition, metric: MetricDefinition) -> dict:
-    """The contract plus, for inputs on enum-like fields, the values they accept."""
+    """The contract as the server compiles it plus, for inputs on enum-like fields, the values
+    they accept."""
     data = metric.model_dump(mode="json", by_alias=True)
+    data["fixed_filters"] = [
+        condition.model_dump(mode="json") for condition in metric_conditions(definition, metric)
+    ]
     for item, param in zip(data["inputs"], metric.inputs, strict=True):
         field = field_for(definition, param.field)
         if field is not None and field.allowed_values:

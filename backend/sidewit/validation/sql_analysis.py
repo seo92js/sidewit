@@ -112,8 +112,8 @@ class Env:
 
 @dataclass(frozen=True)
 class _JoinInfo:
+    join: exp.Join
     group: int  # comma group of the join tree
-    side: str
     left: Env  # the join's left side (what a LATERAL on its right may see)
     on: Env  # left and right joined (what its ON sees)
 
@@ -372,6 +372,26 @@ class SqlAnalysis:
         """`a JOIN b USING (x)` and NATURAL joins compare `a.x = b.x`, written nowhere."""
         return self._from(scope).equalities
 
+    def row_conditions(
+        self, scope: Scope, alias: str
+    ) -> tuple[list[tuple[exp.Expression, bool]], bool]:
+        """The conditions a row of the FROM item `alias` has to meet to reach the result: WHERE,
+        and the ON of an inner join or of an outer join that adds the item (of its other side,
+        an outer join keeps every row). Each with whether an outer join has by then put NULLs in
+        place of a missing row of the item, and whether one does so at all."""
+        conditions, nulls = [], False
+        for info in self._from(scope).joins.values():  # inner ones first
+            if alias not in info.on.aliases:
+                continue
+            on, side = info.join.args.get("on"), info.join.side
+            added = side == ("LEFT" if alias not in info.left.aliases else "RIGHT")
+            if on is not None and (added or not side):
+                conditions.append((on, nulls))
+            nulls = nulls or added or side == "FULL"
+        if (where := scope.expression.args.get("where")) is not None:
+            conditions.append((where.this, nulls))
+        return conditions, nulls
+
     def merged_origins(self, scope: Scope, column: exp.Column) -> tuple[str, ...] | None:
         """The items a bare reference to a merged JOIN USING / NATURAL column reads (it
         equals each of them), or None when the name is not such a column."""
@@ -403,7 +423,7 @@ class SqlAnalysis:
                     return state.before(state.comma_group[id(parent)])
                 if child is not parent.this:
                     return info.on
-                if info.side in ("RIGHT", "FULL"):
+                if parent.side in ("RIGHT", "FULL"):
                     return state.before(info.group)
                 return _concat([state.before(info.group), info.left])
             elif isinstance(parent, exp.From):
@@ -451,7 +471,7 @@ class SqlAnalysis:
             right = self._item_env(join.this, sources, group, state)
             joined = self._join_columns(left, right, join, state)
             on = Env(left.aliases | right.aliases, joined, left.opaque or right.opaque)
-            state.joins[id(join)] = _JoinInfo(group, join.side, left, on)
+            state.joins[id(join)] = _JoinInfo(join, group, left, on)
             left = on
         return left
 

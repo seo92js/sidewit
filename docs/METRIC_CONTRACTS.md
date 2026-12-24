@@ -23,8 +23,10 @@ the single generated operation has top-level `source: "metric"` or `source: "gen
 A question that adds a condition absent from a metric may require generated SQL. The prompt
 asks that path to follow registered business definitions, but the compiler does not enforce
 them there. Use a suitable contract and require the metric path when those guarantees are needed.
-Prose business rules are not converted into mandatory filters; put required conditions in
-`fixed_filters`.
+Prose business rules are not converted into mandatory filters; put a metric's conditions in
+`fixed_filters`. A condition that holds for every query, such as `deleted_at IS NULL`, belongs in
+a Context rule with `"always": true`: the compiler adds it to each metric that reads the table,
+and model-written SQL and saved Tools are rejected without it ([Context rules](SPEC.md#31-context)).
 
 ## Try the example
 
@@ -64,13 +66,15 @@ tab and select a metric/date field in Playground. The server checks contract int
   ([known types](SPEC.md#31-context)).
 - Joins are ordered INNER JOINs along declared Context relations, introducing one resource
   at each step. Review cardinality and fan-out: aggregation happens after the joins.
-- Fixed filters are AND-connected scalar comparisons. Inputs are required scalar comparisons.
+- Fixed filters are AND-connected scalar comparisons; `= null` is IS NULL and `!= null` IS NOT
+  NULL. Inputs are required scalar comparisons.
   Operators are `=`, `!=`, `>`, `>=`, `<`, `<=`; a field cannot be both a fixed filter and an input.
   `start_at` and `end_at` are reserved for compiled period bounds.
 - `group_by` is a fixed list of fields. The aggregate's output alias is `value`.
 - DDL import preserves metrics. Replacing referenced fields produces warnings; invalid
   contracts prevent Context save. Registered constants cannot be turned into parameters in
-  generated SQL, but this check does not prove those conditions were included.
+  generated SQL, but this check does not prove those conditions were included; only the
+  conditions of `always` rules are required.
 
 ## Period selection
 

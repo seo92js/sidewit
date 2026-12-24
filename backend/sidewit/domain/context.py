@@ -76,6 +76,9 @@ class Rule(BaseModel):
     # Optional machine-readable form of the rule's constant, enforced by the server
     # (constant_as_parameter). Prose-only rules guide generation but are not enforced.
     condition: FixedCondition | None = None
+    # Whether every SELECT that reads the condition's resource needs it, as if SQL could only
+    # read a view with it (required_condition_missing).
+    always: bool = False
 
 
 class ContextDefinition(BaseModel):
@@ -272,9 +275,12 @@ def generation_issues(definition: ContextDefinition, allow_generated_sql: bool) 
 
 
 def _rule_condition_issues(definition: ContextDefinition, rule: Rule) -> list[Issue]:
-    if rule.condition is None:
-        return []
     ref = f"rules.{rule.id}.condition"
+    if rule.condition is None:
+        if not rule.always:
+            return []
+        message = "A rule that always applies needs a condition."
+        return [Issue(code="invalid_rule_condition", message=message, ref=ref)]
     if not definition.has_field(rule.condition.field):
         return [
             Issue(
@@ -304,8 +310,25 @@ def registered_constants(definition: ContextDefinition) -> list[RegisteredConsta
     return [
         RegisteredConstant(field, condition.op, condition.value, source)
         for condition, source in conditions
-        if (field := definition.canonical_ref(condition.field)) is not None
+        if condition.value is not None
+        and (field := definition.canonical_ref(condition.field)) is not None
     ]
+
+
+def metric_conditions(
+    definition: ContextDefinition, metric: MetricDefinition
+) -> list[FixedCondition]:
+    """The conditions on the rows a metric reads: its fixed filters, and the Rule conditions
+    that always apply to its resources."""
+    refs = [f"{metric.resource}.", *(ref for j in metric.joins for ref in (j.from_, j.to))]
+    resources = {ref.partition(".")[0].lower() for ref in refs}
+    conditions = list(metric.fixed_filters)
+    for rule in definition.rules:
+        if rule.always and rule.condition is not None:
+            always = rule.condition
+            if always.field.partition(".")[0].lower() in resources and always not in conditions:
+                conditions.append(always)
+    return conditions
 
 
 def check_field_count(resources: int, fields: int) -> None:
