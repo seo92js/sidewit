@@ -8,11 +8,12 @@ from sidewit.domain.issue import Issue
 from sidewit.domain.metric import field_type
 from sidewit.domain.params import DATE_TYPES, sql_literal
 from sidewit.generation.clarification import CLARIFICATION_INSTRUCTIONS
+from sidewit.generation.periods import PERIOD_KINDS, PERIOD_LIMITS
 from sidewit.generation.prompts import template
 from sidewit.postgres.functions import POSTGIS
 from sidewit.sql import render_sql
 
-PROMPT_VERSION = "generate_v11"
+PROMPT_VERSION = "generate_v12"
 # Bookkeeping timestamps record row maintenance, not a business event, so they never make a
 # period ambiguous. Matched on letters only: updated_at, updatedAt, updatedat (PostgreSQL's
 # folding of an unquoted updatedAt) and LAST_MODIFIED_DATE are one naming habit. Abbreviations
@@ -33,6 +34,8 @@ def render_system_prompt(
         timezone=timezone,
         reference_time=local.isoformat(),
         reference_weekday=local.strftime("%A"),
+        period_kinds=PERIOD_KINDS,
+        period_limits=PERIOD_LIMITS,
         context=render_context(definition) + render_identifier_hints(definition, dialect),
     )
 
@@ -105,16 +108,16 @@ def value_hints(field: ContextField) -> str:
     return text
 
 
-HYBRID_PROMPT_VERSION = "hybrid_v6"
+HYBRID_PROMPT_VERSION = "hybrid_v7"
 
 
 def render_hybrid_prompt(
     definition: ContextDefinition, dialect: Dialect, timezone: str, reference_time: datetime
 ) -> str:
-    """generate_v11 (the SQL route) followed by the registered metrics and routing rules."""
+    """generate_v12 (the SQL route) followed by the registered metrics and routing rules."""
     return render_system_prompt(definition, dialect, timezone, reference_time) + template(
         HYBRID_PROMPT_VERSION
-    ).substitute(metrics=render_metrics(definition))
+    ).substitute(metrics=render_metrics(definition), period_kinds=PERIOD_KINDS)
 
 
 def render_metrics(definition: ContextDefinition) -> str:

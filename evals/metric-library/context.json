@@ -104,6 +104,10 @@
       {
         "id": "rental_count",
         "text": "대여 건수는 state = 'VOID'인 rentals를 제외한다."
+      },
+      {
+        "id": "fiscal_year",
+        "text": "회계연도는 4월 1일부터 다음 해 3월 31일까지이다."
       }
     ],
     "metrics": [

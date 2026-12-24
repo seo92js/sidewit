@@ -322,6 +322,14 @@ below are relative to earlier release-candidate builds from source.
   (`period_bound_misused`), not in a row such as `(id, x) >= (5, :start)`, which lets earlier
   dates through. Prompt versions `generate_v11`, `hybrid_v6` and `tool_plan_v4`.
 
+- Server-computed periods now include the current and previous calendar day, week, month,
+  quarter and year (`current_month`, `previous_quarter`, ...) in metrics, the `period` request
+  option, saved Tool calls and model-written SQL. Questions such as "이번 달" or "올해" could
+  use neither a metric nor a saved Tool's date inputs before; the model wrote new SQL and its
+  dates. A current period is the whole one, also after `reference_time`; `month_to_date` and
+  its equivalents stop there. Prompt versions `generate_v12`, `hybrid_v7`, `metric_plan_v4`
+  and `tool_plan_v6`.
+
 - A metric `date_field` written without its resource (`settled_at`) resolves when exactly one
   of the metric's time fields has that name; the repair message lists the valid fields.
 

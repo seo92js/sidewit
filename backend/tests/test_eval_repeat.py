@@ -42,7 +42,7 @@ async def test_repeat_runs_the_whole_suite_and_reports_pass_rates(
         ("tool_seoul_member_count", 3, 3),
         ("tool_optional_input_omitted", 2, 3),
     ]
-    assert report.prompt_version == "tool_plan_v5"
+    assert report.prompt_version == "tool_plan_v6"
 
     text = cli.render(report)
     assert "3 runs per case" in text

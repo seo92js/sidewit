@@ -13,7 +13,7 @@ The optional execution-result suite compares rows in a disposable PostgreSQL ins
 | [`metric-library`](metric-library/cases.yaml) | **Separate-schema regression set**, metrics only: the library questions answered through registered metric contracts. | metrics only (`allow_generated_sql: false`) |
 | [`hybrid-library`](hybrid-library/cases.yaml) | **Separate-schema regression set** for hybrid routing: questions a metric answers (`source: metric`), questions none does (`source: generated_sql`), and near misses — a metric plus an extra condition — where the generated SQL must still apply the metric's fixed filters. | hybrid (`allow_generated_sql: true`) |
 | [`execution-workshops`](execution-workshops/cases.yaml) | **Execution-result baseline.** 24 new questions over synthetic workshops, bookings and check-ins. Reference SQL supplies expected rows, including duplicate-sensitive and ordered cases. | model-written SQL |
-| [`tool-workshops`](tool-workshops/cases.yaml) | **Saved Tool selection set.** 13 cases over the execution-workshops data with five saved Tools ([`tools.yaml`](tool-workshops/tools.yaml)) covering required, optional, defaulted, array and period inputs: single and repeated Tool calls, mixed plans, near misses that need new SQL, ambiguity and unavailable data. Reference SQL supplies expected rows. | saved Tools + generated SQL |
+| [`tool-workshops`](tool-workshops/cases.yaml) | **Saved Tool selection set.** 16 cases over the execution-workshops data with five saved Tools ([`tools.yaml`](tool-workshops/tools.yaml)) covering required, optional, defaulted, array and period inputs: single and repeated Tool calls, mixed plans, near misses that need new SQL, ambiguity and unavailable data. Reference SQL supplies expected rows. | saved Tools + generated SQL |
 
 Report all suite results and their exposure history when describing quality. These suites
 were initially held out from prompt tuning, but cases have since appeared in reviews and
@@ -32,10 +32,22 @@ match case-insensitively; an aggregate's `field` may also be `*`.
 - `commerce`: development cases used during prompt tuning.
 - `library`: 9 cases covering value preservation, joins, fixed rules, date-field selection,
   ambiguity and unavailable data. Bookkeeping timestamps must not introduce false ambiguity.
-- `metric-library`: 10 cases using registered contracts, including nullable-ID counting,
-  non-null counts and grouping. Model selection and input extraction remain probabilistic.
-- `hybrid-library`: 9 cases covering 3 metric routes, 4 generated-SQL routes (including
-  2 near misses), one ambiguous question and one unanswerable question.
+- `metric-library`: 14 cases using registered contracts, including nullable-ID counting,
+  non-null counts, grouping, calendar periods and two periods metrics do not support. Model
+  selection and input extraction remain probabilistic.
+- `hybrid-library`: 12 cases covering 4 metric routes, 6 generated-SQL routes (including
+  4 near misses), one ambiguous question and one unanswerable question.
+
+Four suites cover [server-computed calendar periods](../docs/METRIC_CONTRACTS.md#period-selection)
+on each route: commerce (this month, last quarter, this year, today), metric-library (last
+quarter), hybrid-library (this year) and tool-workshops (this month). Each also asks for the
+month before last, which no period kind covers: answering with last month's dates fails.
+metric-library and tool-workshops also ask for this year up to now; in tool-workshops the
+whole year would count workshops that have not started. metric-library and hybrid-library also
+ask for the last fiscal year, which a rule in their Contexts runs from April through March:
+answering with last calendar year's dates fails.
+These 15 cases were added on 2026-12-23; see [their first run](#calendar-periods-2026-12-23-kst).
+Earlier results below predate them and the current prompts.
 
 Use the separate-schema suites to detect regressions rather than repeatedly tuning prompts
 to their expected answers. Compiler guarantees and limits are described in
@@ -136,7 +148,7 @@ was 94.4 seconds. Results can vary across model calls. The local JSON report is 
 
 ### Structural suites and repeats (2026-12-14 KST)
 
-First runs with `scripts/run-eval.sh`, one run per suite on the current prompts
+First runs with `scripts/run-eval.sh`, one run per suite on the prompts of that date
 (`generate_v11`, `hybrid_v6`, `metric_plan_v3`):
 
 | Provider / model | commerce | library | metric-library | hybrid-library |
@@ -184,6 +196,55 @@ The workshops Context now lists the eight workshop titles as `workshops.title` `
 With the titles listed it passed **5/5**, and a full execution-workshops run passed **24/24**
 with row checks (70,708 input and 5,823 output tokens). One model on exposed cases; the
 titles were added because the Context author would know them, not tuned per question.
+
+### Calendar periods (2026-12-23 KST)
+
+OpenAI `gpt-6-luna`, one run per suite with `generate_v12`, `hybrid_v7`, `metric_plan_v4` and
+`tool_plan_v6` (252,005 input and 17,521 output tokens):
+
+| commerce | library | metric-library | hybrid-library | tool-workshops (row checks) |
+|---:|---:|---:|---:|---:|
+| 23/23 | 9/9 | 14/14 | 12/12 | 15/16 |
+
+All 15 calendar-period cases passed. The failure, `mixed_tool_and_generated`, has no period:
+the generated step joined a `VALUES` list of the categories instead of grouping by
+`workshops.category`. Its rows equal the reference's, and the case passed **5/5** on repeat.
+
+A report does not show who computed the dates, so nine questions were also run while recording
+the model's raw answers:
+
+- Writing SQL, the model named `current_month`, `previous_quarter`, `current_year`,
+  `current_day` and `year_to_date` and left both values to the server. For the month before
+  last, which has no kind, it wrote the right dates itself.
+- Asked for this month, this quarter and this year so far, it called one saved Tool three
+  times. In October the first two have the same dates; both steps are returned.
+- With a temporary rule that a closing month runs from the 26th through the 25th, `지난 정산월`
+  got those dates, not `previous_month`; `9월 정산월` was answered by asking for the year.
+
+Repeats the next day found a wrong refusal: metric-library's Context defines a fiscal year, and
+`fees_year_to_date` ("올해 지금까지") was refused as a fiscal period in **3 of 11** runs. The
+shared period wording now says that such a definition covers only the period it names. With it
+the case passed **20/20**, `지난 회계연도` still never got calendar dates (metrics only 10/10,
+hybrid 8/8), and one run of every suite passed (330,725 input and 21,911 output tokens):
+
+| commerce | library | metric-library | hybrid-library | tool-workshops (row checks) | execution-workshops (row checks) |
+|---:|---:|---:|---:|---:|---:|
+| 23/23 | 9/9 | 14/14 | 12/12 | 16/16 | 24/24 |
+
+A clean run is not a guarantee. Ten runs each, on the previous prompts (`generate_v11`,
+`hybrid_v6`, `tool_plan_v5`) and on these (before that wording), show answers that vary on both:
+
+| Case | Previous | These | What a failure is |
+|---|---:|---:|---|
+| `metric_route_regional_fees` | 8/10 | 9/10 | `京都` bound as `교토`: valid SQL, wrong rows |
+| `near_miss_regional_fees_with_minimum` | 8/10 | 10/10 | the same |
+| `rentals_over_fee` | 8/10 | 9/10 | `COUNT(id)` instead of `COUNT(*)` |
+| `mixed_tool_and_generated` | 9/10 | 8/10 | the `VALUES` list above |
+
+The Validator cannot see the first two. `known_values` or `allowed_values` on the field tell the
+model the stored spelling.
+
+One model on exposed cases. Not run with these prompts: Gemini.
 
 ## Suites with saved Tools
 

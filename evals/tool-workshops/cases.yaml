@@ -124,6 +124,21 @@ cases:
       parameters: {start_at: "2026-09-01T00:00:00+09:00", end_at: "2026-10-01T00:00:00+09:00"}
       parameter_types: {start_at: date-time, end_at: date-time}
 
+  - id: tool_current_month_period
+    category: tool_period
+    question: 이번 달 가입한 회원 수를 알려줘
+    expect:
+      status: ok
+      source: plan
+      tool: joined_member_count
+      parameters:
+        - {name: start_at, value: "2026-10-01T00:00:00+09:00", type: date-time}
+        - {name: end_at, value: "2026-11-01T00:00:00+09:00", type: date-time}
+    reference:
+      statement: "SELECT COUNT(*) FROM members WHERE joined_at >= :start_at AND joined_at < :end_at"
+      parameters: {start_at: "2026-10-01T00:00:00+09:00", end_at: "2026-11-01T00:00:00+09:00"}
+      parameter_types: {start_at: date-time, end_at: date-time}
+
   - id: mixed_tool_and_generated
     category: mixed_plan
     question: 서울 회원 수와 카테고리별 워크숍 개수를 알려줘
@@ -156,6 +171,38 @@ cases:
       statement: "SELECT COUNT(*) FROM members WHERE city = :city AND status = 'ACTIVE'"
       parameters: {city: 서울}
       parameter_types: {city: string}
+
+  - id: near_miss_month_before_last
+    category: near_miss
+    # No period kind covers it, so the Tool's period inputs cannot be filled by the server.
+    question: 지지난달 가입한 회원 수를 알려줘
+    expect:
+      status: ok
+      origin: generated_sql
+      resources: [members]
+      constraints:
+        - {field: members.joined_at, op: ">=", parameter_value: "2026-08-01T00:00:00+09:00"}
+        - {field: members.joined_at, op: "<", parameter_value: "2026-09-01T00:00:00+09:00"}
+    reference:
+      statement: "SELECT COUNT(*) FROM members WHERE joined_at >= :start_at AND joined_at < :end_at"
+      parameters: {start_at: "2026-08-01T00:00:00+09:00", end_at: "2026-09-01T00:00:00+09:00"}
+      parameter_types: {start_at: date-time, end_at: date-time}
+
+  - id: generated_year_to_date
+    category: generated_fallback
+    # Four workshops of this year start after the reference time and must not be counted.
+    question: 올해 지금까지 시작한 워크숍은 몇 개야?
+    expect:
+      status: ok
+      origin: generated_sql
+      resources: [workshops]
+      constraints:
+        - {field: workshops.starts_at, op: ">=", parameter_value: "2026-01-01T00:00:00+09:00"}
+        - {field: workshops.starts_at, op: ["<", "<="], parameter_value: "2026-10-15T09:00:00+09:00"}
+    reference:
+      statement: "SELECT COUNT(*) FROM workshops WHERE starts_at >= :start_at AND starts_at < :end_at"
+      parameters: {start_at: "2026-01-01T00:00:00+09:00", end_at: "2026-10-15T09:00:00+09:00"}
+      parameter_types: {start_at: date-time, end_at: date-time}
 
   - id: no_tool_fits
     category: generated_fallback

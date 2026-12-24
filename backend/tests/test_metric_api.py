@@ -85,7 +85,7 @@ async def test_bound_end_to_end_and_deterministic_invoke(client, metric_context)
         }
     )
     detail = (await client.get(f"/api/v1/generations/{generation['generation_id']}")).json()
-    assert detail["prompt_version"] == "metric_plan_v3"
+    assert detail["prompt_version"] == "metric_plan_v4"
     provider = install()  # any call would fail
     first = await client.post(tool_path("count_orders", "/invoke"), json={"arguments": {}})
     second = await client.post(tool_path("count_orders", "/invoke"), json={"arguments": {}})

@@ -98,9 +98,22 @@ precedence over free-text answers. See [continuing a request](CLARIFICATIONS.md)
 | `period.kind` | Meaning in the Context timezone |
 |---|---|
 | `rolling_days` | `days` must be 1–3660. Timestamps: N local calendar days before `reference_time` through that time. Dates: the previous N dates, excluding today. DST means this need not be N × 24 hours. |
-| `previous_day` | Previous local midnight through today's midnight |
-| `previous_week` | Previous Monday through this Monday |
-| `previous_month` | First of the previous month through first of this month |
+| `current_day`, `previous_day` | Today or yesterday, midnight to midnight |
+| `current_week`, `previous_week` | Monday through the next Monday |
+| `current_month`, `previous_month` | First of the month through first of the next |
+| `current_quarter`, `previous_quarter` | Three months from January, April, July or October |
+| `current_year`, `previous_year` | January 1 through the next January 1 |
+| `day_to_date`, `week_to_date`, `month_to_date`, `quarter_to_date`, `year_to_date` | The current period only up to `reference_time`. Dates include today. |
+
+A `current_*` period is the whole one: on October 2, `current_month` ends at November 1. Rows
+dated after `reference_time` count too, on a field with future dates such as a booking's start,
+or when you repeat a request with an older `reference_time`. `month_to_date` leaves them out.
+
+All of these are calendar periods. When a Context rule or description defines one differently,
+such as a fiscal year or a month closed on the 25th, the model is told not to use these kinds
+but to write SQL with absolute dates (hybrid) or return `unanswerable` (metrics only). The
+definition covers only the period it names: with a fiscal year defined, "올해" is still the
+calendar year.
 
 Omit `days` or use null for non-rolling periods. For 30 rolling days at
 `2026-10-02T09:00:00+09:00`, timestamp bounds are `2026-09-02T09:00:00+09:00` and
@@ -130,7 +143,7 @@ value checks at invoke. The Tool version increases when its SQL or inputs actual
 ## Limits
 
 A contract supports one aggregate, declared INNER JOINs, fixed scalar comparisons, required
-inputs, grouping and the four periods above. Absolute ranges, OR/NULL filters, optional/array
+inputs, grouping and the periods above. Absolute ranges, OR/NULL filters, optional/array
 inputs, outer/self/composite joins and multi-metric composition are not supported. Metric
 selection does not resolve or invoke an existing Tool by name.
 

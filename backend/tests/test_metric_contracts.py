@@ -296,11 +296,12 @@ def test_dst_is_local_calendar_day_not_24_hours():
 @pytest.mark.parametrize(
     ("reference", "start", "end"),
     [
-        # 00:00-00:59 occurs twice on 2026-11-01; 05:30Z is the second 00:30 (fold=1).
-        ("2026-11-01T05:30:00+00:00", "2026-10-31T00:00:00-04:00", "2026-11-01T00:00:00-04:00"),
-        ("2026-11-01T04:30:00+00:00", "2026-10-31T00:00:00-04:00", "2026-11-01T00:00:00-04:00"),
-        # Midnight is skipped on 2026-03-08: the day starts at 05:00Z (01:00-04:00).
-        ("2026-03-08T12:00:00+00:00", "2026-03-07T00:00:00-05:00", "2026-03-08T00:00:00-05:00"),
+        # Past dates: a country can still change its clocks for the coming ones.
+        # 00:00-00:59 occurs twice on 2020-11-01; 05:30Z is the second 00:30 (fold=1).
+        ("2020-11-01T05:30:00+00:00", "2020-10-31T00:00:00-04:00", "2020-11-01T00:00:00-04:00"),
+        ("2020-11-01T04:30:00+00:00", "2020-10-31T00:00:00-04:00", "2020-11-01T00:00:00-04:00"),
+        # Midnight is skipped on 2020-03-08: the day starts at 05:00Z (01:00-04:00).
+        ("2020-03-08T12:00:00+00:00", "2020-03-07T00:00:00-05:00", "2020-03-08T00:00:00-05:00"),
     ],
 )
 def test_previous_day_where_dst_changes_at_midnight(reference, start, end):
