@@ -2,14 +2,14 @@
 
 Deterministic and static: no database, no LLM. It guarantees structure only — syntax,
 statement policy, resource/field existence and the parameter contract. It does NOT check
-whether Business Rules or metric definitions were applied. Invalid SQL is reported, never
-rewritten.
+whether metric definitions or Business Rules were applied, except Rule conditions that always
+apply. Invalid SQL is reported, never rewritten.
 
 Entry points live here; policies and results in `policy.py`; the checks in `checks/`, one
 module per concern: `structure` (syntax, statement policy, resources, fields, relations),
-`values` (allowed values, known values, registered constants), `parameters` (parameter
-contract, null guards, arrays, placeholder safety) and `relative_time`. `_Validator`
-combines them over the state declared in `checks/base.py`.
+`values` (allowed values, known values, registered constants), `required_conditions`,
+`parameters` (parameter contract, null guards, arrays, placeholder safety) and
+`relative_time`. `_Validator` combines them over the state declared in `checks/base.py`.
 """
 
 import logging
@@ -19,7 +19,7 @@ from typing import Any
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope
 
-from sidewit.domain.context import ContextDefinition, registered_constants
+from sidewit.domain.context import ContextDefinition, ContextField, Rule, registered_constants
 from sidewit.domain.dialect import Dialect, holds_text, user_type_identity
 from sidewit.domain.issue import Issue
 from sidewit.domain.metric import field_type
@@ -31,8 +31,8 @@ from sidewit.sql import COMPLEXITY_MESSAGE, Query, SqlComplexityError
 from sidewit.validation.checks.base import ValidatorBase
 from sidewit.validation.checks.parameters import ParameterChecks
 from sidewit.validation.checks.relative_time import RelativeTimeChecks, is_current_time
+from sidewit.validation.checks.required_conditions import RequiredConditionChecks
 from sidewit.validation.checks.structure import StructureChecks
-from sidewit.validation.checks.values import ValueChecks
 from sidewit.validation.comparisons import (
     Comparison,
     scope_comparisons,
@@ -192,7 +192,9 @@ def parameter_value_issues(
     ]
 
 
-class _Validator(StructureChecks, ValueChecks, ParameterChecks, RelativeTimeChecks, ValidatorBase):
+class _Validator(
+    StructureChecks, RequiredConditionChecks, ParameterChecks, RelativeTimeChecks, ValidatorBase
+):
     def __init__(
         self,
         statement: str,
@@ -260,6 +262,12 @@ class _Validator(StructureChecks, ValueChecks, ParameterChecks, RelativeTimeChec
             for f in r.fields
             if f.known_values
         }
+        # Resource name -> the fields and rules whose conditions always apply to it.
+        self.required: dict[str, list[tuple[ContextField, Rule]]] = {}
+        for rule in context.rules:
+            found = context.find_field(rule.condition.field) if rule.condition else None
+            if rule.always and found is not None:
+                self.required.setdefault(found[0].name, []).append((found[1], rule))
         self.relations: set[tuple[str | None, str | None]] = set()
         for relation in context.relations:
             a, b = context.canonical_ref(relation.from_), context.canonical_ref(relation.to)
@@ -307,6 +315,7 @@ class _Validator(StructureChecks, ValueChecks, ParameterChecks, RelativeTimeChec
         if comparisons is not None:
             self._check_allowed_values(comparisons)
             self._check_constants(comparisons)
+            self._check_required_conditions(ast)
             self._check_known_values(comparisons)
         elif self.allowed or (self.constants and not self.policy.allow_constant_parameters):
             self._error(

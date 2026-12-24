@@ -107,6 +107,17 @@ below are relative to earlier release-candidate builds from source.
   Context, such as `'교토'` for a question about `京都`. It covers generated SQL, metric inputs
   and saved Tool calls; the SQL stays valid and is not changed.
 
+### Required conditions
+
+- A Context rule with a `condition` can be marked `"always": true` (**Required** in the rules
+  editor): every SELECT that reads its table must have the condition, as with a soft delete or
+  test accounts. Metrics get it from the server; generated SQL without it is repaired or
+  rejected, and saving a Tool without it fails (`required_condition_missing`). SQL that asks only
+  for the excluded rows is rejected too (`required_condition_conflict`). Adding such a rule marks
+  the Context's Tools that lack the condition invalid. Rules are not required by default.
+- Rule conditions and metric `fixed_filters` accept `"value": null` with `=` or `!=` for IS NULL
+  and IS NOT NULL.
+
 ### Evaluation
 
 - `sidewit-eval run --repeat N` runs a suite N times and reports per-case pass rates (PASS,

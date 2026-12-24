@@ -39,11 +39,12 @@ export interface Relation {
   to: string;
 }
 
-/** A business constant as data, e.g. rentals.state = 'SETTLED'. */
+/** A business constant as data, e.g. rentals.state = 'SETTLED'. `= null` is IS NULL and
+ * `!= null` IS NOT NULL. */
 export interface FixedCondition {
   field: string;
   op?: Comparison;
-  value: ScalarValue;
+  value: ScalarValue | null;
 }
 
 export interface Rule {
@@ -51,6 +52,8 @@ export interface Rule {
   text: string;
   /** Server-enforced form of the rule's constant; generated SQL keeps it a literal. */
   condition?: FixedCondition | null;
+  /** The condition is required of every SELECT that reads its resource. */
+  always?: boolean;
 }
 
 export interface ContextDefinition {
@@ -73,7 +76,7 @@ export interface MetricDefinition {
   };
   joins?: Relation[];
   group_by?: string[];
-  fixed_filters?: { field: string; op?: Comparison; value: ScalarValue }[];
+  fixed_filters?: FixedCondition[];
   inputs?: {
     name: string;
     type: ParamType;

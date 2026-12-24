@@ -5,7 +5,7 @@ This layer has no provider, model output or database dependency.
 
 from sqlglot import exp
 
-from sidewit.domain.context import ContextDefinition
+from sidewit.domain.context import ContextDefinition, metric_conditions
 from sidewit.domain.dialect import Dialect, identifier
 from sidewit.domain.issue import Issue
 from sidewit.domain.metric import MetricBinding, MetricDefinition, field_for, field_type
@@ -71,13 +71,14 @@ def metric_template(
         available.add(resource.name.lower())
     predicates: list[exp.Expression] = []
     types: dict[str, ParamType] = {}
-    for fixed in metric.fixed_filters:
-        predicates.append(
-            _COMPARISONS[fixed.op](
-                this=_column(definition, fixed.field),
-                expression=exp.convert(fixed.value),
+    for fixed in metric_conditions(definition, metric):
+        column = _column(definition, fixed.field)
+        if fixed.value is None:
+            predicates.append(exp.Is(this=column, expression=exp.Null(), negate=fixed.op == "!="))
+        else:
+            predicates.append(
+                _COMPARISONS[fixed.op](this=column, expression=exp.convert(fixed.value))
             )
-        )
     for param in metric.inputs:
         predicates.append(
             _COMPARISONS[param.op](

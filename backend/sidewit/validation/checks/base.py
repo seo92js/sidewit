@@ -7,7 +7,7 @@ from typing import Any
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope
 
-from sidewit.domain.context import ContextDefinition, RegisteredConstant
+from sidewit.domain.context import ContextDefinition, ContextField, RegisteredConstant, Rule
 from sidewit.domain.dialect import Dialect
 from sidewit.domain.issue import Issue
 from sidewit.domain.params import InputType
@@ -38,6 +38,7 @@ class ValidatorBase:
     allowed: dict[FieldRef, list[Any]]
     enum_labels: dict[tuple[str, str], set[str]]
     known: dict[FieldRef, list[str]]
+    required: dict[str, list[tuple[ContextField, Rule]]]
     constants: list[RegisteredConstant]
     constant_literals: set[int]
     parameter_allowed: dict[str, list[Any]]

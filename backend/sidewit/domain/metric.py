@@ -1,7 +1,8 @@
 """Developer-owned SQL metric contracts. No SQL supplied by the model lives here."""
 
 import math
-from typing import TYPE_CHECKING, Annotated, Literal
+import operator
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr
 
@@ -10,7 +11,9 @@ from sidewit.domain.issue import Issue
 from sidewit.domain.params import (
     DATE_TYPES,
     ParamType,
+    exact_number,
     matches_allowed_value,
+    sql_literal,
     value_matches_type,
 )
 from sidewit.postgres.types import TypeName
@@ -22,6 +25,14 @@ Comparison = Literal["=", "!=", ">", ">=", "<", "<="]
 Scalar = StrictStr | StrictInt | StrictFloat | StrictBool
 MetricId = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
 MAX_METRIC_ID = 64
+_ORDER = {
+    "=": operator.eq,
+    "!=": operator.ne,
+    ">": operator.gt,
+    ">=": operator.ge,
+    "<": operator.lt,
+    "<=": operator.le,
+}
 # Period bounds are server parameters; metric inputs may not use these names.
 RESERVED_INPUTS = frozenset({"start_at", "end_at"})
 
@@ -44,11 +55,11 @@ class MetricJoin(ContractModel):
 class FixedCondition(ContractModel):
     """A business constant as data: `field op value`, e.g. rentals.state = 'SETTLED'. Used by
     metric fixed_filters and by Business Rule conditions; the server enforces it by field and
-    value, never by matching rule prose."""
+    value, never by matching rule prose. `= null` is IS NULL and `!= null` IS NOT NULL."""
 
     field: str
     op: Comparison = "="
-    value: Scalar
+    value: Scalar | None
 
 
 class MetricInput(ContractModel):
@@ -85,6 +96,39 @@ class MetricDefinition(ContractModel):
 class MetricBinding(ContractModel):
     metric_id: MetricId
     time_field: str | None = None
+
+
+def condition_sql(column: str, condition: FixedCondition) -> str:
+    if condition.value is None:
+        return f"{column} IS NULL" if condition.op == "=" else f"{column} IS NOT NULL"
+    return f"{column} {condition.op} {sql_literal(condition.value)}"
+
+
+def constant_meets(field: "ContextField", value: Any, condition: FixedCondition) -> bool | None:
+    """Whether a row whose `field` holds the constant `value` (None: NULL) meets the condition.
+    NULL meets `!= x`: it is not the excluded value. None where only the database can tell, as
+    for the order of text or two spellings of a date, and for a value of another type."""
+    op, required = condition.op, condition.value
+    if value is None or required is None:
+        same = value is required
+        return same if op == "=" else op == "!=" and not same
+    if matches_allowed_value(value, required):
+        return op in ("=", ">=", "<=")
+    kind = field_type(field)
+    if isinstance(value, bool) or kind == "boolean":
+        different = isinstance(value, bool) and kind == "boolean"
+    elif kind in ("integer", "number"):
+        number = exact_number(value) if isinstance(value, str) else value
+        return None if number is None else _ORDER[op](number, required)
+    else:
+        # char(n) ignores trailing spaces, and a uuid has several spellings.
+        different = (
+            kind == "string"
+            and isinstance(value, str)
+            and parsed_type(field.type) != TypeName("uuid")
+            and value.rstrip(" ") != required.rstrip(" ")
+        )
+    return op == "!=" if different and op in ("=", "!=") else None
 
 
 def field_for(definition: "ContextDefinition", ref: str) -> "ContextField | None":
@@ -237,11 +281,29 @@ def _check_fixed_filters(
     for index, fixed in enumerate(metric.fixed_filters):
         if (problem := fixed_value_problem(definition, fixed)) is not None:
             issues.append(_issue(metric, f"fixed_filters[{index}]", problem))
+        elif (rule := _excluding_rule(definition, fixed)) is not None:
+            problem = f"Rule '{rule}' always excludes these rows, so the metric would have none."
+            issues.append(_issue(metric, f"fixed_filters[{index}]", problem))
+
+
+def _excluding_rule(definition: "ContextDefinition", fixed: FixedCondition) -> str | None:
+    """The id of a rule that always applies and that no row of `fixed` meets."""
+    field = field_for(definition, fixed.field)
+    if field is None or fixed.op != "=":
+        return None
+    for rule in definition.rules:
+        if rule.always and rule.condition is not None:
+            same = field_for(definition, rule.condition.field) is field
+            if same and constant_meets(field, fixed.value, rule.condition) is False:
+                return rule.id
+    return None
 
 
 def fixed_value_problem(definition: "ContextDefinition", condition: FixedCondition) -> str | None:
     """Why a fixed condition's value cannot match its field, or None. An unknown field is
     reported by the caller's reference check."""
+    if condition.value is None:
+        return None if condition.op in ("=", "!=") else "A null value needs the operator = or !=."
     if isinstance(condition.value, float) and not math.isfinite(condition.value):
         return "Fixed numeric values must be finite."
     if isinstance(condition.value, str) and not condition.value.strip():
