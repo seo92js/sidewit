@@ -1,9 +1,13 @@
 """Hybrid Generate: registered metrics first, model-written SQL when no metric fits."""
 
+from datetime import UTC, datetime
+
 import pytest
 
+from sidewit.domain.context import ContextDefinition
 from sidewit.generation.dto import LLMParameter, LLMPeriod, LLMToolSuggestion
 from sidewit.generation.metric_plan import LLMHybridPlan
+from sidewit.generation.planners import GenerationInput, HybridPlanner
 from tests.test_metric_api import ask, install
 from tests.test_metric_contracts import DEFINITION, plan
 
@@ -140,6 +144,26 @@ async def test_invalid_metric_choice_is_repaired(client, hybrid_context):
     install(unknown, metric_route())
     res = await ask(client, hybrid_context, question="최근 30일 서울 매출")
     assert res.status_code == 200 and res.json()["source"] == "metric"
+
+
+def test_each_repair_describes_its_own_answer():
+    # A plan's tasks share one planner and may interleave their plan and repair calls.
+    planner = HybridPlanner(
+        ContextDefinition.model_validate(DEFINITION),
+        "postgresql",
+        "Asia/Seoul",
+        GenerationInput(question="서울 매출", reference_time=datetime(2026, 10, 2, tzinfo=UTC)),
+    )
+    answers = {
+        "The metric plan failed": hybrid("metric", metric_id="no_such_metric"),
+        "The SQL in your previous response failed": hybrid("sql", statement="SELECT nope"),
+        "Your previous response failed": hybrid(None),
+    }
+    plans = {start: planner.plan(answer) for start, answer in answers.items()}
+    for start, answer in answers.items():
+        message = planner.repair_message(answer, plans[start].validation.errors)
+        assert message.startswith(start)
+        assert plans[start].validation.errors[0].code in message
 
 
 @pytest.mark.parametrize("status", ["ambiguous", "unanswerable"])

@@ -110,14 +110,15 @@ class StatusOutput(Protocol):
 
 class Planner[O: BaseModel](Protocol):
     """`O` is the planner's provider DTO: requested from the provider as `output_schema`
-    and passed back to `plan` for `ok` answers."""
+    and passed back to `plan` for `ok` answers, and to `repair_message` when that plan is
+    invalid. Planners keep no state between calls: one serves a plan's concurrent tasks."""
 
     prompt_version: str
     output_schema: type[O]
 
     def system_prompt(self) -> str: ...
     def plan(self, output: O) -> Plan: ...
-    def repair_message(self, errors: list[Issue]) -> str: ...
+    def repair_message(self, output: O, errors: list[Issue]) -> str: ...
 
 
 def planner_for(
@@ -240,7 +241,7 @@ class SqlPlanner(_PlannerBase):
             validation=validation,
         )
 
-    def repair_message(self, errors: list[Issue]) -> str:
+    def repair_message(self, output: LLMGenerationOutput, errors: list[Issue]) -> str:
         return render_repair_message(errors, self.definition, self.dialect)
 
 
@@ -315,12 +316,8 @@ class MetricPlanner(_PlannerBase):
             binding=compiled.binding,
         )
 
-    def repair_message(self, errors: list[Issue]) -> str:
-        listed = "; ".join(f"{e.code}: {e.message}" for e in errors)
-        return (
-            "The metric plan failed validation. Return a corrected plan for the same "
-            f"question; do not return SQL. Errors: {listed}"
-        )
+    def repair_message(self, output: LLMMetricPlan, errors: list[Issue]) -> str:
+        return _metric_repair_message(errors)
 
 
 class HybridPlanner(_PlannerBase):
@@ -340,7 +337,6 @@ class HybridPlanner(_PlannerBase):
         super().__init__(definition, dialect, timezone, request)
         self.sql = SqlPlanner(definition, dialect, timezone, request)
         self.metric = MetricPlanner(definition, dialect, timezone, request)
-        self._last: SqlPlanner | MetricPlanner | None = None
 
     def system_prompt(self) -> str:
         return render_hybrid_prompt(
@@ -357,7 +353,6 @@ class HybridPlanner(_PlannerBase):
         }
         misplaced = _misplaced_period(output)
         if misplaced is not None:
-            self._last = None
             return Plan(
                 kind="invalid",
                 validation=ValidationResult(
@@ -365,7 +360,6 @@ class HybridPlanner(_PlannerBase):
                 ),
             )
         if output.route == "metric":
-            self._last = self.metric
             return self.metric.plan(
                 LLMMetricPlan(
                     **common,
@@ -375,11 +369,9 @@ class HybridPlanner(_PlannerBase):
                 )
             )
         if output.route == "sql":
-            self._last = self.sql
             return self.sql.plan(
                 LLMGenerationOutput(**common, statement=output.statement, periods=output.periods)
             )
-        self._last = None
         issue = Issue(
             code="route_missing",
             message="An ok answer must set route to 'metric' or 'sql'.",
@@ -390,17 +382,28 @@ class HybridPlanner(_PlannerBase):
             validation=ValidationResult(valid=False, errors=[issue], warnings=[], checks=[]),
         )
 
-    def repair_message(self, errors: list[Issue]) -> str:
-        base = (
-            self._last.repair_message(errors)
-            if self._last is not None
-            else "Your previous response failed validation: "
-            + "; ".join(f"{e.code}: {e.message}" for e in errors)
-        )
+    def repair_message(self, output: LLMHybridPlan, errors: list[Issue]) -> str:
+        if output.route is None or _misplaced_period(output) is not None:
+            base = f"Your previous response failed validation: {_listed(errors)}"
+        elif output.route == "metric":
+            base = _metric_repair_message(errors)
+        else:
+            base = render_repair_message(errors, self.definition, self.dialect)
         return (
             base + " You may switch the route if a registered metric answers the whole "
             "question exactly, or if none does."
         )
+
+
+def _metric_repair_message(errors: list[Issue]) -> str:
+    return (
+        "The metric plan failed validation. Return a corrected plan for the same "
+        f"question; do not return SQL. Errors: {_listed(errors)}"
+    )
+
+
+def _listed(errors: list[Issue]) -> str:
+    return "; ".join(f"{e.code}: {e.message}" for e in errors)
 
 
 def _misplaced_period(output: LLMHybridPlan) -> Issue | None:

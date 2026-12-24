@@ -12,6 +12,7 @@ from sidewit.application.tools import get_context
 from sidewit.domain.context import MAX_FIELD_REF, check_context_size
 from sidewit.domain.issue import Issue
 from sidewit.domain.metric import MAX_METRIC_ID
+from sidewit.domain.operation import MAX_PLAN_OPERATIONS
 from sidewit.domain.period import Period
 from sidewit.errors import SidewitError
 from sidewit.generation.clarification import (
@@ -27,7 +28,7 @@ from sidewit.generation.planners import GenerationInput, InvalidGenerateRequest,
 from sidewit.generation.providers.base import LLMProvider
 from sidewit.generation.providers.observed import ObservedProvider
 from sidewit.generation.service import ContextDeleted, generate
-from sidewit.generation.tool_plan import MAX_PLAN_OPERATIONS, PlannedOperation
+from sidewit.generation.tool_plan import PlannedOperation
 from sidewit.generation.tool_selection import ToolSelectionError
 from sidewit.observability import annotate
 from sidewit.store import Store

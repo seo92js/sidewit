@@ -445,3 +445,17 @@ async def test_refresh_contract_requires_a_bound_tool_with_a_registered_metric(
         tool_path("count_orders", "/refresh-contract"), json={"expected_version": 1}
     )
     assert res.status_code == 409 and "no longer registered" in res.json()["message"]
+
+
+async def test_metric_prompt_and_compiler_use_the_same_context_local_day(client, metric_context):
+    provider = install(
+        plan(period=LLMPeriod(kind="previous_day", days=None), date_field="orders.paid_at")
+    )
+    response = await ask(client, metric_context, reference_time="2026-10-20T23:00:00Z")
+    assert response.status_code == 200, response.text
+    assert "2026-10-21T08:00:00+09:00" in provider.calls[0][0]
+    values = response.json()["operations"][0]["operation"]["parameters"]
+    assert values == {
+        "start_at": "2026-10-20T00:00:00+09:00",
+        "end_at": "2026-10-21T00:00:00+09:00",
+    }

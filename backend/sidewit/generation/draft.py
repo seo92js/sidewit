@@ -8,7 +8,7 @@ from sidewit.domain.issue import Issue
 from sidewit.generation.clarification import LLMClarification
 from sidewit.generation.dto import LLMToolSuggestion
 from sidewit.generation.planners import Plan, Planner, StatusOutput
-from sidewit.generation.providers.base import LLMError, LLMProvider, Message, StructuredResult
+from sidewit.generation.providers.base import LLMError, LLMProvider, Message, Usage
 from sidewit.security import redact
 from sidewit.validation.sql_validator import ValidationResult
 
@@ -28,15 +28,7 @@ class DraftResult:
     questions: list[LLMClarification] = field(default_factory=list)
     suggestion: LLMToolSuggestion | None = None
     errors: list[Issue] = field(default_factory=list)
-    attempts: int = 0
-    input_tokens: list[int] = field(default_factory=list)
-    output_tokens: list[int] = field(default_factory=list)
-
-    def add_usage(self, usage: StructuredResult[Any] | LLMError) -> None:
-        if usage.input_tokens is not None:
-            self.input_tokens.append(usage.input_tokens)
-        if usage.output_tokens is not None:
-            self.output_tokens.append(usage.output_tokens)
+    usage: Usage = field(default_factory=Usage)
 
 
 async def generate_draft(
@@ -46,15 +38,14 @@ async def generate_draft(
     messages = list(messages)
     system = planner.system_prompt()
     for _ in range(MAX_ATTEMPTS):
-        result.attempts += 1
         try:
             response = await provider.generate_structured(system, messages, planner.output_schema)
         except LLMError as exc:
-            result.add_usage(exc)  # a rejected response was still billed
+            result.usage.count(exc)
             result.outcome = "llm_error"
             result.reason = redact(f"LLM call failed: {exc}")
             return result
-        result.add_usage(response)
+        result.usage.count(response)
         output: StatusOutput = response.parsed
         if output.status == "ambiguous" and not output.clarifications:
             result.outcome = "llm_error"
@@ -85,7 +76,7 @@ async def generate_draft(
         result.errors = result.plan.validation.errors if result.plan.validation else []
         messages += [
             Message("assistant", output.model_dump_json()),
-            Message("user", planner.repair_message(result.errors)),
+            Message("user", planner.repair_message(output, result.errors)),
         ]
     return result
 

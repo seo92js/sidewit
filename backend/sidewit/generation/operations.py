@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from sidewit.domain.operation import step_id
 from sidewit.generation.history import GenerationRecord
 
 
@@ -12,7 +13,7 @@ def operation_steps(record: GenerationRecord) -> list[dict[str, Any]]:
         return record.operations
     return [
         {
-            "id": "step_1",
+            "id": step_id(1),
             "source": "metric" if record.metric_binding else "generated_sql",
             "task": record.question,
             "operation": record.operation,

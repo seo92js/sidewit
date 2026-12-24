@@ -8,7 +8,7 @@ from typing import Annotated, Literal, get_args
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from sidewit.domain.metric import MetricBinding
-from sidewit.domain.operation import SqlOperation
+from sidewit.domain.operation import MAX_PLAN_OPERATIONS, SqlOperation, step_id
 from sidewit.domain.period import PeriodKind
 from sidewit.generation.clarification import LLMClarification
 from sidewit.generation.dto import LLMToolSuggestion
@@ -24,7 +24,6 @@ from sidewit.validation.input_schema import ArgumentSource
 from sidewit.validation.sql_validator import ValidationResult
 
 PROMPT_VERSION = "tool_plan_v5"
-MAX_PLAN_OPERATIONS = 5
 
 
 class ToolPlanSelection(BaseModel):
@@ -120,6 +119,29 @@ def plan_prompt(
     ) + selection_context(candidates, context, request)
 
 
+def check_plan(selection: ToolPlanSelection) -> None:
+    """Raises unless the answer holds exactly what its route allows. Tasks on the generate
+    route are ignored: models often restate the whole question there, and the worker answers
+    the original question, so no task can narrow or replace it."""
+    calls, tasks = len(selection.calls), len(selection.generated_tasks)
+    asks = bool(selection.clarifications)
+    explains = bool(selection.reason and selection.reason.strip())
+    silent = selection.reason is None and not asks
+    match selection.route:
+        case "plan":
+            consistent = silent and calls >= 1 and calls + tasks <= MAX_PLAN_OPERATIONS
+        case "generate":
+            consistent = silent and calls == 0
+        case "ambiguous":
+            consistent = explains and asks and calls == tasks == 0
+        case "unanswerable":
+            consistent = explains and not asks and calls == tasks == 0
+    if not consistent:
+        raise ToolSelectionError(
+            422, "invalid_tool_plan", f"Inconsistent fields for route '{selection.route}'."
+        )
+
+
 def invoke_plan(
     selection: ToolPlanSelection,
     candidates: list[ToolRecord],
@@ -127,11 +149,7 @@ def invoke_plan(
     context: ContextRecord,
     reference_time: datetime,
 ) -> list[PlannedOperation]:
-    if not 1 <= len(selection.calls) <= MAX_PLAN_OPERATIONS:
-        raise ToolSelectionError(422, "invalid_tool_plan", "A plan requires 1 to 5 Tool calls.")
-    if selection.reason is not None or selection.clarifications:
-        raise ToolSelectionError(422, "invalid_tool_plan", "Unexpected fields on a Tool plan.")
-    operations = []
+    operations: list[PlannedOperation] = []
     seen = set()
     # No awaits: the Context/Tool snapshot cannot change between calls in this process.
     # Publish only after ALL invocations validate. invoke() never executes SQL.
@@ -139,7 +157,7 @@ def invoke_plan(
         try:
             invocation, tool = invoke_selection(call, candidates, store, context, reference_time)
         except ToolSelectionError as exc:
-            exc.details = {**exc.details, "step_id": f"step_{index}"}
+            exc.details = {**exc.details, "step_id": step_id(index)}
             raise
         operation = invocation.operation
         key = (tool.name, json.dumps(operation.parameters, sort_keys=True, allow_nan=False))
@@ -148,7 +166,7 @@ def invoke_plan(
         seen.add(key)
         operations.append(
             PlannedToolOperation(
-                id=f"step_{index}",
+                id=step_id(index),
                 selected_tool=SelectedTool(id=tool.id, name=tool.name, version=tool.version),
                 operation=operation,
                 validation=invocation.validation,
