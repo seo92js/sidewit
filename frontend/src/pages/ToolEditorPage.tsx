@@ -1,4 +1,3 @@
-import { ApiError } from "@/api/client";
 import { type UseQueryResult, useQuery } from "@tanstack/react-query";
 import { Plus, RotateCcw, Save, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -14,10 +13,11 @@ import {
   useRefreshContract,
   validate,
 } from "@/api/queries";
-import type { MetricBinding, Tool } from "@/api/types";
+import type { MetricBinding, Tool, ToolDraft } from "@/api/types";
 import {
   ErrorAlert,
   isNotFound,
+  isVersionConflict,
   JsonBlock,
   Loading,
   SectionTitle,
@@ -61,6 +61,34 @@ interface FormState {
   metricBinding: MetricBinding | null;
 }
 
+function formOf(source: Tool | ToolDraft): FormState {
+  return {
+    name: source.name ?? "",
+    contextId: source.context_id,
+    description: source.description,
+    rows: rowsFromSchema(source.input_schema),
+    statement: source.operation.statement,
+    sourceGenerationId: source.source_generation_id,
+    sourceStepId: source.source_step_id ?? null,
+    exampleArguments: "example_arguments" in source ? source.example_arguments : {},
+    metricBinding: source.metric_binding ?? null,
+  };
+}
+
+function emptyForm(contextId: string): FormState {
+  return {
+    name: "",
+    contextId,
+    description: "",
+    rows: [],
+    statement: "",
+    sourceGenerationId: null,
+    sourceStepId: null,
+    exampleArguments: {},
+    metricBinding: null,
+  };
+}
+
 function useDebounced<T>(value: T, ms: number): T {
   const [debounced, setDebounced] = useState(value);
   useEffect(() => {
@@ -80,6 +108,7 @@ export default function ToolEditorPage() {
   const contexts = useContexts();
 
   const toolError = splitQueryError(tool);
+  const draftError = splitQueryError(draft);
   const contextsError = splitQueryError(contexts);
   if (tool.isLoading || draft.isLoading || contexts.isLoading) return <Loading />;
   if (toolError.blocking)
@@ -91,45 +120,24 @@ export default function ToolEditorPage() {
     );
   if (contextsError.blocking)
     return <ErrorAlert error={contextsError.blocking} title="Could not load contexts" />;
-
-  let initial: FormState;
-  if (tool.data) {
-    initial = {
-      name: tool.data.name,
-      contextId: tool.data.context_id,
-      description: tool.data.description,
-      rows: rowsFromSchema(tool.data.input_schema),
-      statement: tool.data.operation.statement,
-      sourceGenerationId: tool.data.source_generation_id,
-      sourceStepId: tool.data.source_step_id ?? null,
-      exampleArguments: {},
-      metricBinding: tool.data.metric_binding ?? null,
-    };
-  } else if (draft.data) {
-    initial = {
-      name: draft.data.name ?? "",
-      contextId: draft.data.context_id,
-      description: draft.data.description,
-      rows: rowsFromSchema(draft.data.input_schema),
-      statement: draft.data.operation.statement,
-      sourceGenerationId: draft.data.source_generation_id,
-      sourceStepId: draft.data.source_step_id ?? null,
-      exampleArguments: draft.data.example_arguments,
-      metricBinding: draft.data.metric_binding ?? null,
-    };
-  } else {
-    initial = {
-      name: "",
-      contextId: contexts.data?.[0]?.id ?? "",
-      description: "",
-      rows: [],
-      statement: "",
-      sourceGenerationId: null,
-      sourceStepId: null,
-      exampleArguments: {},
-      metricBinding: null,
-    };
-  }
+  // No form in its place: the draft may still arrive, and would replace what was typed.
+  if (draftError.blocking)
+    return (
+      <ErrorAlert
+        error={draftError.blocking}
+        title="Could not create a draft from this generation"
+        action={
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="outline" onClick={() => draft.refetch()}>
+              Try again
+            </Button>
+            <Button asChild size="sm" variant="outline">
+              <Link to="/tools/new">Start with an empty Tool</Link>
+            </Button>
+          </div>
+        }
+      />
+    );
 
   return (
     <div className="space-y-4">
@@ -147,7 +155,6 @@ export default function ToolEditorPage() {
         error={contextsError.notice}
         title="Could not refresh contexts; your edits are preserved"
       />
-      <ErrorAlert error={draft.error} title="Could not create a draft from this generation" />
       {draft.data && (
         <Alert>
           <AlertTitle>
@@ -162,19 +169,19 @@ export default function ToolEditorPage() {
       )}
       <ToolForm
         key={tool.data?.id ?? `${generationId ?? "blank"}:${stepId ?? ""}`}
-        initial={initial}
         savedQuery={tool}
+        draft={draft.data}
       />
     </div>
   );
 }
 
 function ToolForm({
-  initial,
   savedQuery,
+  draft,
 }: {
-  initial: FormState;
   savedQuery: Pick<UseQueryResult<Tool>, "data" | "isFetching" | "refetch">;
+  draft: ToolDraft | undefined;
 }) {
   const saved = savedQuery.data;
   const navigate = useNavigate();
@@ -197,24 +204,36 @@ function ToolForm({
     allowedNavigation.current = path;
     navigate(path, { replace: true, state });
   };
-  const [form, setForm] = useState(initial);
-  const [baseVersion, setBaseVersion] = useState(saved?.version);
-  const reload = (tool: Tool) => {
-    setForm((previous) => ({
-      ...previous,
-      name: tool.name,
-      description: tool.description,
-      statement: tool.operation.statement,
-      rows: rowsFromSchema(tool.input_schema),
-      metricBinding: tool.metric_binding ?? null,
-    }));
-    setBaseVersion(tool.version);
+  const source = saved ?? draft;
+  const firstContext = contexts.data?.[0]?.id ?? "";
+  const initial = useMemo(
+    () => (source ? formOf(source) : emptyForm(firstContext)),
+    [source, firstContext],
+  );
+  // A refetch never discards edits. Their original version remains the write precondition.
+  const [edits, setEdits] = useState<{ form: FormState; version?: number } | null>(null);
+  const form = edits?.form ?? initial;
+  const remoteChanged = !!saved && !!edits && edits.version !== saved.version;
+  const refused = [
+    isVersionConflict(update.error) && update.variables?.expected_version,
+    isVersionConflict(activation.error) && activation.variables?.expected_version,
+    isVersionConflict(refresh.error) && refresh.variables,
+  ];
+  // Also if the server refused the version shown, and reading the newer one failed.
+  const outdated = remoteChanged || (!!saved && refused.includes(saved.version));
+  /** Back to the saved Tool: no edit and no message about one is left. */
+  const discard = () => {
+    setEdits(null);
     update.reset();
     refresh.reset();
     activation.reset();
   };
   const set = (patch: Partial<FormState>) => {
-    if (!busy) setForm((f) => ({ ...f, ...patch }));
+    if (busy) return;
+    setEdits((latest) => {
+      const { form, version } = latest ?? { form: initial, version: saved?.version };
+      return { form: { ...form, ...patch }, version };
+    });
   };
   // Metric-bound: SQL and input names/types are owned by the contract.
   const bound = !!form.metricBinding;
@@ -271,15 +290,11 @@ function ToolForm({
     duplicates.length === 0 &&
     !!form.description.trim() &&
     !!form.contextId &&
-    (!saved || saved.version === baseVersion) &&
-    !(update.error instanceof ApiError && update.error.error === "version_conflict") &&
+    !outdated &&
     validationCurrent &&
     !!validation.data?.valid &&
     dirty;
   const saveError = saved ? update.error : create.error;
-  const writeConflict = [update.error, refresh.error, activation.error].some(
-    (error) => error instanceof ApiError && error.status === 409,
-  );
 
   const save = () => {
     if (!canSave || busy) return;
@@ -290,12 +305,8 @@ function ToolForm({
     };
     if (saved) {
       update.mutate(
-        { ...body, name: form.name, expected_version: baseVersion ?? saved.version },
-        {
-          onSuccess: (tool) => {
-            setBaseVersion(tool.version);
-          },
-        },
+        { ...body, name: form.name, expected_version: edits?.version ?? saved.version },
+        { onSuccess: () => setEdits(null) },
       );
     } else {
       create.mutate(
@@ -365,7 +376,7 @@ function ToolForm({
                 if (dirty || busy) return;
                 activation.mutate(
                   { expected_version: saved.version, enabled: !saved.enabled },
-                  { onSuccess: reload },
+                  { onSuccess: discard },
                 );
               }}
               currentContextVersion={context?.version}
@@ -374,11 +385,11 @@ function ToolForm({
               rebuilding={refresh.isPending}
               rebuildError={refresh.error}
               onRebuild={() => {
-                if (!busy && !dirty && saved) refresh.mutate(saved.version, { onSuccess: reload });
+                if (!busy && !dirty) refresh.mutate(saved.version, { onSuccess: discard });
               }}
             />
           )}
-          {saved && saved.version !== baseVersion && (
+          {remoteChanged && (
             <Alert>
               <AlertTitle>Tool changed on the server</AlertTitle>
               <AlertDescription>
@@ -558,7 +569,7 @@ function ToolForm({
           </div>
 
           <ErrorAlert error={saveError} resource="Tool" title="Could not save tool" />
-          {saved && (saved.version !== baseVersion || writeConflict) && (
+          {outdated && (
             <>
               <p className="text-sm">Your edits are preserved. Copy them before reloading.</p>
               <Button
@@ -567,8 +578,8 @@ function ToolForm({
                 onClick={async () => {
                   setReloading(true);
                   try {
-                    const result = await savedQuery.refetch();
-                    if (result.data && !result.isError) reload(result.data);
+                    const latest = await savedQuery.refetch();
+                    if (latest.isSuccess) discard();
                   } finally {
                     setReloading(false);
                   }
@@ -585,7 +596,7 @@ function ToolForm({
               {saved ? (dirty ? `Save as v${saved.version + 1}` : "No changes") : "Save tool"}
             </Button>
             {saved && dirty && (
-              <Button variant="ghost" onClick={() => reload(saved)}>
+              <Button variant="ghost" onClick={discard}>
                 <RotateCcw /> Discard
               </Button>
             )}

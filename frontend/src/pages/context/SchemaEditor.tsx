@@ -1,9 +1,6 @@
 import { Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
-import type { ContextDefinition, ContextField, Resource } from "@/api/types";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { AliasListInput } from "@/components/app/AliasListInput";
 import { ValueListInput } from "@/components/app/ValueListInput";
 import { Input } from "@/components/ui/input";
 import {
@@ -14,16 +11,19 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { fieldInputType, setFieldType } from "@/lib/scalars";
+import { Textarea } from "@/components/ui/textarea";
+import { fieldInputType } from "@/lib/scalars";
+import { AliasListInput } from "./AliasListInput";
+import { type DraftDefinition, type DraftField, type DraftResource, setFieldType } from "./draft";
 
 export function SchemaEditor({
   definition,
   onChange,
 }: {
-  definition: ContextDefinition;
-  onChange: (d: ContextDefinition) => void;
+  definition: DraftDefinition;
+  onChange: (d: DraftDefinition) => void;
 }) {
-  const setResource = (index: number, resource: Resource) =>
+  const setResource = (index: number, resource: DraftResource) =>
     onChange({
       ...definition,
       resources: definition.resources.map((r, i) => (i === index ? resource : r)),
@@ -58,8 +58,10 @@ export function SchemaEditor({
               aria-label="Resource name"
               onChange={(e) => setResource(index, { ...resource, name: e.target.value })}
             />
-            <Input
-              className="h-7 min-w-60 flex-1"
+            <Textarea
+              className="min-h-7 min-w-60 flex-1 py-1"
+              rows={1}
+              aria-label="Resource description"
               placeholder="Resource description"
               value={resource.description ?? ""}
               onChange={(e) =>
@@ -81,7 +83,6 @@ export function SchemaEditor({
             </Button>
           </div>
           <FieldsTable
-            resourceName={resource.name}
             fields={resource.fields}
             onChange={(fields) => setResource(index, { ...resource, fields })}
             onTypeChange={(fieldIndex, type) =>
@@ -114,22 +115,17 @@ export function SchemaEditor({
 }
 
 function FieldsTable({
-  resourceName,
   fields,
   onChange,
   onTypeChange,
 }: {
-  resourceName: string;
-  fields: ContextField[];
-  onChange: (fields: ContextField[]) => void;
+  fields: DraftField[];
+  onChange: (fields: DraftField[]) => void;
   /** Also re-types the field's allowed values and rule constants. */
   onTypeChange: (index: number, type: string) => void;
 }) {
-  const set = (index: number, field: ContextField) =>
+  const set = (index: number, field: DraftField) =>
     onChange(fields.map((f, i) => (i === index ? field : f)));
-  // Rows are keyed by position; after a removal, alias editors restart from the saved maps so
-  // one field's unsaved rows never move onto the next field.
-  const [removals, setRemovals] = useState(0);
   return (
     <div className="p-2">
       <Table>
@@ -189,8 +185,10 @@ function FieldsTable({
                 />
               </TableCell>
               <TableCell>
-                <Input
-                  className="h-7"
+                <Textarea
+                  className="min-h-7 py-1"
+                  rows={1}
+                  aria-label="Field description"
                   placeholder="What this field means"
                   value={field.description ?? ""}
                   onChange={(e) => set(index, { ...field, description: e.target.value || null })}
@@ -206,9 +204,9 @@ function FieldsTable({
               </TableCell>
               <TableCell>
                 {/* Text fields only; hints already present stay visible so they can be removed. */}
-                {(isTextField(field.type) ||
+                {([null, "string"].includes(fieldInputType(field.type)) ||
                   !!field.known_values?.length ||
-                  Object.keys(field.value_aliases ?? {}).length > 0) && (
+                  !!field.value_aliases?.length) && (
                   <div className="space-y-2">
                     {(!field.allowed_values?.length || !!field.known_values?.length) && (
                       <ValueListInput
@@ -221,9 +219,7 @@ function FieldsTable({
                       />
                     )}
                     <AliasListInput
-                      key={removals}
-                      label={`${resourceName}.${field.name}`}
-                      aliases={field.value_aliases}
+                      rows={field.value_aliases}
                       onChange={(value_aliases) => set(index, { ...field, value_aliases })}
                     />
                   </div>
@@ -234,10 +230,7 @@ function FieldsTable({
                   variant="ghost"
                   size="icon-xs"
                   aria-label="Remove field"
-                  onClick={() => {
-                    setRemovals((n) => n + 1);
-                    onChange(fields.filter((_, i) => i !== index));
-                  }}
+                  onClick={() => onChange(fields.filter((_, i) => i !== index))}
                 >
                   <Trash2 />
                 </Button>
@@ -261,9 +254,4 @@ function FieldsTable({
       </Button>
     </div>
   );
-}
-
-/** Text-like types take known values and aliases (dates and times are not text). */
-function isTextField(type: string): boolean {
-  return fieldInputType(type) === "string" && !/^\s*(date|time)/i.test(type);
 }

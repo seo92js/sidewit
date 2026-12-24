@@ -652,8 +652,7 @@ test("Playground identifies a reused Tool and links to it instead of creating an
   expect(link.getAttribute("href")).toBe("/tools/t");
   expect(screen.getByText(/step_1 · saved Tool/)).toBeTruthy();
   expect(screen.getByText(/v3/)).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Create Tool draft" })).toBeNull();
-  expect(screen.queryByText(/Create and save a Tool before/)).toBeNull();
+  expect(screen.queryByRole("link", { name: /Create Tool draft/ })).toBeNull();
   expect(screen.getByRole("button", { name: "Copy API request" })).toBeTruthy();
   qc.clear();
 });
@@ -1019,7 +1018,6 @@ test("Default generation and displays all operations without a draft action", as
   const qc = client();
   playground(qc);
   const user = userEvent.setup();
-  expect(screen.queryByRole("checkbox", { name: "Plan with saved Tools" })).toBeNull();
   fireEvent.change(screen.getByLabelText("Question"), { target: { value: "서울 부산 매장 수" } });
   await user.click(screen.getByRole("button", { name: "Generate operation" }));
   expect(await screen.findByText("Saved Tool plan · 2 operations")).toBeTruthy();
@@ -1027,7 +1025,7 @@ test("Default generation and displays all operations without a draft action", as
   expect(screen.getByRole("region", { name: "step_2" })).toBeTruthy();
   expect(screen.getAllByLabelText("SQL result")).toHaveLength(2);
   expect(screen.getByRole("button", { name: "Copy plan JSON" })).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Create Tool draft" })).toBeNull();
+  expect(screen.queryByRole("link", { name: /Create Tool draft/ })).toBeNull();
   expect(request).toHaveBeenCalledWith(
     "POST",
     "/generate",
@@ -1195,12 +1193,10 @@ test.each([409, 0])(
     await user.click(screen.getByRole("button", { name: "Rebuild from contract" }));
     await screen.findByText("Rebuild failed");
     expect(writes).toBe(1);
-    expect(screen.getByLabelText("Description")).toHaveProperty("value", tool.description);
-    await user.click(screen.getByRole("button", { name: "Reload latest (discards your edits)" }));
     await waitFor(() =>
       expect(screen.getByLabelText("Description")).toHaveProperty("value", remote.description),
     );
-    expect(screen.queryByText("Rebuild failed")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Reload latest/ })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Rebuild from contract" }));
     await waitFor(() =>
       expect(request).toHaveBeenCalledWith("POST", "/tools/t/refresh-contract", {

@@ -63,6 +63,6 @@ test("a Tool availability conflict is not described as a Context conflict", asyn
   );
   fireEvent.click(screen.getByRole("button", { name: "Disable report" }));
   expect(await screen.findByText(/This Tool has a newer saved version/)).toBeTruthy();
-  expect(screen.queryByText(/saved this context/i)).toBeNull();
+  expect(screen.queryByText(/This Context has a newer saved version/)).toBeNull();
   qc.clear();
 });

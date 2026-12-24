@@ -13,7 +13,8 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { PARAM_TYPES, type ParamRow } from "./paramRows";
+import { Textarea } from "@/components/ui/textarea";
+import { PARAM_TYPES, type ParamRow, takesEnum } from "./paramRows";
 
 /** The Tool editor's inputs table. A metric-bound Tool (`bound`) keeps names, types and
  * order fixed; descriptions and allowed values stay editable. */
@@ -100,8 +101,9 @@ export function InputsTable({
               />
             </TableCell>
             <TableCell>
-              <Input
-                className="h-7"
+              <Textarea
+                className="min-h-7 py-1"
+                rows={1}
                 aria-label="Input description"
                 value={row.description}
                 onChange={(e) => onChange(index, { description: e.target.value })}
@@ -111,7 +113,7 @@ export function InputsTable({
               <ValueListInput
                 label="Allowed value"
                 type="string"
-                disabled={row.type !== "string"}
+                disabled={!takesEnum(row.type)}
                 values={row.enum}
                 onChange={(values) => onChange(index, { enum: values.map(String) })}
               />

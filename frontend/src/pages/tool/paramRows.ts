@@ -17,7 +17,7 @@ export interface ParamRow {
   /** Scalar type of the input, or of each element when `list` is set. */
   type: ParamType;
   description: string;
-  /** Allowed values for string inputs, kept exactly as saved until edited. */
+  /** Allowed values (`takesEnum`), kept exactly as saved until edited. */
   enum: string[];
   required: boolean;
   /** Binds an array; the SQL compares it with `= ANY(:name)`. */
@@ -26,6 +26,11 @@ export interface ParamRow {
   defaults: ScalarValue[];
   /** Array bounds set through the API; kept unchanged by the editor. */
   bounds: { minItems?: number; maxItems?: number };
+}
+
+/** Dates are strings in the schema, so they take allowed values as well. */
+export function takesEnum(type: ParamType): boolean {
+  return type === "string" || type === "date" || type === "date-time";
 }
 
 export function newRow(name: string): ParamRow {
@@ -87,7 +92,7 @@ export function schemaFromRows(rows: ParamRow[]): InputSchema {
       row.type === "date" || row.type === "date-time"
         ? { type: "string", format: row.type }
         : { type: row.type };
-    if (row.type === "string" && row.enum.length) items.enum = row.enum;
+    if (takesEnum(row.type) && row.enum.length) items.enum = row.enum;
     const prop: InputProperty = row.list
       ? {
           type: "array",

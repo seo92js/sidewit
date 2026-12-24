@@ -152,7 +152,9 @@ test.each([
   const qc = client();
   list(qc);
   fireEvent.click(screen.getByRole("button", { name: "Disable report" }));
-  await waitFor(() => expect(request).toHaveBeenCalledWith("GET", "/tools"));
+  await waitFor(() =>
+    expect(request).toHaveBeenCalledWith("GET", "/tools", undefined, { inexactNumbers: true }),
+  );
   expect(screen.getByRole("button", { name: "Disable report" })).toHaveProperty("disabled", true);
   expect(attempts).toBe(1);
   await act(async () => resolve({ items: [current] }));
@@ -175,7 +177,7 @@ test.each([
   qc.clear();
 });
 
-test("failed activation refreshes the editor without discarding local edits", async () => {
+test("a failed activation shows the Tool as the server has it", async () => {
   const current = { ...tool, enabled: false, version: 2, description: "Concurrent server edit" };
   vi.mocked(request).mockImplementation(async (method, path) => {
     if (method === "PATCH")
@@ -193,9 +195,9 @@ test("failed activation refreshes the editor without discarding local edits", as
   await screen.findByRole("button", { name: "Enable Tool" });
   await screen.findByText("Storage failed");
   expect(screen.getByRole("button", { name: "Invoke Tool" })).toHaveProperty("disabled", true);
-  expect(screen.getByLabelText("Description")).toHaveProperty("value", tool.description);
-  expect(screen.getByText("Tool changed on the server")).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Save as v3" })).toHaveProperty("disabled", true);
+  expect(screen.getByLabelText("Description")).toHaveProperty("value", current.description);
+  expect(screen.queryByText("Tool changed on the server")).toBeNull();
+  expect(screen.getByRole("button", { name: "No changes" })).toHaveProperty("disabled", true);
   qc.clear();
 });
 

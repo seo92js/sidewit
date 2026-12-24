@@ -3,24 +3,23 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
-import type { ContextDefinition } from "@/api/types";
-import { AliasListInput } from "@/components/app/AliasListInput";
+import type { DraftDefinition, DraftField } from "@/pages/context/draft";
 import { SchemaEditor } from "@/pages/context/SchemaEditor";
 
 afterEach(cleanup);
 
-function definitionWith(field: ContextDefinition["resources"][number]["fields"][number]) {
-  return { resources: [{ name: "workshops", fields: [field] }], relations: [], rules: [] };
-}
-
 function Harness({
-  initial,
+  field,
   onChange,
 }: {
-  initial: ContextDefinition;
-  onChange: (d: ContextDefinition) => void;
+  field: DraftField;
+  onChange: (d: DraftDefinition) => void;
 }) {
-  const [definition, setDefinition] = useState(initial);
+  const [definition, setDefinition] = useState<DraftDefinition>({
+    resources: [{ name: "workshops", fields: [field] }],
+    relations: [],
+    rules: [],
+  });
   return (
     <SchemaEditor
       definition={definition}
@@ -32,15 +31,15 @@ function Harness({
   );
 }
 
+function edit(field: DraftField) {
+  const onChange = vi.fn();
+  render(<Harness field={field} onChange={onChange} />);
+  return (): DraftField => onChange.mock.lastCall![0].resources[0].fields[0];
+}
+
 describe("known values and aliases", () => {
   test("a text field gets known values and aliases", () => {
-    const onChange = vi.fn();
-    render(
-      <Harness
-        initial={definitionWith({ name: "title", type: "text" }) as ContextDefinition}
-        onChange={onChange}
-      />,
-    );
+    const edited = edit({ name: "title", type: "text" });
     // The first "Add value" belongs to allowed values; the second to known values.
     fireEvent.click(screen.getAllByRole("button", { name: /Add value/ })[1]);
     fireEvent.change(screen.getByLabelText("Known value 1"), { target: { value: "AI 입문" } });
@@ -51,81 +50,72 @@ describe("known values and aliases", () => {
     fireEvent.change(screen.getByLabelText("Alias stored value 1"), {
       target: { value: "AI 입문" },
     });
-    const field = onChange.mock.lastCall![0].resources[0].fields[0];
-    expect(field.known_values).toEqual(["AI 입문"]);
-    expect(field.value_aliases).toEqual({ "AI 입문 워크숍": "AI 입문" });
+    expect(edited().known_values).toEqual(["AI 입문"]);
+    expect(edited().value_aliases).toEqual([["AI 입문 워크숍", "AI 입문"]]);
   });
 
   test("an enum field offers aliases but not known values", () => {
-    render(
-      <Harness
-        initial={
-          definitionWith({
-            name: "state",
-            type: "text",
-            allowed_values: ["PAID", "CANCELLED"],
-          }) as ContextDefinition
-        }
-        onChange={vi.fn()}
-      />,
-    );
+    edit({ name: "state", type: "text", allowed_values: ["PAID", "CANCELLED"] });
     expect(screen.queryByLabelText("Known value 1")).toBeNull();
     expect(screen.getAllByRole("button", { name: /Add value/ })).toHaveLength(1);
     expect(screen.getByRole("button", { name: /Add alias/ })).toBeTruthy();
   });
 
   test("only one blank alias row at a time; removing keeps the others", () => {
-    let aliases: Record<string, string> = { 취소: "CANCELLED", 대기: "PENDING" };
-    const onChange = vi.fn((next: Record<string, string>) => (aliases = next));
-    const { rerender } = render(<AliasListInput aliases={aliases} onChange={onChange} />);
+    const edited = edit({
+      name: "state",
+      type: "text",
+      value_aliases: [
+        ["취소", "CANCELLED"],
+        ["대기", "PENDING"],
+      ],
+    });
     fireEvent.click(screen.getByRole("button", { name: /Add alias/ }));
-    rerender(<AliasListInput aliases={aliases} onChange={onChange} />);
     expect(screen.getByRole("button", { name: /Add alias/ })).toHaveProperty("disabled", true);
     fireEvent.click(screen.getByLabelText("Remove alias 1"));
-    expect(onChange).toHaveBeenLastCalledWith({ 대기: "PENDING", "": "" });
+    expect(edited().value_aliases).toEqual([
+      ["대기", "PENDING"],
+      ["", ""],
+    ]);
   });
 
   test("typing a wording that matches a saved alias never overwrites it", () => {
-    let aliases: Record<string, string> = { AI: "AI 입문" };
-    const onChange = vi.fn((next: Record<string, string>) => (aliases = next));
-    const { rerender } = render(<AliasListInput aliases={aliases} onChange={onChange} />);
+    const edited = edit({ name: "title", type: "text", value_aliases: [["AI", "AI 입문"]] });
     fireEvent.click(screen.getByRole("button", { name: /Add alias/ }));
-    rerender(<AliasListInput aliases={aliases} onChange={onChange} />);
-    fireEvent.change(screen.getByLabelText("Alias wording 2"), { target: { value: "AI" } });
-    rerender(<AliasListInput aliases={aliases} onChange={onChange} />);
-    expect(aliases).toEqual({ AI: "AI 입문" });
-    expect(screen.getAllByRole("textbox")).toHaveLength(4);
-    fireEvent.change(screen.getByLabelText("Alias wording 2"), {
-      target: { value: "AI 워크숍" },
+    const second = screen.getByLabelText("Alias wording 2");
+    fireEvent.change(second, { target: { value: "AI" } });
+    expect(second.getAttribute("aria-invalid")).toBe("true");
+    fireEvent.change(second, { target: { value: "AI 워크숍" } });
+    expect(second.getAttribute("aria-invalid")).toBeNull();
+    expect(edited().value_aliases).toEqual([
+      ["AI", "AI 입문"],
+      ["AI 워크숍", ""],
+    ]);
+  });
+
+  test("rows without a wording do not repeat each other", () => {
+    edit({
+      name: "title",
+      type: "text",
+      value_aliases: [
+        ["", "AI 입문"],
+        ["", "AI 심화"],
+      ],
     });
-    expect(aliases).toEqual({ AI: "AI 입문", "AI 워크숍": "" });
+    // What they lack is a wording, which the server asks for.
+    expect(screen.getByLabelText("Alias wording 2").getAttribute("aria-invalid")).toBeNull();
   });
 
-  test("integer-like wordings keep their row order while editing", () => {
-    let aliases: Record<string, string> = { 하나: "one" };
-    const onChange = vi.fn((next: Record<string, string>) => (aliases = next));
-    const { rerender } = render(<AliasListInput aliases={aliases} onChange={onChange} />);
-    fireEvent.click(screen.getByRole("button", { name: /Add alias/ }));
-    rerender(<AliasListInput aliases={aliases} onChange={onChange} />);
-    fireEvent.change(screen.getByLabelText("Alias wording 2"), { target: { value: "2" } });
-    rerender(<AliasListInput aliases={aliases} onChange={onChange} />);
-    expect(screen.getByLabelText("Alias wording 1")).toHaveProperty("value", "하나");
-    expect(screen.getByLabelText("Alias wording 2")).toHaveProperty("value", "2");
-  });
+  test.each(["integer", "numeric(8,2)", "boolean", "date", "timestamp with time zone"])(
+    "a field of type %s hides known values and aliases",
+    (type) => {
+      edit({ name: "capacity", type });
+      expect(screen.queryByRole("button", { name: /Add alias/ })).toBeNull();
+    },
+  );
 
-  test("an outside change resets the rows", () => {
-    const { rerender } = render(<AliasListInput aliases={{ a: "A" }} onChange={vi.fn()} />);
-    rerender(<AliasListInput aliases={{ b: "B" }} onChange={vi.fn()} />);
-    expect(screen.getByLabelText("Alias wording 1")).toHaveProperty("value", "b");
-  });
-
-  test("number fields hide known values and aliases", () => {
-    render(
-      <Harness
-        initial={definitionWith({ name: "capacity", type: "integer" }) as ContextDefinition}
-        onChange={vi.fn()}
-      />,
-    );
-    expect(screen.queryByRole("button", { name: /Add alias/ })).toBeNull();
+  test("a type the browser does not know may hold text", () => {
+    edit({ name: "mood", type: "mood" });
+    expect(screen.getByRole("button", { name: /Add alias/ })).toBeTruthy();
   });
 });

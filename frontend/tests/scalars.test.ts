@@ -1,19 +1,15 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
 
-import type { ContextDefinition, FixedCondition, ScalarValue } from "@/api/types";
-import {
-  contextValueErrors,
-  fieldInputType,
-  parseScalarExact,
-  parseScalarInput,
-  setFieldType,
-} from "@/lib/scalars";
+import type { FixedCondition, ScalarValue } from "@/api/types";
+import { fieldInputType, parseScalarExact, parseScalarInput } from "@/lib/scalars";
+import { type DraftDefinition, draftErrors, setFieldType } from "@/pages/context/draft";
 
 function definitionWith(
   type: string,
   allowed: ScalarValue[] | undefined,
   constant: FixedCondition,
-): ContextDefinition {
+): DraftDefinition {
   return {
     resources: [{ name: "orders", fields: [{ name: "status", type, allowed_values: allowed }] }],
     relations: [],
@@ -21,13 +17,25 @@ function definitionWith(
   };
 }
 
+/** The server's tests read this list too: `scalar_type` must give every spelling this kind. */
+const spellings: Record<string, string[]> = JSON.parse(
+  readFileSync(new URL("../../backend/tests/data/field_types.json", import.meta.url), "utf8"),
+);
+
+test.each(Object.entries(spellings).flatMap(([kind, names]) => names.map((name) => [name, kind])))(
+  "a field of type '%s' holds %s values, as on the server",
+  (name, kind) => {
+    expect(fieldInputType(name) ?? "unknown").toBe(kind);
+  },
+);
+
 // An allowed value is parsed one at a time (ValueListInput has one input per value).
 const allowed = (text: string, fieldType: string) =>
-  parseScalarInput(text, fieldInputType(fieldType)).value;
+  parseScalarInput(text, fieldInputType(fieldType)!).value;
 
 describe("allowed values", () => {
-  test("text and custom enum labels preserve leading zeros and boolean-looking strings", () => {
-    for (const type of ["text", "varchar(20)", "order_status"]) {
+  test("text preserves leading zeros and boolean-looking strings", () => {
+    for (const type of ["text", "varchar(20)", "uuid"]) {
       for (const text of ["001", "true", "", "Seoul, KR", " padded "]) {
         expect(allowed(text, type)).toBe(text);
       }
@@ -119,12 +127,23 @@ describe("type coercion", () => {
       allowed_values: [1, 2, "x"],
     });
     expect(after.rules[0].condition?.value).toBe(2);
-    expect(contextValueErrors(after)).toHaveLength(1); // only "x" is left for the user
+    expect(draftErrors(after)).toHaveLength(1); // only "x" is left for the user
 
     const back = setFieldType(after, 0, 0, "text");
     expect(back.resources[0].fields[0].allowed_values).toEqual(["1", "2", "x"]);
     expect(back.rules[0].condition?.value).toBe("2");
-    expect(contextValueErrors(back)).toEqual([]);
+    expect(draftErrors(back)).toEqual([]);
+  });
+
+  test("a type the browser does not know, or a half-typed one, changes no value", () => {
+    const before = definitionWith("integer", [1, 2], { field: "orders.status", value: 2 });
+    const unknown = setFieldType(before, 0, 0, "money");
+    expect(unknown.resources[0].fields[0].allowed_values).toEqual([1, 2]);
+    expect(unknown.rules).toBe(before.rules);
+    expect(draftErrors(unknown)).toEqual([]);
+    const text = setFieldType(setFieldType(unknown, 0, 0, "tex"), 0, 0, "text");
+    expect(text.resources[0].fields[0].allowed_values).toEqual(["1", "2"]);
+    expect(text.rules[0].condition?.value).toBe("2");
   });
 
   test("a type change within the same input type leaves values and rules untouched", () => {
@@ -147,17 +166,24 @@ test("Context save rejects unsafe values loaded from JSON as well as editor text
     field: "orders.status",
     value: "9007199254740993",
   });
-  expect(contextValueErrors(definition)).toHaveLength(2);
+  expect(draftErrors(definition)).toHaveLength(2);
 });
 
-describe("context value errors", () => {
+describe("draft errors", () => {
   test("an inexact number left as text explains why", () => {
     const definition = definitionWith("integer", ["1.0000000000000001"], {
       field: "orders.status",
       value: 1,
     });
-    expect(contextValueErrors(definition)).toEqual([
+    expect(draftErrors(definition)).toEqual([
       "orders.status: This number cannot be represented exactly; use fewer digits.",
     ]);
+  });
+
+  test("a value must have the kind of its field, not only look like it", () => {
+    const constant = { field: "orders.other", value: "" };
+    expect(draftErrors(definitionWith("integer", ["1"], constant))).toHaveLength(1);
+    expect(draftErrors(definitionWith("date", [20260101], constant))).toHaveLength(1);
+    expect(draftErrors(definitionWith("date", ["2026-01-01"], constant))).toEqual([]);
   });
 });
