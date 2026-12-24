@@ -116,6 +116,7 @@ Rules:
 - `allowed_values` lists all possible values **only for enum-like fields** (such as status, region or grade), using their exact stored spelling. Leave it empty for numeric, date, ID and free-text fields. When present, generated SQL and Tool inputs must use an exact member (§7 `value_not_allowed`). Duplicate values or values incompatible with the field type return 422 `invalid_allowed_values`. DDL import rules are in §5.1.
 - `known_values` (text fields, up to 200) lists values the field is known to hold, spelled as stored, when the full set is open-ended but often named in questions (workshop titles, cities). Other values may exist, so nothing is restricted. In generated SQL and metric operations (and literals in saved Tool SQL), a value compared with the field by (in)equality that is not listed adds a `value_not_known` **warning** with close known values; saved Tool invocations do not add it. A field with `allowed_values` must not also list `known_values`; blank or repeated values (ignoring Unicode width, case and whitespace runs) return 422 `invalid_known_values`.
 - `value_aliases` (text fields, up to 200) maps user wording to a stored value, for example `{"AI 입문 워크숍": "AI 입문", "취소": "CANCELLED"}`. When the field has `allowed_values` or `known_values`, each target must be one of them. An alias must not equal a stored value, and a target must not be blank or another alias; these and blank or repeated aliases return 422 `invalid_value_aliases`. Known values and aliases on a field whose type Sidewit recognizes as non-text (numbers, booleans, dates) return `invalid_value_hints`; unrecognized types are not checked. Both appear in generation prompts on the field's line; how aliases are applied is in §7.3.
+- A field's `type` is a PostgreSQL type name in any of its spellings (`int4`, `INTEGER`, `pg_catalog.int4`). Integer, numeric, floating-point, boolean, date and timestamp types, `text`, `varchar`, `char` and `uuid` have a known kind of value, which `allowed_values`, value hints, Rule conditions and metrics must match. Fields of other types (arrays, `json`, `time`, `interval`, user-defined and extension types) can be described and queried, but not used in a Rule condition or as a metric's input, filter or date. An enum-like field whose `allowed_values` are all strings counts as text.
 - User-defined type (enum) names are compared with schema names and quoted case preserved. `public.mood` and `mood` denote the same type under the default public schema; names from different schemas are not merged. Arbitrary `SET search_path` state is not reproduced.
 - Names use the form stored by the database. DDL import follows dialect rules (PostgreSQL folds unquoted identifiers to lowercase and preserves quoted identifiers). Server-generated SQL (metric contracts) quotes only when needed for case, reserved words or special characters.
 - Context references (relations, conditions and metrics) compare names case-insensitively. Resource names must be unique within a Context, and field names within a Resource. SQL identifier resolution follows §7.
@@ -123,7 +124,7 @@ Rules:
 - Both ends of every entry in `relations` must refer to existing fields; otherwise saving returns 422. A relation has only `from` (referencing) and `to` (referenced). Cardinality is not modeled.
 - `allow_generated_sql` (default: `true`) controls whether the model may write SQL when no registered metric matches (§3.1.1). It is required for updates (PUT).
 - Changing any of `name`, `dialect`, `timezone`, `allow_generated_sql` or `definition` increments `version` by one.
-- Limits: 128 KiB of UTF-8 JSON for the definition, 100 resources and 1,000 fields in total.
+- Limits: 128 KiB of UTF-8 JSON for the definition, 100 resources and 1,000 fields in total. Saving more returns 422 `invalid_request`. Generate refuses a stored Context above them with 422 `context_too_large`, which `sidewit validate` reports too.
 
 ### 3.1.1 Optional SQL metric contracts
 
@@ -274,13 +275,13 @@ Common behavior:
   correlation, without adding fields to response bodies. Incoming IDs are not trusted/reused.
 - When `SIDEWIT_API_KEY` is configured, every public `/api/v1` request except `/health` requires `Authorization: Bearer <key>`. Missing or incorrect keys return 401 `unauthorized`. Without this setting, public API authentication is disabled, independently of web login. One key grants management, generation and invocation access; do not give it directly to end users.
 - `GET /health` requires no authentication. It returns 200 when the data directory is readable and writable, or 503 otherwise.
-- Invalid request shapes (Pydantic validation failures) return 422 `invalid_request`; unknown routes return 404 `not_found`.
+- Invalid request shapes (Pydantic validation failures) return 422 `invalid_request`; unknown routes return 404 `not_found`, and other refusals of the HTTP framework, such as a wrong method (405), `http_error`.
 - Unexpected failures before response headers are sent return generic JSON 500 `internal_error`;
   messages and tracebacks are omitted. If a response started but is incomplete, it is interrupted
   rather than followed by a second response. Failures after a completed response are logged
   without rewriting the sent status. HTTP logs preserve the sent status, original exception
   type and response completion flag, including on cancellation.
-- SQL/DDL complexity limits: 32 levels of parentheses/brackets outside strings and comments, 20,000 tokens, AST depth 64 and 10,000 AST nodes. Exceeding them produces `sql_parse_error` for SQL validation or 422 `ddl_parse_error` for DDL. Recursion limits during further analysis produce `sql_analysis_error`, as does any SQL the checks fail to analyze: SQL validation fails closed instead of ending the request with an internal error.
+- SQL complexity limits: 32 levels of parentheses/brackets outside strings and comments, 20,000 tokens, AST depth 64 and 10,000 AST nodes. Exceeding them produces `sql_parse_error`. Limits reached during further analysis (§7.2) produce `sql_analysis_error`, as does any SQL the checks fail to analyze: SQL validation fails closed instead of ending the request with an internal error. The statements of a DDL script are read one by one, so these limits apply to each of its CHECK conditions (a longer one is skipped with a warning), not to the script. How much its tables may copy from each other is limited, with 422 `ddl_parse_error`.
 - Hosts: every route answers only Host headers in `SIDEWIT_ALLOWED_HOSTS` (default loopback names with any port, plus `api:8000` in Compose; `name:*` allows any numeric port, `*` every Host), otherwise 421 `host_not_allowed`; a request with several Host headers is refused. This keeps a DNS-rebinding page from calling a loopback-bound API same-origin. `/api/v1/health` is exempt; `/mcp` has its own allowlist (§5.5).
 - Limits: HTTP body 1 MiB (413 `request_too_large` if exceeded), questions 8,000 characters, DDL 256,000 characters, SQL 64,000 characters, Context names 200 characters, Tool descriptions 4,000 characters, Generate `metric_id` 64 characters and `date_field` 512 characters (bundle files use the same name and description limits); Context limits are in §3.1. Exceeding model input limits returns 422.
 - Error format:
@@ -288,6 +289,10 @@ Common behavior:
 ```json
 { "error": "tool_invalid", "message": "Tool is incompatible with the current context.", "details": { } }
 ```
+
+`error` and the `code` of each validation error or warning are names for programs, and this
+document has every one of them (a test compares it with the source). `message` is for people and
+may change.
 
 **Web administrator sessions**
 
@@ -332,8 +337,12 @@ the container with the new environment. See [deployment and recovery](DEPLOYMENT
 | DELETE | `/contexts/{id}` | Delete; returns 409 `context_has_tools` when Tools reference it |
 | POST | `/contexts/{id}/import-ddl` | Preview DDL parsing `{ddl, mode: "merge" \| "replace"}` without saving |
 
+`POST` and `PUT`:
+- The name of another Context returns 409 `context_name_conflict`.
+- A definition that breaks the rules of §3.1 returns 422 `invalid_context_definition`. `details.errors` lists what is wrong: `duplicate_resource`, `duplicate_field`, `duplicate_rule_id`, `unknown_relation_endpoint` (a relation to a field that does not exist), `invalid_allowed_values`, `invalid_known_values`, `invalid_value_aliases`, `invalid_value_hints`, `invalid_rule_condition`, `invalid_metric_contract` or `no_generation_path`.
+
 `PUT`:
-- An `expected_version` different from the current version returns 409 `version_conflict` (optimistic locking). A name conflict with another Context also returns 409.
+- An `expected_version` different from the current version returns 409 `version_conflict` (optimistic locking).
 - Success includes the results of revalidating associated Tools (§5.2).
 
 ```json
@@ -349,20 +358,28 @@ the container with the new environment. See [deployment and recovery](DEPLOYMENT
 
 `import-ddl`:
 - If the optional request `expected_version` differs from the current Context version, return 409 `version_conflict`. The response `context_version` identifies the preview's base version; use it as the subsequent PUT's `expected_version`. Do not combine edits from different versions. The UI prevents applying an old preview when the Context version, DDL or mode changes, or while a request is pending or has failed.
-- Parse `CREATE TABLE` using the specified dialect to populate resources, fields, primary keys and nullability, plus relations for foreign keys. `ALTER TABLE` contributes `FOREIGN KEY` and `PRIMARY KEY` constraints (pg_dump writes both as `ALTER TABLE ONLY ... ADD CONSTRAINT`), also for tables created by an earlier import (pg_dump `--section=post-data`), where the listed columns become the table's key. Its other changes are ignored with an `unsupported_alter` warning; forms SQLGlot reads as plain commands (`OWNER TO`, `ATTACH PARTITION`, `ENABLE ROW LEVEL SECURITY`, `PRIMARY KEY USING INDEX`) are ignored as statements. Unsupported statements (`CREATE EXTENSION`, indexes, etc.) are ignored with warnings. `SET search_path` is not evaluated (a warning says so): names without a schema are read as schema `public`, so qualify them, as pg_dump does, when they live elsewhere. pg_dump psql meta-commands such as `\restrict` are also ignored.
-- Populate `allowed_values` from `CREATE TYPE ... AS ENUM` and value-list CHECKs: `col IN (...)`, `col = a OR col = b`, pg_dump's `col = ANY (ARRAY[...])`, and `(col)::text = ANY (...)` for varchar columns.
+- The script is split into statements as psql does (`ddl/script.py`), so a pg_dump file can be imported as it is. psql meta-commands such as `\restrict` and the rows after `COPY ... FROM stdin` are skipped, and a statement that is not read (a function body, a trigger) does not affect the others.
+- `CREATE TABLE` populates resources, fields, primary keys and nullability, plus relations for foreign keys. It is read by PostgreSQL's grammar (`ddl/statements.py`): clauses that mean nothing to a Context (`COLLATE`, `GENERATED`, storage parameters, `PARTITION BY`, `NOT VALID`) are passed over, a clause Sidewit does not know is ignored with an `ignored_clause` warning, a table or column defined twice keeps the first definition (`duplicate_table`, `duplicate_column`), and a broken definition (an open parenthesis, a reserved word as a name) returns 422 `ddl_parse_error` with its line.
+  - Types are stored in one spelling: `INTEGER` as `int`, `CHARACTER VARYING(20)` as `varchar(20)`, `CHAR` as `char(1)`. `serial` columns are `NOT NULL` integers.
+  - `LIKE other` and `INHERITS (parent)` take over the columns of a table created earlier in the script, with what PostgreSQL copies: `NOT NULL`, a parent's CHECKs without `NO INHERIT`, and for `LIKE` its CHECKs with `INCLUDING CONSTRAINTS` and its primary key with `INCLUDING INDEXES` (or `ALL`). For any other table a `missing_source_table` warning says that its columns are not imported.
+  - Partitions are left out, whether created with `PARTITION OF` or attached later: queries read their rows through the partitioned table.
+- A foreign key of several columns is skipped (`unsupported_composite_foreign_key`), because a relation joins one field to one other.
+- `ALTER TABLE` contributes `FOREIGN KEY` and `PRIMARY KEY` constraints (pg_dump writes both as `ALTER TABLE ONLY ... ADD CONSTRAINT`), also for tables created by an earlier import (pg_dump `--section=post-data`), where the listed columns become the table's key. Other changes are ignored: with an `unsupported_alter` warning if the table's columns, keys or CHECKs no longer match the import, otherwise (`OWNER TO`, `ENABLE ROW LEVEL SECURITY`) as an ignored statement.
+- Other PostgreSQL commands (`CREATE INDEX`, `CREATE EXTENSION`, `GRANT`, `CREATE TABLE ... AS`) are ignored with an `ignored_statement` warning. Text that starts with no PostgreSQL command returns 422. `SET search_path` is not evaluated (a warning says so): names without a schema are read as schema `public`, so qualify them, as pg_dump does, when they live elsewhere.
+- Populate `allowed_values` from `CREATE TYPE ... AS ENUM`, with the script's `ALTER TYPE ... ADD VALUE` and `RENAME VALUE`, and from CHECKs that list a column's values: `col = 'a'`, `col IN (...)`, pg_dump's `col = ANY (ARRAY[...])`, and `(col)::text = ANY (...)` for varchar columns. Conditions joined by AND each count; of those joined by OR, only a column that every one of them limits (`OR col IS NULL` changes nothing, as NULL always passes a CHECK).
   - Evaluate literal casts as PostgreSQL does (§7.3, shared with the validator): `'1'::integer` becomes 1, `'ABC'::varchar(1)` becomes `'A'`, and `1.235::numeric(4,2)` becomes 1.24. Casts that PostgreSQL rejects (`'1.5'::integer`, overflow) and unsupported casts are skipped with warnings.
   - On the column side, only casts to unbounded text (`::text`) are treated as value lists for the original column. `col::varchar(1) IN (...)` does not constrain the original column's values and is not imported.
-  - Multiple ENUM/CHECK constraints on one column all apply, so use their intersection. Empty intersections or lists containing non-literals are skipped with warnings.
+  - Multiple ENUM/CHECK constraints on one column all apply, so use their intersection. An empty intersection is skipped with a `conflicting_check` warning; lists containing non-literals and CHECKs that are `NOT ENFORCED` with `unsupported_check`.
   - Import pg_dump enum CHECKs (`m = ANY(ARRAY['ok'::public.mood, ...])`) only when their enum labels can be verified from declarations in the same DDL.
-  - CHECKs that do not define value lists, such as ranges (`n > 0`), are out of scope.
-  - Skip lists that fail Context validation (`invalid_allowed_values`) with warnings so that the preview remains a saveable Context.
+  - CHECKs that do not list values, such as ranges (`n > 0`), are out of scope and not reported. A condition Sidewit cannot read adds an `unsupported_check` warning.
+  - Lists that fail Context validation (`invalid_allowed_values`) are skipped with an `allowed_values_rejected` warning, so that the preview remains a saveable Context.
   - Numeric CHECK values that cannot be represented exactly (§6.2 `exact_number`) return 422 `ddl_parse_error`.
 - DDL identifiers that violate Context naming rules return 422 `ddl_parse_error` without changing the saved Context.
-- In `merge` mode, preserve existing `description` values of resources and fields with matching names. Primary keys come from the DDL when it declares any for that table (fields absent from the DDL then lose a hand-set key); otherwise existing `primary_key` flags are kept. Use DDL `allowed_values` when ENUM/CHECK declarations provide them; otherwise keep existing values. Known values and aliases are kept unless they no longer fit: imported `allowed_values` replace `known_values`, a non-text type removes both, and aliases whose target is no longer stored are removed, each with a `value_hints_dropped` warning. Add new items and retain items absent from the DDL with warnings.
+- In `merge` mode, preserve existing `description` values of resources and fields with matching names. Primary keys come from the DDL when it declares any for that table (fields absent from the DDL then lose a hand-set key); otherwise existing `primary_key` flags are kept. Use DDL `allowed_values` when ENUM/CHECK declarations provide them; otherwise keep existing values. Known values and aliases are kept unless they no longer fit: imported `allowed_values` replace `known_values`, a non-text type removes both, and aliases whose target is no longer stored, or that are stored values themselves now, are removed, each with a `value_hints_dropped` warning. Add new items and retain items absent from the DDL with warnings (`resource_preserved`, `field_preserved`).
 - An optional `base_definition` merges against the unsaved draft and requires `expected_version`. If omitted, merge against the saved Context. Context size limits apply to both the input and merged result.
-- Optional `pending_foreign_keys` contains unresolved single-column foreign keys from earlier imports: `{table, column, ref_table, ref_column}`. `ref_column: null` resolves to the target table's single primary key. Retry resolution on the next import and return entries still unresolved. They are not automatically saved in the Context.
-- If tables from different schemas collide after schema removal within one DDL, return 422. Schema names compare as PostgreSQL resolves them (`Public.orders` is `public.orders`; `"Public".orders` is not), and a table created without a schema is in `public`, so `CREATE TABLE s1.orders` and `CREATE TABLE orders` collide while `public.orders` and `orders` are one table. Existing Contexts do not retain original schema names, so collisions across separate imports cannot be detected automatically. Review name transformations in the preview.
+- Optional `pending_foreign_keys` contains unresolved single-column foreign keys from earlier imports: `{table, column, ref_table, ref_column}`. Tables are named as in the DDL, with the schema if it had one (`auth.users`). `ref_column: null` resolves to the target table's single primary key. Retry resolution on the next import and return entries still unresolved, each with a `pending_foreign_key` warning. They are not automatically saved in the Context.
+- Tables are stored without their schema, with a `schema_qualifier_removed` warning.
+- If tables from different schemas collide after schema removal within one DDL, return 422. Schema names compare as PostgreSQL resolves them (`Public.orders` is `public.orders`; `"Public".orders` is not), and a table created without a schema is in `public`, so `CREATE TABLE s1.orders` and `CREATE TABLE orders` collide while `public.orders` and `orders` are one table. A key that names a table of another schema than the one the DDL creates is skipped with a `schema_mismatch` warning, not attached to its namesake. If the script names tables of one name in several schemas and creates none of them, its keys are not attached either: foreign keys stay unresolved, primary keys are skipped with an `ambiguous_table` warning. Existing Contexts do not retain original schema names, so collisions across separate imports cannot be detected automatically. Review name transformations in the preview.
 - Rules and metrics are kept as they are. A Rule `condition` the imported schema breaks (its field removed or retyped, or its value no longer among the field's `allowed_values`) produces a `rule_condition_invalid` warning with ref `rules.<id>.condition`, and an invalid metric a `metric_invalid` warning; saving fails until they are fixed.
 - The response is `{ "context_version": 1, "definition": {...}, "warning_details": [{"code": "ignored_statement", "message": "...", "ref": null}], "pending_foreign_keys": [] }`. After review, the client saves it with `PUT`. Use `warning_details[].code` to classify warnings.
 
@@ -408,21 +425,22 @@ Workers run concurrently under the shared request deadline. Unexpected worker ex
 cancel and join all remaining workers before the request exits. Tool and Context versions are
 rechecked after generation; any change returns 409 (`context_changed`, or `tool_changed` with
 the step ID). Saved Tool steps are invoked once, before generation: unchanged versions produce
-the same operations, so they are not invoked again. Each generated step exposes its task, source and optional
-Tool suggestion. See [operation plans](TOOL_PLANS.md) for lifecycle and draft behavior.
+the same operations, so they are not invoked again. Each generated step exposes its task,
+source and optional Tool suggestion. See [operation plans](TOOL_PLANS.md) for lifecycle and draft behavior.
 
 When multiple generated tasks are ambiguous, return only the first unresolved task's
 question batch in plan order. Do not merge or deduplicate questions across tasks. Follow-up
 answers replan the whole request; successful steps are not cached between rounds.
 
-All selected operations must validate before any are returned. Duplicate calls, invalid
-arguments and inconsistent routes return 422; incompatible Tools or concurrent Tool/Context
-changes return 409. These failures never fall back to generation. Missing inputs return
+All selected operations must validate before any are returned. Duplicate calls and answers
+that do not fit their route return 422 `invalid_tool_plan`, invalid arguments 422
+`invalid_tool_arguments`; incompatible Tools or concurrent Tool/Context changes return 409.
+These failures never fall back to generation. Missing inputs return
 ambiguous; dependent execution or excessive call counts return unanswerable. Selection of
 Tools, completeness and dependencies are model judgments, not static guarantees. Sidewit
 never executes SQL. A multi-step plan requires a step ID when creating a Tool draft (409
-plan_not_draftable otherwise). Use generation_id plus step_id to draft one generated step; saved Tool
-steps return step_already_saved. Tool create accepts source_step_id alongside
+`plan_not_draftable` otherwise). Use generation_id plus step_id to draft one generated step; saved
+Tool steps return 409 `step_already_saved`. Tool create accepts source_step_id alongside
 source_generation_id and preserves the selected step's metric contract.
 
 The catalog sent to the planner is limited to 100,000 JSON characters. When every enabled Tool
@@ -584,7 +602,8 @@ unknown/deleted UUID returns 404. No name-based resource routes or aliases are s
 - Requires an in-memory Generation with `status=ok`. Missing records return 404 `generation_not_found`; other statuses return 409 `generation_not_ok`.
 - Select a generated/metric step with `step_id`, including `step_1` for a single result.
   When there is exactly one step, omission selects it automatically. Multiple steps require an ID.
-  The resolved ID is returned as `source_step_id`; saved Tool steps cannot be drafted again.
+  The resolved ID is returned as `source_step_id`; an ID the Generation does not have returns
+  422 `invalid_source_step`, and saved Tool steps cannot be drafted again.
 - Drafts are unvalidated starting material. Saving validates them against the Context at that time.
 - Map `operation.parameter_types` one-to-one to `input_schema`. Populate name and description from `tool_suggestion`. For string inputs compared with fields that have allowed values, use those values as the input `enum`.
 - Include `example_arguments` (the Generation's parameters) in the response.
@@ -607,7 +626,7 @@ unknown/deleted UUID returns 404. No name-based resource routes or aliases are s
 - Retain both IDs from the draft; `source_step_id` cannot be supplied alone.
   If it is omitted for a one-step Generation, the selected ID is still persisted.
 - Must reference an in-memory `ok` Generation of the same Context; otherwise return 422 `invalid_source_generation`.
-- A metric Generation passes on its `metric_binding`. Omitting it or sending null cannot remove it, and a different binding cannot replace it. PUT does not change bindings.
+- A metric Generation passes on its `metric_binding`. Omitting it or sending null cannot remove it, and a different binding cannot replace it (422 `invalid_metric_binding`, which `/validate` also returns for a binding without `input_schema`). PUT does not change bindings.
 
 Tool activation is persisted. PUT edits and contract refresh preserve it; Context updates
 still revalidate disabled Tools. Automatic selection includes only enabled Tools, and
@@ -688,9 +707,11 @@ Metric-bound Tools:
 - Tool results add `_meta["sidewit/request_id"]` and their HTTP parent request ID for log
   correlation; text and structured content payloads remain unchanged. HTTP responses expose
   the parent ID in `X-Request-ID`. IDs are server-generated, not adopted from client headers.
-- Host and Origin checks remain enabled. Defaults allow loopback Hosts and no supplied Origins;
-  deployment-specific allowlists use JSON environment arrays. Requests are limited to 1 MiB.
-  The parent ASGI lifespan owns the MCP session manager and closes it before shared storage.
+- `/mcp` has Host and Origin allowlists of its own (`SIDEWIT_MCP_ALLOWED_HOSTS`,
+  `SIDEWIT_MCP_ALLOWED_ORIGINS`), read by the same rules as `SIDEWIT_ALLOWED_HOSTS` (§5) and
+  checked before the key: 421 `host_not_allowed`, 403 `origin_not_allowed`. Defaults allow
+  loopback Hosts and no supplied Origin. Requests are limited to 1 MiB.
+- The parent ASGI lifespan owns the MCP session manager and closes it before shared storage.
 - See [MCP integration](MCP.md) for configuration, continuation and client compatibility.
 
 ---
@@ -730,10 +751,10 @@ For provider compatibility, use lists instead of objects with dynamic keys. `val
 }
 ```
 
-- `periods` (`generation/periods.py`): each entry names two declared parameters of the same type, `date` or `date-time`, used by no other entry. The server replaces their values with the half-open bounds of `kind` (`domain/period.py`, shared with metrics); a bad entry requests repair with `period_invalid`. The Validator then requires each bound to appear only as `field >= :start` and `field < :end` (flipped operands and parentheses allowed, no casts, no BETWEEN end) as a conjunct of a WHERE, HAVING, JOIN ON or aggregate `FILTER (WHERE ...)` condition (joined by AND after NOTs are pushed inward: no OR, NOT BETWEEN, CASE or function around it; use FILTER rather than `CASE WHEN`, whose ELSE could keep every row), with the start and the end bounding the same expression in the same condition, otherwise `period_bound_misused`. Hybrid answers keep the routes apart: a metric answer with `periods`, or a SQL answer with `period`/`date_field`, requests repair with `period_invalid` instead of dropping the period; so does a metric answer with `date_field` but no `period`, unless it only repeats the caller's `date_field` option. Saved Tool calls accept the same `periods` only for the exact pairs the Tool catalog lists as its `period_inputs` (required scalar date inputs used only as `x >= :start AND x < :end` on the same expression in the same condition, as above; optional and array inputs are never period bounds); any other pair, including one that mixes the bounds of two listed pairs, returns 422 `invalid_tool_arguments` (`period_invalid`), and the planner sends relative periods for other Tools to generated tasks.
+- `periods` (`generation/periods.py`): each entry names two declared parameters of the same type, `date` or `date-time`, used by no other entry. The server replaces their values with the half-open bounds of `kind` (`domain/period.py`, shared with metrics); a bad entry requests repair with `period_invalid`. The Validator then requires each bound to appear only as `field >= :start` and `field < :end` (flipped operands and parentheses allowed, no casts, no BETWEEN end) as a conjunct of a WHERE, HAVING, JOIN ON or aggregate `FILTER (WHERE ...)` condition (joined by AND after NOTs are pushed inward: no OR, NOT BETWEEN, row comparison, CASE or function around it; use FILTER rather than `CASE WHEN`, whose ELSE could keep every row), with the start and the end bounding the same expression in the same condition, otherwise `period_bound_misused`. Hybrid answers keep the routes apart: a metric answer with `periods`, or a SQL answer with `period`/`date_field`, requests repair with `period_invalid` instead of dropping the period; so does a metric answer with `date_field` but no `period`, unless it only repeats the caller's `date_field` option. Saved Tool calls accept the same `periods` only for the exact pairs the Tool catalog lists as its `period_inputs` (required scalar date inputs used only as `x >= :start AND x < :end` on the same expression in the same condition, as above; optional and array inputs are never period bounds); any other pair, including one that mixes the bounds of two listed pairs, returns 422 `invalid_tool_arguments` (`period_invalid`), and the planner sends relative periods for other Tools to generated tasks.
 - Convert integer/number values **only when exactly representable** (`domain/params.exact_number`, shared by metrics and DDL CHECK values). Integral values in the bigint range become ints (`"9007199254740993"`, `"3.0"`); others become floats only when representable under the exact-number rules (`"0.1"`, `"1e30"`). Values requiring rounding, becoming infinite or using excessive exponents remain strings and trigger repair through `parameter_type_mismatch`. The server never silently rounds numbers.
 - Duplicate parameter names trigger repair with `duplicate_parameter` rather than choosing one value (a Generate conversion-stage code).
-- `request_value_literal` is also Generate-only. `generate_policy(original question + answer values)` (`validation/request_literals.py`) requests repair when a literal used as a value (an operand of any comparison form in §7.1, traced through ARRAY, ANY, VALUES, casts and subqueries, or a LIMIT/OFFSET) appears verbatim in the original question or an answer. Offered clarification questions are excluded. Numbers immediately followed by date/duration units (`1월`, `30일`, `7 days`) are period expressions, not matches. Literals matching registered constants on the same field are exempt. For Rules without conditions, values mentioned in Context descriptions or Rule prose are conservatively protected as potential constants. This does not validate semantics or Rule application and does not apply to manually authored Tools/`DEFAULT_POLICY`.
+- `request_value_literal` is also Generate-only. `generate_policy(original question + answer values)` (`validation/request_literals.py`) requests repair when a literal used as a value (an operand of any comparison form in §7.1, traced through ARRAY, ANY, VALUES, casts and subqueries, or a LIMIT/OFFSET) appears verbatim in the original question or an answer. Offered clarification questions are excluded. Numbers followed by a unit of time (`1월`, `30일간의`, `7 days`, `7-day`) are period expressions, not matches; the 5 of `5 주문` (five orders) is a value. Literals matching registered constants on the same field are exempt. For Rules without conditions, values mentioned in Context descriptions or Rule prose are conservatively protected as potential constants. This does not validate semantics or Rule application and does not apply to manually authored Tools/`DEFAULT_POLICY`.
 - This DTO is internal to `generation/`, not a domain model or public API contract.
 
 ### 6.2.1 Internal output for registered metrics
@@ -751,7 +772,7 @@ For provider compatibility, use lists instead of objects with dynamic keys. `val
 }
 ```
 
-This DTO contains a selected metric, inputs, period and date-field reference, but no statement, aggregate function, JOIN or fixed condition. All provider fields are required; nullable values use explicit null. The hybrid DTO also includes `date_field`, which is null for the SQL route. After validating metric/input names, date-field membership, types and periods, the server compiler produces canonical `:name` SQL and checks it with `CONTRACT_POLICY`. Failure follows the one-repair and 422/no-SQL contract. Semantic errors in metric, date-field or extracted-value selection are not validated.
+This DTO contains a selected metric, inputs, period and date-field reference, but no statement, aggregate function, JOIN or fixed condition. All provider fields are required; nullable values use explicit null. The hybrid DTO also includes `date_field`, which is null for the SQL route. After validating metric/input names, date-field membership, types and periods, the server compiler produces canonical `:name` SQL and checks it with `CONTRACT_POLICY`. An answer that does not fit the metric's contract (`metric_plan_invalid`, `period_invalid`) follows the one-repair and 422/no-SQL contract. Semantic errors in metric, date-field or extracted-value selection are not validated.
 
 ### 6.3 Required prompt content
 
@@ -765,7 +786,7 @@ This DTO contains a selected metric, inputs, period and date-field reference, bu
   - Generate a single SELECT statement.
   - Apply §4 rules 2 and 3: parameterize only variable values, name supported relative periods in `periods` for the server to fill (write other periods as absolute values), prohibit `NOW()` in new SQL and prohibit placeholders in literals.
   - Apply Business Rules.
-- Current generation prompts are `sidewit/prompts/generate_v11.md`, `sidewit/prompts/hybrid_v6.md` and `sidewit/prompts/metric_plan_v3.md`; each Generation records `prompt_version`. Tables/columns needing quotes for case or reserved words receive exact SQL spellings from the compiler's identifier renderer. Repairs for `unknown_resource`/`unknown_field` also include those spellings and quoting rules; SQL is not rewritten automatically and validation is not relaxed. `allowed_values` instructions require exact spelling without translation, transliteration or invention. Values in prompts and repair messages (allowed and known values, aliases, Rule and metric constants) are written as PostgreSQL literals (`'O''Reilly'`, `true`, `42`), never as Python reprs. Multiple undescribed date/timestamp fields are listed per resource as dates with no documented period basis, a fact rather than an instruction (when to ask is the system prompt's rule), excluding bookkeeping timestamps such as `updated_at` and `deleted_at`. These are model instructions, not enforced validation.
+- Current generation prompts are `sidewit/prompts/generate_v11.md`, `sidewit/prompts/hybrid_v6.md` and `sidewit/prompts/metric_plan_v3.md`; each Generation records `prompt_version`. Tables/columns needing quotes for case or reserved words receive exact SQL spellings from the compiler's identifier renderer. Repairs for `unknown_resource`/`unknown_field` also include those spellings and quoting rules; SQL is not rewritten automatically and validation is not relaxed. `allowed_values` instructions require exact spelling without translation, transliteration or invention. Values in prompts and repair messages (allowed and known values, aliases, Rule and metric constants) are written as PostgreSQL literals (`'O''Reilly'`, `true`, `42`), never as Python reprs. Multiple undescribed date/timestamp fields are listed per resource as dates with no documented period basis, a fact rather than an instruction (when to ask is the system prompt's rule), excluding bookkeeping timestamps such as `updated_at`, `deletedAt` and `LAST_MODIFIED_DATE`. These are model instructions, not enforced validation.
 
 ---
 
@@ -790,15 +811,17 @@ def validate_sql_operation(
 
 ### 7.1 Guarantees and limits
 
-The Validator checks SQL parsing, a single SELECT-family statement, a closed function allowlist, tables belonging to the Context, name resolution (§7.4), parameter contracts, relative time (per policy), and allowed-value/registered-constant policies within supported expressions.
+The Validator checks syntax, a single SELECT-family statement, closed lists of functions (with their number of arguments) and operators, tables belonging to the Context, name resolution (§7.4), parameter contracts, relative time (per policy), and allowed-value/registered-constant policies within supported expressions.
 
-It does not check function/operator existence or argument types, type compatibility, actual database executability, privileges, cost, function side effects, Business Rule compliance or whether the result answers the question. Such problems surface when the application executes or EXPLAINs SQL against its own database. The UI says "✓ SQL structurally validated", never "Context validated" or "safe".
+It does not check whether a function or operator takes arguments of these types, type compatibility, actual database executability, privileges, cost, function side effects, Business Rule compliance or whether the result answers the question. Such problems surface when the application executes or EXPLAINs SQL against its own database. The UI says "✓ SQL structurally validated", never "Context validated" or "safe".
+
+**PostgreSQL decides what the text says.** Sidewit reads a statement with the lexical rules, keywords, SELECT grammar, operator precedence and type names of PostgreSQL 14 to 18 (`sidewit/postgres/`). SQLGlot, which reads the SQL of many databases, then builds the tree from a plain form of what was read (`sidewit/sql.py`), so its own opinion of a keyword, an operator or a missing clause does not count. Development tests compare the verdicts with a real PostgreSQL (`test_postgres_grammar.py`, `test_postgres_parity.py`).
+
+Some valid SQL is rejected, with a message that names the place: `TABLE x` (write `SELECT * FROM x`), string constants with a prefix (§7.2), whole-row references (§7.4) and forms SQLGlot has no tree for, such as `ORDER BY x USING <`, `JOIN ... USING (x) AS u`, `COLLATION FOR (x)`, or `unnest(...)` or a LATERAL item first in a parenthesized JOIN. A subquery in the ORDER BY/LIMIT/OFFSET/FETCH of a set operation is rejected with `sql_analysis_error` (and `value_unverifiable` when required value policies exist), because SQLGlot does not analyze it as a scope of its own and its names could not be checked; wrap the set operation in a derived table: `SELECT * FROM (... UNION ...) u LIMIT (SELECT ...)`.
 
 **Checks stay within their supported scope.** When required policies (allowed values or registered constants) cannot be analyzed outside supported expressions, reject with `value_unverifiable` rather than passing them.
 
 **One definition of a comparison.** Allowed values, registered constants, relative time and request literals all use the comparison forms in `validation/comparisons.py`: `=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, `LIKE`/`ILIKE`, `[NOT] IN` (lists, subqueries, VALUES), `[NOT] BETWEEN [SYMMETRIC]`, simple `CASE x WHEN v`, `NULLIF(x, v)` and row comparisons. A comparison under an odd number of NOTs (through parentheses, AND and OR, by De Morgan) uses the negated operator: `NOT (state = :s)` is `state <> :s`. Rows are compared element by element as PostgreSQL does: `(a, b) < (c, d)` compares `a` with `c` by `<` and by `=`, and `b` with `d` by `<`. Either operand may be the field. A row compared with something other than a row constructor, subquery or VALUES list yields no isolable value and fails closed.
-
-Subqueries SQLGlot does not analyze as their own scope (inside a set operation's ORDER BY/LIMIT/OFFSET/FETCH, an aliased join's ON, or a LATERAL VALUES list) cannot be name-checked, so they are rejected with `sql_analysis_error` (and `value_unverifiable` when required value policies exist), even though PostgreSQL accepts them. Equivalent scoped forms are accepted: wrap the set operation in a derived table (`SELECT * FROM (... UNION ...) u LIMIT (SELECT ...)`), move the join condition to WHERE or use `LATERAL (SELECT ...)`.
 
 ### 7.2 Policies and checks
 
@@ -812,13 +835,16 @@ mutation and administration helpers are rejected with function_not_allowed, as a
 catalog-lookup types (`'x'::regclass`, `regrole`, `regproc` and the other `reg*` types).
 Supported table functions (unnest, generate_series, JSON element/entry functions) remain
 available; other table functions are rejected by the same allowlist.
+A supported function called with a number of arguments that none of its forms takes is a
+`sql_parse_error`. Operators have a closed list as well. PostgreSQL reads operator characters
+without a space between them as one operator, so `a|-1` is an unknown operator `|-`.
 Context definition.sql_extensions defaults to []; ["postgis"] enables the explicitly
 listed spatial functions. This declares validation support, not database installation.
 DDL imports preserve it in both modes. See [SQL function policy](SQL_FUNCTIONS.md).
 
-Dollar-quoted strings are analyzed as ordinary string values. Escape (E'...') and Unicode
-(U&'...') strings are rejected with unsupported_string_literal, including in manually
-saved Tools. Use parameters or ordinary quoted strings instead.
+Dollar-quoted strings are analyzed as ordinary string values. Constants with a prefix that
+needs decoding (E'...', U&'...', B'...', X'...') are rejected with unsupported_string_literal,
+including in manually saved Tools. Use parameters or ordinary quoted strings instead.
 
 
 `ValidationPolicy` selects the policy for each path.
@@ -838,25 +864,27 @@ echoing the malformed input. `/validate` returns its normal HTTP 200 validation 
 
 | Check | Code | Severity |
 |---|---|---|
-| sqlglot parsing failure, SQL exceeding 64,000 characters or complexity limits, or syntax sqlglot misreads as names (an unquoted reserved keyword as the first part of a table, column or FROM-alias name, e.g. PostgreSQL's `TABLE t`; names after a dot may be keywords). Also syntax SQLGlot accepts but PostgreSQL rejects: JOIN without ON/USING, ON/USING on a CROSS or NATURAL JOIN, a comma inside a join, parentheses in FROM around anything but a JOIN or a query, and adjacent string constants not separated by a newline | `sql_parse_error` | error |
+| Text PostgreSQL's grammar rejects (a missing operand, an unquoted reserved word as a name, JOIN without ON/USING, `a = b = c`, adjacent string constants on one line, an EXTRACT field it does not have), a function called with a number of arguments it does not take, a valid form Sidewit does not support (§7.1), or SQL exceeding 64,000 characters or complexity limits. The message names the line | `sql_parse_error` | error |
+| String constant with a prefix that needs decoding, such as `E'...'` | `unsupported_string_literal` | error |
 | More than one statement | `multiple_statements` | error |
-| Statements other than SELECT / WITH…SELECT / UNION, `SELECT INTO`, `FOR UPDATE` | `statement_not_allowed` | error |
+| Statements other than SELECT / VALUES / WITH…SELECT / UNION, data changes inside WITH, `SELECT INTO`, `FOR UPDATE` | `statement_not_allowed` | error |
+| Function or operator outside the policy, or cast to a catalog-lookup type | `function_not_allowed` | error |
 | Resource absent from Context (excluding visible CTEs), schema-qualified table or column reference, system table such as `pg_roles`, or invisible alias | `unknown_resource` | error |
 | Field absent from Context | `unknown_field` | error |
-| Unqualified field present in multiple sources, or reference to a duplicated output column name within one source | `ambiguous_field` | error |
-| Duplicate aliases within a FROM, a WITH name repeated in one WITH, set-operation arms with different column counts, unequal VALUES row lengths, `SELECT *` without FROM, an ORDER BY/GROUP BY/DISTINCT ON position outside the select list, a subquery SQLGlot builds no scope for (§7.1), a value subquery with the wrong number of columns (one for a scalar subquery, ARRAY(...) and IN / = ANY, or the width of the row it is compared with), an unaliased `ROWS FROM (...)`, SQL the checks fail to analyze, or exhausted lineage-analysis budget | `sql_analysis_error` | error |
+| Unqualified field present in multiple sources, reference to a duplicated output column name within one source, or an ORDER BY/GROUP BY/DISTINCT ON name of several different output columns | `ambiguous_field` | error |
+| Duplicate aliases within a FROM, a WITH name repeated in one WITH, set-operation arms with different column counts, unequal VALUES row lengths, more column aliases than columns, `SELECT *` without FROM, an ORDER BY/GROUP BY/DISTINCT ON position outside the select list, GROUP BY of an aggregate or window function, an expression in the ORDER BY of a set operation, a subquery that cannot be checked there (§7.1), a value subquery with the wrong number of columns (one for a scalar subquery, ARRAY(...) and IN / = ANY, or the width of the row it is compared with), SQL the checks fail to analyze, or exhausted lineage-analysis budget | `sql_analysis_error` | error |
 | JOIN condition uses a key pair not declared in Context relations | `undeclared_relation` | warning |
 | `?`, `$1`, `%(x)s` placeholders | `unsupported_placeholder_style` | error |
-| `:name` pattern inside a string literal, including `N'...'` | `placeholder_in_literal` | error |
+| `:name` inside a string constant where it was meant as a placeholder: a parameter has that name, the string holds nothing else, or it is read as a date, time or interval (`INTERVAL ':days days'`). In any other string, such as `'{"active":true}'`, it is text | `placeholder_in_literal` | error |
 | Placeholder present in the statement but undeclared | `undeclared_parameter` | error |
 | Declared parameter absent from the statement | `unused_parameter` | error |
-| Optional Tool input without a default used outside a null guard: `(:x IS NULL OR <condition using :x>)` written as its own AND condition of WHERE, HAVING, JOIN ON or `FILTER (WHERE ...)`, with `:x` optionally cast in the IS NULL test (§7.5) | `optional_input_unguarded` | error |
+| Optional Tool input without a default used outside a null guard: `(:x IS NULL OR <condition using :x>)`, with one or more conditions that all use `:x`, written as its own AND condition of WHERE, HAVING, JOIN ON or `FILTER (WHERE ...)`, with `:x` optionally cast in the IS NULL test (§7.5) | `optional_input_unguarded` | error |
 | Null guard tests an uncast parameter (`:x IS NULL`); drivers that send each occurrence separately cannot infer its type | `untyped_null_guard` | warning |
 | Array Tool input used other than as `field = ANY(:xs)`, `= SOME(:xs)` or `field <> ALL(:xs)` (optionally cast to an array type) or in a null guard's IS NULL test. `IN (:xs)` is rejected with a hint to use `= ANY(:xs)` | `array_input_misused` | error |
 | Value does not match its declared type (when values are supplied) | `parameter_type_mismatch` | error |
 | Parameter declarations or values contain malformed Unicode, including JSON keys and nested values | `parameter_type_mismatch` | error |
 | Expression depends on the database's current time (only when `allow_relative_time=false`) | `relative_time_function` | error |
-| A date input uses a computation or cast whose independence from the database clock cannot be established (only when `allow_relative_time=false`) | `relative_time_unverifiable` | error |
+| Text read as a date is put together so that it could be a special date word, or a special date word stands where Sidewit does not know the type (only when `allow_relative_time=false`) | `relative_time_unverifiable` | error |
 | A server-filled period bound is used other than as `field >= :start` / `field < :end` (only for `periods`, §6.2) | `period_bound_misused` | error |
 | Parameter binds the **same field, operator and value** as a registered constant (`allow_constant_parameters=false`, with supplied values). `:x <= fee` is treated as `fee >= :x` | `constant_as_parameter` | error |
 | Literal or supplied parameter compared with an `allowed_values` field using `=`, `!=`, `IS [NOT] DISTINCT FROM`, `[NOT] IN` or `= ANY/SOME/ALL(ARRAY[...])` is absent from the list. Text matches exactly; numbers compare by value. Range comparisons and LIKE are excluded | `value_not_allowed` | error |
@@ -864,16 +892,15 @@ echoing the malformed input. `/validate` returns its normal HTTP 200 validation 
 | A value the model wrote was replaced through a field's `value_aliases` (§7.3) | `value_alias_applied` | warning |
 | A value compared with a constrained field (one with allowed values, or a registered constant's field and operator under Generate) cannot be evaluated within the supported scope, e.g. `upper(:s)`, or is PostgreSQL array text such as `= ANY('{A,B}')` | `value_unverifiable` | error |
 
-PostgreSQL expressions covered by `relative_time_function`: `NOW()`, `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME`, `LOCALTIMESTAMP`, `clock_timestamp()`, `statement_timestamp()`, `transaction_timestamp()`, `timeofday()`, `'now'`/`'today'`/`'tomorrow'`/`'yesterday'` cast to date/time types, and single-argument `age(x)`. Special date words anywhere in the text, as PostgreSQL reads them (for example 'yesterday 10:00', '00:00 yesterday', '10:00yesterday'; 'todayx' is not a special word), and literals compared directly to known temporal fields are also checked, including aliases and CTE lineage. So are untyped literals and parameters PostgreSQL resolves against a temporal operand: GREATEST/LEAST/COALESCE arguments, CASE results, ARRAY elements, UNION/INTERSECT/EXCEPT columns, OVERLAPS operands, `+`/`-` operands (intervals excluded) and the bounds of `generate_series(a, b, interval ...)`. MAX/MIN/LAG-style aggregates and windows, and date ± integer or interval, still count as temporal. String constants joined across a newline are read as the one constant PostgreSQL sees. Its sole purpose is `reference_time` reproducibility; general nondeterministic functions such as `random()` are excluded.
+`relative_time_function` covers `NOW()`, `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME`, `LOCALTIMESTAMP`, `clock_timestamp()`, `statement_timestamp()`, `transaction_timestamp()`, `timeofday()`, single-argument `age(x)`, and text with one of the special date words `now`, `today`, `tomorrow` and `yesterday` wherever PostgreSQL reads that text as a date, time or timestamp, or a range or array of them. Its sole purpose is `reference_time` reproducibility; general nondeterministic functions such as `random()` are excluded.
 
-Date-input checks follow supplied parameter values, nested casts, CTE/subquery/VALUES outputs,
-and the possible result branches of COALESCE and CASE. Date conversion, date_trunc and age
-inputs are checked as well as comparisons against known temporal fields. A string parameter
-containing `today` is not an absolute date, even when its declared parameter type is `string`.
-Computed text such as `('to' || 'day')::date` fails with `relative_time_unverifiable`; supply an
-absolute date/date-time parameter instead. Ordinary text comparisons remain supported.
-Temporal arrays use explicit ARRAY elements; encoded PostgreSQL array text is not decoded
-by the date-input check and is rejected with `relative_time_unverifiable`.
+PostgreSQL reads text as a date in two cases, and the check follows both (`validation/sql_kinds.py`, `validation/sql_time.py`):
+- A cast asks for it: `'today'::date`, `CAST(:x AS timestamptz)`, `date('today')`, also of an array or a user-defined type.
+- A string constant or string parameter has no type of its own and takes the type of what it is used with: the other operand of a comparison, IN list or `+`/`-`, the other results of CASE, COALESCE, GREATEST, LEAST and LAG, the other elements of an ARRAY, rows of VALUES and arms of a UNION, the other side of OVERLAPS, or a place that is a date by itself (`date_trunc`, `generate_series`, `AT TIME ZONE`). Whether that is a date is known through aliases, CTEs, subqueries and functions. Text that has a type stays text: `status = 'today'` is an ordinary comparison.
+
+Words are found as PostgreSQL's date input finds them, anywhere in the text (`'yesterday 10:00'`, `'10:00yesterday'`, `'{today}'`, not `'todayx'`), and in supplied parameter values, whatever type they are declared as.
+
+`relative_time_unverifiable` covers the cases where that cannot be decided: text that is cast to a date and put together by the query, if the letters of its constants could spell one of the words (`('to' || 'day')::date`, but not `('2026-' || month || '-01')::date`), and a special date word at a place whose type Sidewit does not know, such as a field of a user-defined type. For the first, supply an absolute date/date-time parameter instead; for the second, list the field's `allowed_values` if it holds no date.
 
 Lineage resolution reuses acyclic proofs and deduplicates repeated value origins without
 merging distinct literal nodes. In addition to SQL/token/AST size and depth limits, each
@@ -886,9 +913,9 @@ asynchronous request deadline to interrupt synchronous analysis.
 
 Allowed-value and constant checks apply anywhere in a SELECT: WHERE, HAVING, JOIN ON, `FILTER (WHERE ...)`, `CASE WHEN`, projections and ORDER BY.
 
-Value provenance (`validation/sql_values.py`) tracks outputs through CTEs, derived tables, VALUES, column aliases, single-column subqueries (`(SELECT :s)`, `ANY(SELECT ...)`, `IN (VALUES ...)`) and set operations. It distinguishes literals/parameters with cast chains, database values, and values with unknown provenance or transformations. Unknown values are never treated as database values to bypass checks.
+Value provenance (`validation/sql_values.py`) tracks outputs through CTEs, also recursive ones, derived tables, VALUES, column aliases, single-column subqueries (`(SELECT :s)`, `ANY(SELECT ...)`, `IN (VALUES ...)`), `unnest(...)` in FROM and set operations. It distinguishes literals/parameters with cast chains, database values, and values with unknown provenance or transformations. Unknown values are never treated as database values to bypass checks.
 
-The array operand of `= ANY/SOME(...)` and `<> ALL(...)`, and the operand of a cast to an array type, contributes its elements: those of an `ARRAY[...]`, `ARRAY(SELECT ...)` or bare `ARRAY(VALUES ...)` constructor, or an array parameter's values. An element cast to an array type, or text that reads as an array (`'{A,B}'`, which PostgreSQL decodes when another element is an array), counts as array text. A constant there is PostgreSQL array text (`ANY('{ACTIVE}')`, `'{A,B}'::text[]`), which PostgreSQL decodes at run time and Sidewit does not; its elements are unknown, so a constrained field compared with it fails with `value_unverifiable` (write `ARRAY['A', 'B']` or use an array parameter). `= ANY((SELECT ...))` is a subquery: its rows are the values.
+The array operand of `= ANY/SOME(...)` and `<> ALL(...)`, and the operand of a cast to an array type, contributes its elements: those of an `ARRAY[...]`, `ARRAY(SELECT ...)` or `ARRAY(VALUES ...)` constructor, or an array parameter's values. The same holds for `unnest(...)` and for one element (`(ARRAY['A', 'B'])[1]` counts as any of them), and through the columns of a CTE or derived table. In `ARRAY[...]`, text that reads as an array (`'{A,B}'`, which PostgreSQL decodes when another element is an array) counts as array text. A constant array is PostgreSQL array text (`ANY('{ACTIVE}')`, `'{A,B}'::text[]`), which PostgreSQL decodes at run time and Sidewit does not; its elements are unknown, so a constrained field compared with it fails with `value_unverifiable` (write `ARRAY['A', 'B']` or use an array parameter). `= ANY((SELECT ...))` is a subquery: its rows are the values.
 
 Column lineage: direct projections retain the original field's allowed-value and constant constraints through aliases, CTEs, derived tables, `*` and set operations whose arms all reference the same field. Aggregates, arithmetic, function results and set-operation columns with different origins do not inherit them. Parentheses, `COLLATE` and unbounded text casts (`::text`, `::varchar`) preserve **string-field** values and therefore field identity; boolean `flag::text` becomes a string and no longer inherits the original allowed values. Casting a column to the same enum preserves provenance. Quoted literals compared with boolean fields use PostgreSQL boolean input rules (`'true'`, `'t'`, `'yes'`, `'on'`, `'1'`, etc.).
 
@@ -905,20 +932,21 @@ char, real/double precision, other user-defined types, and numeric/boolean → s
 
 ### 7.4 Name resolution
 
-Implemented in `validation/sql_analysis.py`.
+Implemented in `validation/sql_analysis.py`, on names as the database stores them.
 - Identifiers follow PostgreSQL stored-name rules: fold unquoted names to lowercase and preserve quoted names. The same rules apply to tables, columns, aliases and CTEs (`"Orders"` differs from `orders`).
 - Check columns directly referenced by each SELECT against that SELECT's FROM/JOIN sources.
 - Visibility depends on **where** a name is used. FROM contains comma-separated groups, each a JOIN tree. JOIN binds more tightly than commas (`a, b JOIN c ON ...` means a and (b JOIN c)). Parenthesized JOINs form nested trees; an aliased parenthesized JOIN (`(a JOIN b) AS j`) is one item. Correlated subqueries see all outer FROM items. LATERAL items and FROM table-function arguments see **preceding** items, except that the right side of a RIGHT/FULL JOIN cannot see that JOIN's left side. JOIN ON sees only items up to that JOIN within the same group. Unqualified names use the JOIN state at their location. Non-LATERAL derived tables and CTEs cannot see sibling FROM items.
 - `JOIN ... USING (c)` and `NATURAL JOIN` merge shared columns. A USING column missing on either side produces `unknown_field`; multiple matches on the left produce `ambiguous_field`. The join compares the merged columns by equality, and a comparison with a bare merged column compares every side it merges; value policies (§7.3) see both.
-- Table column aliases (`orders AS o(x, s)`) rename leading columns. On a CTE reference (`FROM cte AS x(a)`) they rename that reference only, over the CTE's own column list.
+- Table column aliases (`orders AS o(x, s)`) rename leading columns. On a CTE reference (`FROM cte AS x(a)`) they rename that reference only, over the CTE's own column list. The names that a column list gives to a query (`WITH r(n) AS (...)`, `(...) AS q(a, b)`) are for its readers; its own ORDER BY does not see them.
+- The recursive part of a `WITH RECURSIVE` query reads the columns of the whole query, and a column carries a field's values only if both parts do.
 - Parentheses in FROM may wrap a JOIN at any depth (`((a JOIN b ON ...))`); around a single table, function or aliased subquery they are a syntax error, as in PostgreSQL.
 - A set-operation column keeps a field's domain only when every arm reads that field, including the arms of nested operations (`A UNION B UNION C`).
-- Output column names resolve only in GROUP BY, ORDER BY and DISTINCT ON of the same SELECT, and only when the item is the bare name (parentheses aside; ROLLUP, CUBE and GROUPING SETS elements included). `ORDER BY a + 1` or `ORDER BY a COLLATE "C"` must use an input column. A name matching two outputs is rejected as PostgreSQL does, and GROUP BY may not name an output containing an aggregate or window function (`sql_analysis_error`).
-- An unaliased output column gets PostgreSQL's name (`count(*)` → `count`, `CASE ... ELSE amount END` → `amount`, `x::text` → `x`, a scalar subquery → its first column) in ORDER BY, GROUP BY and derived-table references (`validation/output_names.py`). A function name is used only when it is certain from the parse: exactly one allowed function parses to that node and no operator or special syntax does. Otherwise the reference is rejected rather than guessed (`ceil`/`ceiling`, `now()`/`CURRENT_TIMESTAMP`, `extract`, a cast's type name). The ORDER BY of UNION/INTERSECT/EXCEPT takes only output column names or positions (`sql_analysis_error` otherwise).
+- GROUP BY, ORDER BY and DISTINCT ON of a SELECT take an output column by its bare name or its position (parentheses aside; ROLLUP, CUBE and GROUPING SETS elements included), GROUP BY by name only if no column of FROM has that name. Anything else, such as `ORDER BY a + 1` or `ORDER BY a COLLATE "C"`, is an expression over input columns. A name of two outputs is rejected unless both are the same expression, and GROUP BY may not take an output containing an aggregate or window function (`sql_analysis_error`). The ORDER BY of UNION/INTERSECT/EXCEPT takes only output column names or positions (`sql_analysis_error` otherwise).
+- An unaliased output column gets PostgreSQL's name in ORDER BY, GROUP BY and derived-table references (`validation/output_names.py`): `count(*)` → `count`, `CASE ... ELSE amount END` → `amount`, `x::text` → `x`, `trim(x)` → `btrim`, a scalar subquery → its first column.
 - A bare table alias used as a value (`SELECT o FROM orders o`, `(o).status`, `count(o)`) is a PostgreSQL whole-row reference: one composite value carrying every column. Value policies cannot follow it, so it is rejected with `unknown_field` and a message to select `o.*` or name the columns, although PostgreSQL accepts it. A column with the same name as its table is still a column.
 - An aliased parenthesized JOIN (`(a JOIN b ON ...) AS j`) is its own scope: its ON clauses and LATERAL items see the items inside it, while the query around it sees only `j`.
-- Sources with unknown column lists (table functions without explicit lists) skip field checks. An explicit list such as `unnest(...) AS t(x)` enables checking against that list.
-- The placeholder-in-literal check matches `:name` only when not preceded by a letter or `:`. It catches `INTERVAL ':days days'`, but not `'10:30'` or `'a::b'`.
+- A function in FROM without an alias is named after the function, and so is its column (`SELECT generate_series FROM generate_series(1, 3)`). `unnest(...)` without a column list skips field checks, because the array may hold rows; a list such as `unnest(...) AS t(x)` enables them.
+- The placeholder-in-literal check matches `:name` only when not preceded by a letter or `:`: not in `'10:30'` or `'a::b'`.
 - `undeclared_relation` checks only `JOIN ... ON a = b` between two Context tables.
 - Development tests in `backend/tests/test_postgres_parity.py` EXPLAIN SQL against real PostgreSQL to compare name/structure verdicts. They are not part of product runtime. Add supporting SQL cases there when changing name-resolution rules.
 
@@ -994,15 +1022,15 @@ cases:
 
 - `expect.status` is required; other expectations are optional. `source` (`plan` | `metric` | `generated_sql`) may also be specified.
 - `fields` / `forbidden_fields`: required / forbidden `resource.field` references.
-- `joins`: require an equality join between two fields in WHERE or JOIN ON, regardless of operand order.
+- `joins`: require an equality join between two fields in WHERE or JOIN ON, or between a field and the column of an `IN` subquery, regardless of operand order.
 - `aggregates`: required SELECT aggregates (`count / sum / avg / min / max`, `field` as `resource.field` or `*`, `distinct` defaults to false). Treat `COUNT(*)`, `COUNT(1)` and `COUNT(field)` on a non-null field without outer JOINs as row counts.
 - `group_by`: fields required in GROUP BY.
-- `constraints`: field, comparison operator and an optional target (exactly one of `value`, `parameter_value` or `parameter: true`).
+- `constraints`: field, comparison operator and an optional target (at most one of `value`, `parameter_value` or `parameter: true`). Section 9.2 says when a condition counts.
 - `parameters`: match required parameters by value, optional type and optional `name` (saved Tools, whose input names are fixed).
 - `forbidden_parameter_values` / `forbidden_literals`: detect regressions that parameterize Rule constants or hard-code user values as literals.
 - `forbidden_constructs`: `select_star`, `relative_time_function`.
 - `parameters` values may be `null` (an omitted optional Tool input) or arrays (`type: "string[]"`); arrays match by elements, ignoring order. `= ANY(:xs)` / `= SOME(:xs)` count as an `in` constraint and `<> ALL(:xs)` as `not in`.
-- Provenance: `origin` (`tool` | `generated_sql` | `metric`) requires the step's source. `tool` names the saved Tool the step must reuse, and `argument_sources` (`{input: provided | default | omitted}`, requires `tool`) checks how its inputs were filled. A saved Tool step's constraints see the Tool's SQL, where an optional input's condition sits inside a null guard, so check its values with `parameters` and `argument_sources`.
+- Provenance: `origin` (`tool` | `generated_sql` | `metric`) requires the step's source. `tool` names the saved Tool the step must reuse, and `argument_sources` (`{input: provided | default | omitted}`, requires `tool`) checks how its inputs were filled. Constraints read a null guard (`:x IS NULL OR ...`) with the value the input had: its condition counts when the input was given and not when it was omitted.
 - Optional `reference` is author-written SQL. The default AST scorer does not use it for scoring; execution-result evaluation runs it to obtain expected rows. Set `reference.ordered: true` when result order matters, and `reference.decimal_places: N` (0-12) to compare numbers rounded to N places (see §9.2). A multi-operation case uses `references` instead: one per `expect.steps` entry, in the same order.
 - Empty suites, duplicate case IDs, invalid timezones or Context integrity, and contradictory comparison targets fail before execution. So do unknown keys in any object (cases, expectations, steps, constraints, aggregates, parameters, references, Tools) and expectations naming a resource, `resource.field` (case-insensitive; aggregates may also use `*`) or saved Tool input (`argument_sources`, `parameters[].name` of a `tool` step) that the suite does not define: a misspelled forbidden field would otherwise always pass.
 
@@ -1027,7 +1055,12 @@ errors retain their step IDs. Malformed plans and invalid step IDs fail evaluati
 - Compare status first. For `ok`, check the public validation result and rerun static validation.
 - Extract resources, fields, joins, aggregates, group_by, constraints and forbidden constructs from the sqlglot AST; do not compare SQL strings. The scorer implements field tracking independently of the validator to avoid hiding the validator's tracking bugs.
 - Supported comparisons: `= / != / <> / IN / NOT IN / >= / <= / > / <`, accounting for NOT/AND/OR, operand reversal, direct-field cast/date wrappers and BETWEEN. Compare numbers with Decimal when either side is a number (two strings compare exactly), dates at midnight in the Context timezone, and date-times by instant.
-- Constraints are conditions that limit the rows read: WHERE, HAVING and inner-join `ON`. An outer join's `ON` clause always contributes join pairs; a LEFT JOIN's `ON` comparisons on the joined side count only when the SELECT list reads that side (e.g. `SUM(o.amount)` over `customers c LEFT JOIN orders o ON ... AND o.status = 'COMPLETED'`), and RIGHT/FULL join `ON` comparisons never count. Conditions inside a LEFT-joined subquery or CTE the SELECT list does not read are not constraints either. A constraint with a single `value` needs an `IN` list made only of literals, all equal to it; an exclusion (`!=`/`not in`) with a `value` fails when the same field has any other test (another excluded literal or parameter, `=`, `IN`). Known gap: an uncorrelated `EXISTS` subquery's conditions still count.
+- A constraint is met when every row the answer is made of had to meet it, however the SQL says so. It speaks of the rows read from its table; `joins` checks how they belong to the others:
+  - Conditions count in WHERE, HAVING and an inner join's `ON`, in a derived table or CTE, and in an `IN`/`= ANY` subquery or a correlated `EXISTS`. A condition on a column also holds for a column that a join makes equal to it, and for another read of the same row (an equal single-column primary key). `IN ('A')` is `= 'A'`, `x <> 'A' OR x IS NULL` is `x IS DISTINCT FROM 'A'`, and `active` is `active = TRUE`.
+  - Conditions do not count in one branch of an OR, in `NOT IN`, `NOT EXISTS`, an uncorrelated `EXISTS` or the second query of an EXCEPT, nor in a `FILTER` or `CASE`. An exclusion written as an anti-join is therefore not recognized.
+  - Every place that reads the table needs the condition: each part of a UNION, scalar subquery in the SELECT list, derived table and side of a self-join. Parts of a UNION that have a table in common, be it in the parts themselves or joined to or filtered by the UNION, answer the same question, so one that leaves the constrained table out does not meet it. A table that only decides which rows count (a semijoin, a compared subquery) needs the condition only if the answer does not read that table itself. In a recursive query the first part decides. Questions that compare a limited number with an unlimited one need execution scoring instead.
+  - An outer join's `ON` limits the side whose rows may be missing, and no row of the other side; FULL limits neither. That side counts only if the SELECT list reads it (`SUM(o.amount)` over `customers c LEFT JOIN orders o ON ... AND o.status = 'COMPLETED'`), or a later join or WHERE needs its row.
+  - An exclusion (`!=`/`not in` with a target) must be the only test of that field in any condition, apart from `IS NOT NULL` and tests the case expects as well: `status <> 'CANCELLED' AND status LIKE 'P%'` drops more than the question asked.
 - The default evaluator checks explicit AST expectations. It does not prove complete semantic equivalence, aggregate results/row counts or Rule application on every path. Optional execution evaluation compares actual result rows with an author-written reference over synthetic data, still without proving general semantic equivalence.
 - Case results include pass/fail, failed expectations with explanations, generation_id, reference_time, request latency, available token usage, validation errors and each step's provenance (`tool:<name>`, `generated_sql` or `metric`). Execution mode also records row counts and comparison status, never result rows. Request errors count as failures, and remaining cases continue, except an API without an LLM provider (`503 llm_not_configured`), which stops the run as a setup error.
 - Execution mode runs reference and generated SQL in read-only transactions, once with the suite Context's timezone and once with UTC as the session `TimeZone`. The application running the SQL chooses that setting, so the rows must match under both: a `date` bound on a timestamp column or `date_trunc` that is right only in a Seoul session fails with a TimeZone message (bind timestamps as `date-time` with an offset, §4). A reference whose rows differ between the two is a setup error. It binds null and array parameters. Only a `:name` placeholder token (PostgreSQL tokenizer, as in validation) for a declared parameter is bound; `:word` in string literals, dollar quotes and comments stays text.
@@ -1061,7 +1094,7 @@ have a `reference`, or one `references` entry per expected step. The production 
 
 ## 10. UI
 
-JSON numbers that the browser cannot preserve exactly are never silently rounded. API responses produce `numeric_precision_loss`. The Context list is the exception: it only feeds names, versions, counts and metric pickers, so it still loads, and opening that Context reports the error. Metrics JSON retains the original text and blocks saving. Integers must be within ±9007199254740991, and decimal values must survive a string round trip unchanged. Use an API client with exact numeric handling for values outside this range.
+JSON numbers that the browser cannot preserve exactly are never silently rounded. API responses produce `numeric_precision_loss`. The Context and Tool lists are the exception: they only feed names, versions, statuses, counts and metric pickers, so they still load, and opening that Context or Tool reports the error. Metrics JSON retains the original text and blocks saving. Integers must be within ±9007199254740991, and decimal values must survive a string round trip unchanged. Use an API client with exact numeric handling for values outside this range.
 
 The UI is a React SPA with three screens. Every function is available through the API; the UI is an administrative convenience.
 
@@ -1071,9 +1104,10 @@ The UI is a React SPA with three screens. Every function is available through th
 - Preview additions, changes (including known values and value aliases an import removes), deletions and relation changes. Add/merge is the default; full replacement is a separate Advanced action requiring preview confirmation.
 - Block application if DDL, draft, pending foreign keys or server version changed after preview. Reapplying identical DDL shows no changes.
 - Retain unresolved foreign keys for the editing session. Saving remains blocked until a later import resolves them or the user explicitly excludes them.
-- Preserve DDL input across tab/panel changes. Confirm navigation away from unsaved Context/DDL edits, and retain edits after save failures.
+- Preserve DDL input across tab/panel changes. Confirm navigation away from unsaved Context/DDL edits, and retain edits after save failures. Reloading the latest version discards edits and imports only once it has been read.
 - Edit Resources/Fields, including descriptions, `allowed_values` for enum-like fields only, and `known_values` / `value_aliases` for text fields. A repeated alias wording (compared as the server does: ignoring case, Unicode width and whitespace runs) is marked, counts as unsaved and blocks saving until the row is changed or removed.
 - Edit Relations, Business Rules (optional constant: field/operator/value) and Metrics JSON. A constant's field ref resolves case-insensitively, as on the server; a ref to no field is shown as stored.
+- Values are checked while typing for the field types the browser knows; those of any other type are left to the server.
 - **Allow model-written SQL**(`allow_generated_sql`)
 - Show versions when saving and a warning banner when revalidation finds invalid Tools.
 
@@ -1099,7 +1133,8 @@ The UI is a React SPA with three screens. Every function is available through th
 **Tools**
 - List name, Context, status badge and version, with a `metric` badge for bound Tools, plus [New Tool].
 - Editor: name, description, input editor (name/type/format/list/required/default/description/enum) and Monaco SQL editor. Repeated input names block saving; reordering optional inputs is not a change, since the server keeps no order for them. Debounce `/validate` calls while editing and show errors inline. Explain that `NOW()` is allowed and validation is not a Generate-compatibility check.
-- Enable [Save] only after validation against the current edits and Context version. After Context changes, do not reuse an old passing verdict while revalidation is pending or failed. If the Tool changes elsewhere, notify the user without discarding edits; version conflicts return 409.
+- Enable [Save] only after validation against the current edits and Context version. After Context changes, do not reuse an old passing verdict while revalidation is pending or failed. An unedited form follows the saved Tool. If the Tool changes elsewhere during an edit, notify the user without discarding edits; version conflicts return 409.
+- When a draft cannot be created from a generation, show the reason with **Try again** and a link to an empty Tool, not a form that a later answer would replace.
 - Metric-bound Tools have read-only SQL and input names/types; **Rebuild from contract** updates them.
 - Saved Tool names remain editable. Save validates the name and SQL and keeps the same
   `/tools/{tool_id}` editor address. Duplicate-name errors preserve edits and allow
@@ -1173,25 +1208,33 @@ environments. It is a directory with one subdirectory per Context:
                                            metric_binding (only for metric-bound Tools)
 ```
 
-IDs, versions, timestamps, statuses and validation results are environment-specific and are
-not stored. Names identify Contexts (unique per server) and Tools (unique per server); a Tool
-file must be named `<name>.yaml` (`.yml` files are rejected rather than ignored, so `--prune`
-cannot delete a Tool by accident). `dialect` is required. Descriptions are compared and
-validated stripped, as the API stores them. Context directory names are derived from the
-name for readability and carry no meaning. Unknown keys, invalid YAML, invalid values,
-symlinks and a Context name in two directories fail with the file's path. So do a repeated
-key in one mapping (YAML would silently keep the last one), aliases (`*name`, which can expand
-exponentially), merge keys (`<<`) and keys that are not strings (`no:` is YAML false; quote it). Unquoted dates
-stay strings. Multi-line SQL is written as a YAML literal block (SQL containing tabs or
-carriage returns is quoted instead, as is text with other YAML line breaks such as U+0085).
+IDs, versions, timestamps, statuses and validation results are environment-specific and are not
+stored. Names identify Contexts (unique per server) and Tools (unique per server); a Tool file
+must be named `<name>.yaml`. Any other YAML file (`.yml`, a Tool outside `tools/`, a Context at
+the root or one level too deep) and anything else inside `tools/` is an error rather than
+ignored, so a misplaced file is never left unchecked and `--prune` cannot delete its Tool by
+accident. Hidden files and directories (`.git`, `.github`) are not part of the bundle, and
+other files, such as a README, are left alone. `dialect` is required.
+
+Descriptions are compared and validated stripped, as the API stores them. Context directory
+names are derived from the name for readability and carry no meaning. Unknown keys, invalid
+YAML, invalid values, symlinks and a Context name in two directories fail with the file's path.
+So do a repeated key in one mapping (YAML would silently keep the last one), aliases (`*name`,
+which can expand exponentially), merge keys (`<<`) and keys that are not strings (`1:`; quote
+it).
+
+Unquoted values are read by the YAML 1.2 core schema, as they look: `NO`, `on`, `12:30` and
+`2026-01-01` are text, `010` is 10, and only `true` and `false` are booleans. Multi-line SQL is
+written as a YAML literal block (SQL containing tabs or carriage returns is quoted instead, as
+is text with other YAML line breaks such as U+0085).
 
 The `sidewit` command (in the API image and the Python package):
 
 - `sidewit validate <bundle> [--strict]` runs the checks the API applies on save — Context
   integrity, size and generation policy, then each Tool's `input_schema`, SQL validation,
   allowed-value conflicts and metric binding against its bundled Context — with no server,
-  database or LLM. Tool names must be unique across the bundle. Tools of a Context with errors
-  are not checked. A disabled Tool that fails these checks is a warning, not an error: that
+  database or LLM. Context and Tool names must be unique across the bundle
+  (`duplicate_context`, `duplicate_tool`). Tools of a Context with errors are not checked. A disabled Tool that fails these checks is a warning, not an error: that
   is how the server parks a Tool a Context change broke, so its export must validate (and
   `--strict` fails on it). Exit 0
   without errors (warnings allowed unless `--strict`), 1 with findings, 2 for unreadable bundles. Findings print as `severity: path: code: message`.

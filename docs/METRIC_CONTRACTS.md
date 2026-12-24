@@ -59,7 +59,9 @@ tab and select a metric/date field in Playground. The server checks contract int
   `resource` and `aggregate` are required.
 - `row_count` compiles to `COUNT(*)` and takes neither a field nor `distinct`.
   `non_null_count` uses `COUNT(field)`; `distinct: true` counts distinct non-null values.
-  `sum`/`avg` require numeric fields; `min`/`max` support numeric, text and date/time categories.
+  `sum`/`avg` require numeric fields; `min`/`max` support numeric, text (not `uuid`) and
+  date/timestamp fields. The field's PostgreSQL type decides, in any of its spellings
+  ([known types](SPEC.md#31-context)).
 - Joins are ordered INNER JOINs along declared Context relations, introducing one resource
   at each step. Review cardinality and fan-out: aggregation happens after the joins.
 - Fixed filters are AND-connected scalar comparisons. Inputs are required scalar comparisons.
