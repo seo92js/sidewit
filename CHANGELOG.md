@@ -395,6 +395,11 @@ below are relative to earlier release-candidate builds from source.
   instead of replacing the app. The health indicator reflects outages and storage state.
   Version-conflict hints name the right resource.
 
+- Require `truststore>=0.10.5` and update the lockfile. With earlier releases, connections to
+  OpenAI opened at the same time could fail (502 `llm_error`) or leave certificate verification off
+  on macOS and Windows (GHSA-pmqj-r2x2-vx88), and could crash the process on Linux. Rebuild API
+  images.
+
 - Require `pyasn1>=0.6.5` and update the lockfile to exclude vulnerable ASN.1 parsing
   releases used by Google Auth.
 
