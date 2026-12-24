@@ -43,8 +43,6 @@ def _figure(node: exp.Expression) -> tuple[str | None, int]:
             return "case", 1
         type_ = parsed_type(node.to)
         return (type_.name, 1) if type_ is not None else (None, 0)
-    if isinstance(node, exp.Boolean):  # 't'::bool to its grammar
-        return "bool", 1
     if isinstance(node, exp.Subquery) and isinstance(node.this, exp.Query):
         return output_name(node.this.selects[0]) if node.this.selects else None, 2
     if isinstance(node, exp.Trim):

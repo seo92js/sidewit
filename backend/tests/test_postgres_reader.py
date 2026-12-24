@@ -163,7 +163,8 @@ async def test_keywords_are_those_of_postgres(connection):
     rows = await connection.fetch(
         "SELECT upper(word), catcode::text, barelabel FROM pg_get_keywords()"
     )
-    known = {word for word, _, _ in rows}  # the lists also have the keywords of newer versions
+    # The lists have the keywords of newer versions too. JSON is an ordinary name up to 16.
+    known = {word for word, code, _ in rows if (word, code) != ("JSON", "U")}
     assert keywords.RESERVED & known == {word for word, code, _ in rows if code == "R"}
     assert keywords.FUNCTION_OR_TYPE & known == {word for word, code, _ in rows if code == "T"}
     assert keywords.COLUMN_NAME & known == {word for word, code, _ in rows if code == "C"}

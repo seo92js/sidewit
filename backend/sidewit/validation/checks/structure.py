@@ -310,12 +310,14 @@ _WHOLE_NUMBER = re.compile(r"-?[0-9]+")
 
 
 def _constant(item: exp.Expression) -> str | None:
-    """The text of a constant. PostgreSQL's parser makes one of `- 1`."""
+    """The text of a constant. PostgreSQL's parser makes one of `- 1`, and of TRUE since 15."""
     if isinstance(item, exp.Neg):
         number = item.this.unnest()
         return f"-{number.this}" if number.is_number else None
     if isinstance(item, exp.Null):
         return "NULL"
+    if isinstance(item, exp.Boolean):
+        return "TRUE" if item.this else "FALSE"
     if not isinstance(item, exp.Literal):
         return None
     return f"'{item.this}'" if item.is_string else item.this

@@ -325,6 +325,9 @@ VERDICTS = {
     "SELECT id, status FROM orders ORDER BY 99999999999": "sql_analysis_error",
     "SELECT id, status FROM orders ORDER BY 'id'": "sql_analysis_error",
     "SELECT id, status FROM orders ORDER BY NULL": "sql_analysis_error",
+    # since PostgreSQL 15; to 14, TRUE is 't'::bool
+    "SELECT id, status FROM orders ORDER BY TRUE": "sql_analysis_error",
+    "SELECT id FROM orders GROUP BY id, FALSE": "sql_analysis_error",
     "SELECT id FROM orders GROUP BY 'id'": "sql_analysis_error",
     "SELECT DISTINCT ON ('id') id FROM orders": "sql_analysis_error",
     "SELECT status, count(*) FROM orders GROUP BY ROLLUP (1)": None,
@@ -336,7 +339,7 @@ VERDICTS = {
     "SELECT * FROM orders o JOIN customers c USING (id) ORDER BY 8": "sql_analysis_error",
     # any other expression is not, nor is one in a window or an aggregate function
     "SELECT id, status FROM orders ORDER BY 5::int": None,
-    "SELECT id, status FROM orders ORDER BY TRUE": None,
+    "SELECT id, status FROM orders ORDER BY NOT TRUE": None,
     "SELECT row_number() OVER (ORDER BY 5) FROM orders": None,
     "SELECT string_agg(status, ',' ORDER BY 5) FROM orders": None,
     # a name in ORDER BY and DISTINCT ON is an output column first, then one of FROM

@@ -50,4 +50,6 @@ async def test_columns_have_the_names_postgresql_gives_them(connection):
         prepared = await connection.prepare(sql.replace(":x", "$1"))
         expected[text] = prepared.get_attributes()[0].name
         found[text] = output_name(parse_query(sql, "postgresql").tree.selects[0]) or "?column?"
+    if connection.get_server_version().major < 15:  # TRUE is 't'::bool there
+        expected |= {"true": "?column?", "(SELECT true)::int": "?column?"}
     assert found == expected
