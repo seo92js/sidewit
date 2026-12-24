@@ -128,7 +128,7 @@ OpenAI key first, and prefer `https://` beyond the local host. Smaller models an
 before relying on it. On Linux, `host.docker.internal` needs
 `extra_hosts: ["host.docker.internal:host-gateway"]` on the `api` service.
 
-See the [evaluation summary](evals/README.md#file-storage-acceptance-2026-10-12-kst) for real-provider integration results and known value-translation failures; list stored spellings as a field's `known_values` and map common wording with `value_aliases` to reduce them. Apply configuration changes with `docker compose up -d --wait`.
+See the [evaluation summary](evals/README.md#file-storage-acceptance-2026-10-12-kst) for real-provider integration results and known value-translation failures; a value the model wrote that is neither in the question nor in the Context is reported as a `value_not_in_request` warning. List stored spellings as a field's `known_values` and map common wording with `value_aliases` to reduce such failures. Apply configuration changes with `docker compose up -d --wait`.
 
 | Variable | Purpose | Default |
 |---|---|---|

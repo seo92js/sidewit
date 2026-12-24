@@ -16,10 +16,11 @@ import logging
 from dataclasses import replace
 from typing import Any
 
+from sqlglot import exp
 from sqlglot.optimizer.scope import Scope
 
 from sidewit.domain.context import ContextDefinition, registered_constants
-from sidewit.domain.dialect import Dialect, user_type_identity
+from sidewit.domain.dialect import Dialect, holds_text, user_type_identity
 from sidewit.domain.issue import Issue
 from sidewit.domain.metric import field_type
 from sidewit.domain.params import (
@@ -120,6 +121,7 @@ def analyze_sql_operation(
             validator.parameter_allowed,
             validator.parameter_fields,
             {name: len(nodes) for name, nodes in validator.parameter_nodes.items()},
+            validator.compared_text,
         )
     except (RecursionError, SqlComplexityError):
         # Includes type parsing and lineage analysis, not just the initial SQL parse.
@@ -222,6 +224,9 @@ class _Validator(StructureChecks, ValueChecks, ParameterChecks, RelativeTimeChec
             for f in r.fields
             if field_type(f) == "boolean"
         }
+        self.text_fields: set[FieldRef] = {
+            (r.name, f.name) for r in context.resources for f in r.fields if holds_text(f.type)
+        }
         # Fields of a user-defined (enum) type: a cast to that same type keeps the value.
         self.user_types: dict[FieldRef, tuple[str, str]] = {
             (r.name, f.name): identity
@@ -260,6 +265,7 @@ class _Validator(StructureChecks, ValueChecks, ParameterChecks, RelativeTimeChec
             a, b = context.canonical_ref(relation.from_), context.canonical_ref(relation.to)
             self.relations |= {(a, b), (b, a)}
         self.comparisons: list[tuple[Scope, Comparison]] = []
+        self.compared_text: list[tuple[exp.Expression, str]] = []
         self.errors: list[Issue] = []
         self.warnings: list[Issue] = []
         self.checks: list[str] = []
@@ -291,6 +297,7 @@ class _Validator(StructureChecks, ValueChecks, ParameterChecks, RelativeTimeChec
             self.comparisons = scope_comparisons(self.analysis)
             self.value_analysis = ValueAnalysis(self.analysis)
             comparisons = list(self._field_comparisons())
+            self.compared_text = list(self._compared_text())
         except SqlAnalysisError as e:
             self._error("sql_analysis_error", str(e))
         self._check_parameters(query)

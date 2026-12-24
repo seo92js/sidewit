@@ -42,12 +42,7 @@ def request_literal_issues(
 ) -> list[Issue]:
     """`data`: literals used as values, each with the ref it is compared against.
     `constant_literals`: ids of literals matched to a registered constant on their field."""
-    constants = [rule.text for rule in definition.rules]
-    for resource in definition.resources:
-        if resource.description:
-            constants.append(resource.description)
-        constants.extend(f.description for f in resource.fields if f.description)
-
+    documented = documented_texts(definition)
     issues: dict[str, Issue] = {}
     for node, ref in data:
         literal = node.this if isinstance(node, exp.Neg) else node
@@ -56,7 +51,7 @@ def request_literal_issues(
             continue
         if not _requested(value, question, numeric=literal.is_number):
             continue
-        if any(_mentioned(value, text) for text in constants):
+        if any(mentioned(value, text) for text in documented):
             continue
         issues.setdefault(
             ref,
@@ -79,15 +74,25 @@ def _requested(value: str, question: str, *, numeric: bool) -> bool:
     return False
 
 
-def _mentioned(value: str, text: str) -> bool:
+def documented_texts(definition: ContextDefinition) -> list[str]:
+    """The Context's prose about its data, which may spell stored values."""
+    texts = [rule.text for rule in definition.rules]
+    for resource in definition.resources:
+        texts += [d for d in (resource.description, *(f.description for f in resource.fields)) if d]
+    return texts
+
+
+def mentioned(value: str, text: str) -> bool:
+    """Whether `text` contains `value` as whole words, in any case."""
     return _pattern(value, ignore_case=True).search(text) is not None
 
 
 @functools.lru_cache(maxsize=1024)
 def _pattern(value: str, ignore_case: bool = False) -> re.Pattern[str]:
-    # ASCII boundaries: 30 does not match inside 300 or 30.5, US not inside USER. Korean or
+    # ASCII boundaries: 30 does not match inside 300, 1.30 or -30, US not inside USER. Korean or
     # Japanese suffixes ("서울지역") need no whitespace.
+    before = r"(?<![A-Za-z0-9_.+-])" if value[:1].isdigit() else r"(?<![A-Za-z0-9_])"
     return re.compile(
-        r"(?<![A-Za-z0-9_.+-])" + re.escape(value) + r"(?![A-Za-z0-9_]|\.[0-9])",
+        before + re.escape(value) + r"(?![A-Za-z0-9_]|\.[0-9])",
         re.IGNORECASE if ignore_case else 0,
     )

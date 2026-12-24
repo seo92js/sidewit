@@ -241,8 +241,10 @@ A clean run is not a guarantee. Ten runs each, on the previous prompts (`generat
 | `rentals_over_fee` | 8/10 | 9/10 | `COUNT(id)` instead of `COUNT(*)` |
 | `mixed_tool_and_generated` | 9/10 | 8/10 | the `VALUES` list above |
 
-The Validator cannot see the first two. `known_values` or `allowed_values` on the field tell the
-model the stored spelling.
+The first two are valid SQL, so nothing rejected them. Generate now reports such a value with a
+`value_not_in_request` warning. Replayed offline over the 81 operations of one saved run of every
+suite, it fired twice, on the only two that bound `교토`, and on no other. `known_values` or
+`allowed_values` on the field tell the model the stored spelling.
 
 One model on exposed cases. Not run with these prompts: Gemini.
 

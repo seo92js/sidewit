@@ -102,6 +102,10 @@ below are relative to earlier release-candidate builds from source.
   equality with aliased fields; values outside `known_values` in generated SQL and metric
   operations warn with close matches (`value_not_known`). Direct Tool invocation is unchanged.
   Edit both in the Context schema editor; DDL merges drop hints that no longer fit.
+- Generate warns (`value_not_in_request`) about text the model translated, reworded or guessed:
+  a value compared with a text field that is neither in the question or answers nor in the
+  Context, such as `'교토'` for a question about `京都`. It covers generated SQL, metric inputs
+  and saved Tool calls; the SQL stays valid and is not changed.
 
 ### Evaluation
 

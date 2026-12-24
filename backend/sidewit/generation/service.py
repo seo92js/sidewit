@@ -168,9 +168,7 @@ async def _answer_with_tools(run: _Run) -> _Answer | None:
         record.prompt_version += "+" + run.planner.prompt_version
         return None
     if selection.route == "plan":
-        operations = invoke_plan(
-            selection, candidates, run.store, context, run.request.reference_time
-        )
+        operations = invoke_plan(selection, candidates, run.store, context, run.request)
         return await _complete_plan(run, operations, selection.generated_tasks)
     _conclude(record, selection.route, selection.reason)
     _clarify(record, selection.clarifications)

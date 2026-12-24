@@ -4,6 +4,7 @@ concern."""
 
 from typing import Any
 
+from sqlglot import exp
 from sqlglot.optimizer.scope import Scope
 
 from sidewit.domain.context import ContextDefinition, RegisteredConstant
@@ -32,6 +33,7 @@ class ValidatorBase:
     fields: dict[str, list[str]]
     string_fields: set[FieldRef]
     boolean_fields: set[FieldRef]
+    text_fields: set[FieldRef]
     user_types: dict[FieldRef, tuple[str, str]]
     allowed: dict[FieldRef, list[Any]]
     enum_labels: dict[tuple[str, str], set[str]]
@@ -43,6 +45,7 @@ class ValidatorBase:
     parameter_nodes: dict[str, set[int]]
     relations: set[tuple[str | None, str | None]]
     comparisons: list[tuple[Scope, Comparison]]
+    compared_text: list[tuple[exp.Expression, str]]
     # Not set by __init__: `_Validator._check` sets them, and runs the checks that read them only
     # if the whole analysis succeeds. Reading an unset one raises AttributeError, which
     # analyze_sql_operation reports as sql_analysis_error (fail closed), never as a pass.

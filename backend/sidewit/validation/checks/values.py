@@ -69,6 +69,38 @@ class ValueChecks(ValidatorBase):
                     collect(values.values(scope, count), clause.key)
         return list(found.values())
 
+    def _compared_text(self) -> Iterator[tuple[exp.Expression, str]]:
+        """String constants and string placeholders compared with a text field, with the field.
+        Either side may be computed (`lower(city) = lower(:city)`, `title LIKE '%' || :word ||
+        '%'`): the text still has to match what the field holds. Two kinds of constants are not
+        included: one inside a computed value, often a format or a separator (`to_char(:day,
+        'YYYY')`), and one the field's side writes too, a label of the statement itself
+        (`coalesce(city, 'none') = 'none'`)."""
+        for scope, c in self.comparisons:
+            if c.right is None:
+                continue
+            sides = [(c.left, c.right, c.column)]
+            if c.column is None:
+                sides.append((c.right, c.left, None))
+            for stored, written, output in sides:
+                columns = _outside_queries(stored, exp.Column)
+                fields = {self.analysis.field(scope, column) for column in columns}
+                refs = sorted(".".join(field) for field in fields if field in self.text_fields)
+                if not refs:
+                    continue
+                origins = self.value_analysis.compared(scope, written, output)
+                inside = _outside_queries(written, exp.Placeholder)
+                nodes = {id(node): node for node in (*(o.expression for o in origins), *inside)}
+                labels = set(_outside_queries(stored, exp.Literal))
+                for node in nodes.values():
+                    if node is not None and self._is_text(node) and node not in labels:
+                        yield node, refs[0]
+
+    def _is_text(self, node: exp.Expression) -> bool:
+        if isinstance(node, exp.Placeholder):
+            return element_type(self.declared.get(node.name, "unknown")) == "string"
+        return isinstance(node, exp.Literal) and node.is_string
+
     def _compared_ref(self, other: exp.Expression) -> str:
         column = other.find(exp.Column)
         return render_sql(column if column is not None else other, self.dialect)
@@ -316,6 +348,13 @@ class ValueChecks(ValidatorBase):
             parsed = postgres_bool(value)
             return value if parsed is None else parsed
         return value
+
+
+def _outside_queries(node: exp.Expression, type_: type[exp.Expression]) -> Iterator[exp.Expression]:
+    """Nodes of a type in `node`, not in its subqueries: their comparisons are their own."""
+    for found in node.walk(prune=lambda n: isinstance(n, exp.Query)):
+        if isinstance(found, type_):
+            yield found
 
 
 def _literal_value(node: exp.Expression) -> Any:
