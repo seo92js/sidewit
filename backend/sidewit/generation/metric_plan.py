@@ -11,9 +11,10 @@ from sidewit.domain.metric import MetricDefinition, field_for
 from sidewit.domain.period import Period
 from sidewit.generation.clarification import CLARIFICATION_INSTRUCTIONS, LLMClarification
 from sidewit.generation.dto import LLMParameter, LLMPeriod, LLMPeriodBounds, LLMToolSuggestion
+from sidewit.generation.periods import PERIOD_KINDS, PERIOD_LIMITS
 from sidewit.generation.prompts import template
 
-METRIC_PROMPT_VERSION = "metric_plan_v3"
+METRIC_PROMPT_VERSION = "metric_plan_v4"
 
 
 class LLMHybridPlan(BaseModel):
@@ -67,6 +68,8 @@ def metric_prompt(
     }
     return template(METRIC_PROMPT_VERSION).substitute(
         context_json=json.dumps(context, ensure_ascii=False),
+        period_kinds=PERIOD_KINDS,
+        period_limits=PERIOD_LIMITS,
         clarification_instructions=CLARIFICATION_INSTRUCTIONS,
     )
 

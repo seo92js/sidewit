@@ -201,7 +201,23 @@ export interface GenerateRequest {
   metric_id?: string | null;
   date_field?: string | null;
   period?: {
-    kind: "rolling_days" | "previous_day" | "previous_week" | "previous_month";
+    kind:
+      | "rolling_days"
+      | "current_day"
+      | "previous_day"
+      | "day_to_date"
+      | "current_week"
+      | "previous_week"
+      | "week_to_date"
+      | "current_month"
+      | "previous_month"
+      | "month_to_date"
+      | "current_quarter"
+      | "previous_quarter"
+      | "quarter_to_date"
+      | "current_year"
+      | "previous_year"
+      | "year_to_date";
     days?: number | null;
   } | null;
   /** Answer only with a registered metric for this request. */

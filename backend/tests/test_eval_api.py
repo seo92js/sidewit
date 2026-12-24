@@ -66,20 +66,21 @@ async def test_entire_golden_suite_through_real_api_with_fixture_provider(
 ):
     provider = install_provider(*(output(c) for c in golden_suite.cases))
     report = await run_suite(eval_client, golden_suite)
-    assert (report.total, report.passed, report.failed) == (18, 18, 0)
+    count = len(golden_suite.cases)
+    assert (report.total, report.passed, report.failed) == (count, count, 0)
     assert (report.provider, report.model, report.prompt_version) == (
         "fake",
         "fake-model",
         PROMPT_VERSION,
     )
-    assert len(provider.calls) == 18
+    assert len(provider.calls) == count
     assert [r.id for r in report.cases] == [c.id for c in golden_suite.cases]
     assert all(
         r.generation_id and r.reference_time == golden_suite.reference_time for r in report.cases
     )
     assert {r.actual_status for r in report.cases} == {"ok", "ambiguous", "unanswerable"}
     data = json.loads(report.model_dump_json())
-    assert data["passed"] == 18
+    assert data["passed"] == count
     assert data["cases"][0]["reference_time"]
     record = (await eval_client.get(f"/generations/{report.cases[0].generation_id}")).json()
     assert record["reference_time"] == "2026-10-02T00:00:00Z"
