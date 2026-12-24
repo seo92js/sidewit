@@ -2,6 +2,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from sidewit.domain.operation import MAX_STATEMENT_CHARACTERS
+
 TOOL_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
 # The planner's catalog carries every description in full.
 MAX_TOOL_DESCRIPTION = 4000
@@ -14,4 +16,4 @@ class ToolOperation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["sql"] = "sql"
-    statement: str = Field(min_length=1, max_length=64000)
+    statement: str = Field(min_length=1, max_length=MAX_STATEMENT_CHARACTERS)

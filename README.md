@@ -141,7 +141,7 @@ See the [evaluation summary](evals/README.md#file-storage-acceptance-2026-10-12-
 | `SIDEWIT_API_KEY` | Sidewit Bearer authentication | Disabled when unset |
 | `SIDEWIT_ALLOWED_HOSTS` | Host headers the API and web UI answer (JSON array; `name:*` any port, `"*"` all); others get 421 | Loopback hosts, plus `api:8000` in Compose |
 | `SIDEWIT_MCP_ENABLED` / `SIDEWIT_MCP_KEY` | Enable MCP / its separate Bearer key | `false` / unset |
-| `SIDEWIT_MCP_ALLOWED_HOSTS` / `SIDEWIT_MCP_ALLOWED_ORIGINS` | MCP Host / Origin allowlists (JSON arrays) | Loopback hosts / no Origins |
+| `SIDEWIT_MCP_ALLOWED_HOSTS` / `SIDEWIT_MCP_ALLOWED_ORIGINS` | MCP Host / Origin allowlists (JSON arrays, written like `SIDEWIT_ALLOWED_HOSTS`) | Loopback hosts / no Origins |
 | `SIDEWIT_ADMIN_USERNAME` | Web administrator username | `admin` |
 | `SIDEWIT_ADMIN_PASSWORD` | Web administrator password | `admin` |
 | `SIDEWIT_ADMIN_COOKIE_SECURE` | Require HTTPS for the web session cookie | `false` for local HTTP |
@@ -317,7 +317,7 @@ Documentation and specifications are in English. Example values retain their ori
 
 ### SQL function policy
 
-SQL validation uses a [closed function allowlist](docs/SQL_FUNCTIONS.md), including
+SQL validation uses [closed lists of functions and operators](docs/SQL_FUNCTIONS.md), including
 for saved Tools. Unknown or schema-qualified functions are rejected. To use supported
 spatial functions, enable **Allow supported PostGIS functions** in the Context editor,
 or set definition.sql_extensions to ["postgis"]. Sidewit does not install PostGIS.

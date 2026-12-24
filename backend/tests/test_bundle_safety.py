@@ -20,7 +20,7 @@ from sidewit.bundle.files import (
 )
 from sidewit.bundle.remote import RemoteError, export_bundles, import_bundles, invalid_tools
 from sidewit.eval.cases import load_suite
-from sidewit.yaml_files import load_yaml
+from sidewit.yaml_files import dump_yaml, load_yaml
 from tests.test_bundle import EVALS
 from tests.test_bundle import workshops as workshops
 from tests.test_eval_api import eval_client as eval_client
@@ -51,11 +51,38 @@ def test_aliases_are_rejected(tmp_path):
         load_bundle(tmp_path)
 
 
-def test_unquoted_dates_stay_strings():
-    assert load_yaml("a: 2024-02-30\nb: 2024-01-01T00:00:00Z\n") == {
-        "a": "2024-02-30",
-        "b": "2024-01-01T00:00:00Z",
-    }
+# PyYAML's own rules (YAML 1.1) read most of these as something else.
+TEXT = [
+    *["NO", "no", "Yes", "on", "OFF", "y", "N"],
+    *["2024-02-30", "2024-01-01T00:00:00Z", "12:30", "1:30:15.5", "1_000", "0b101", "+0x1F"],
+    *["=", ".", "1.2.3", "nULL", "tRUE", "inf", "NaN", "e3", "0o9", "0x"],
+]
+OTHER = {
+    **{"true": True, "FALSE": False, "null": None, "~": None, '""': ""},
+    **{"010": 10, "0o10": 8, "0x1F": 31, "-7": -7, "+7": 7, "1.": 1.0, "-.5": -0.5},
+    **{"1e3": 1000.0, "1.5E-2": 0.015, "-.INF": float("-inf"), "'NO'": "NO", "!!str 1": "1"},
+}
+
+
+@pytest.mark.parametrize("text", TEXT)
+def test_text_that_looks_like_text_is_text(text):
+    assert load_yaml(f"a: {text}\n{text}: 1\n") == {"a": text, text: 1}
+
+
+@pytest.mark.parametrize(("text", "value"), OTHER.items())
+def test_scalars_follow_yaml_1_2(text, value):
+    found = load_yaml(f"- {text}\n")[0]
+    assert found == value and type(found) is type(value)
+
+
+@pytest.mark.parametrize("value", [*TEXT, *OTHER, *OTHER.values(), " a ", "a: b", "- a", "a\n b\n"])
+def test_what_is_written_is_read_back(value):
+    text = dump_yaml({"k": [value]})
+    found = load_yaml(text)["k"][0]
+    assert found == value and type(found) is type(value)
+    if isinstance(value, str):
+        # Editors and linters that follow YAML 1.1 show reviewers the same text.
+        assert yaml.safe_load(text) == {"k": [value]}
 
 
 TOOL = """name: t
@@ -70,11 +97,17 @@ statement: SELECT 1
 """
 
 
-@pytest.mark.parametrize("key", ["no", "1"])  # YAML false and an integer
+@pytest.mark.parametrize("key", ["true", "1"])
 def test_non_string_property_names_are_findings(tmp_path, key, capsys):
     bundle_with(tmp_path, tools={"t": TOOL.format(key=key)})
     assert main(["validate", str(tmp_path)]) == 1
     assert "input_schema keys must be strings" in capsys.readouterr().out
+
+
+def test_a_property_named_like_a_yaml_1_1_boolean_is_kept(tmp_path):
+    bundle_with(tmp_path, tools={"t": TOOL.format(key="no")})
+    [bundle] = load_bundle(tmp_path)
+    assert bundle.tools[0].input_schema["properties"] == {"no": {"type": "string"}}
 
 
 @pytest.mark.parametrize(

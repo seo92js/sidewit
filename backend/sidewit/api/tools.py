@@ -19,6 +19,7 @@ from sidewit.application.tools import (
 )
 from sidewit.domain.issue import Issue
 from sidewit.domain.metric import MetricBinding
+from sidewit.domain.operation import MAX_STATEMENT_CHARACTERS, STEP_ID_PATTERN
 from sidewit.domain.params import ParamType
 from sidewit.domain.tool import (
     MAX_TOOL_DESCRIPTION,
@@ -84,7 +85,7 @@ class ToolCreate(ToolFields):
     context_id: uuid.UUID
     name: str = Field(pattern=TOOL_NAME_PATTERN)
     source_generation_id: uuid.UUID | None = None
-    source_step_id: str | None = Field(default=None, pattern=r"^step_[1-5]$")
+    source_step_id: str | None = Field(default=None, pattern=STEP_ID_PATTERN)
     metric_binding: MetricBinding | None = None
 
     @model_validator(mode="after")
@@ -121,7 +122,7 @@ class ToolList(BaseModel):
 class DraftRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     generation_id: uuid.UUID
-    step_id: str | None = Field(default=None, pattern=r"^step_[1-5]$")
+    step_id: str | None = Field(default=None, pattern=STEP_ID_PATTERN)
 
 
 class ToolDraft(BaseModel):
@@ -140,7 +141,7 @@ class ValidateOperation(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["sql"] = "sql"
-    statement: str = Field(min_length=1, max_length=64000)
+    statement: str = Field(min_length=1, max_length=MAX_STATEMENT_CHARACTERS)
     parameter_types: dict[str, ParamType] = {}
     parameters: dict[str, Any] | None = None
 

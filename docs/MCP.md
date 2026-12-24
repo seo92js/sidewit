@@ -50,14 +50,18 @@ URL uses a non-default port. Preserve Host at every reverse proxy:
 SIDEWIT_MCP_ALLOWED_HOSTS=["localhost","localhost:*","127.0.0.1","127.0.0.1:*","sidewit.example.com"]
 ```
 
-Unexpected Hosts return 421. Requests without an Origin header are accepted if Host is valid.
-If a trusted client sends Origin, explicitly allow that exact origin:
+Entries mean the same as in `SIDEWIT_ALLOWED_HOSTS`: a name in any case, `name:*` for that name
+with any port, and `*` for every Host. Unexpected Hosts return 421 `host_not_allowed`. Requests
+without an Origin header are accepted if Host is valid. If a trusted client sends Origin,
+explicitly allow that origin (`https://name:*` allows any port, `*` every Origin):
 
 ```dotenv
 SIDEWIT_MCP_ALLOWED_ORIGINS=["https://trusted-client.example.com"]
 ```
 
-Unexpected Origins return 403. This allowlist does not enable cross-origin browser CORS.
+Unexpected Origins return 403 `origin_not_allowed`. An Origin with a path or a trailing slash is
+refused at startup, because no browser sends one. This allowlist does not enable cross-origin
+browser CORS.
 The bundled nginx configuration preserves Host, disables response buffering and uses a
 100-second read timeout. Configure an external ingress with the same behavior and a timeout
 longer than the 90-second generation deadline. Every request is limited to 1 MiB.
