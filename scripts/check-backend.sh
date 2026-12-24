@@ -43,6 +43,7 @@ fi
 docker run --rm --network "$NAME" \
   -v "$BACKEND_DIR":/app -v sidewit-backend-venv:/app/.venv -w /app \
   -v "$ROOT_DIR/evals":/evals:ro -e SIDEWIT_EVALS_DIR=/evals \
+  -v "$ROOT_DIR/docs":/docs:ro -e SIDEWIT_DOCS_DIR=/docs \
   -v "$ROOT_DIR/scripts":/checks:ro \
   -e UV_LINK_MODE=copy \
   -e SIDEWIT_DATABASE_URL="postgresql+asyncpg://sidewit:sidewit@$NAME-db:5432/sidewit_test" \

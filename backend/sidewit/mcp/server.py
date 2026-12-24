@@ -11,10 +11,12 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.applications import Starlette
 
+from sidewit import __version__
+from sidewit.api.limits import MAX_BODY_BYTES
 from sidewit.application.generate import GenerateRequest, generate_operation
 from sidewit.application.storage import retry_recovery, storage_failure
 from sidewit.application.tools import InvokeRequest, get_context, invoke_tool
-from sidewit.config import Settings
+from sidewit.domain.operation import MAX_PLAN_OPERATIONS
 from sidewit.errors import SidewitError
 from sidewit.generation.history import GenerationHistory
 from sidewit.generation.providers.base import LLMProvider
@@ -53,7 +55,8 @@ _DESCRIPTIONS = {
         "Use invoke_tool to return an operation; no SQL is executed."
     ),
     "generate_operations": (
-        "Turn a natural-language question into 1–5 independent SQL operations for review. "
+        f"Turn a natural-language question into 1–{MAX_PLAN_OPERATIONS} independent SQL "
+        "operations for review. "
         "Reuses saved Tools and generates uncovered parts. Never executes SQL. "
         "For ambiguous results, ask the returned questions, add answers by ID to "
         "continuation_request.clarification_answers and resubmit that complete request."
@@ -155,7 +158,6 @@ def _list_tools(store: Store, request: ListToolsRequest) -> dict[str, Any]:
 
 
 def create_mcp_app(
-    settings: Settings,
     get_store: Callable[[], Store],
     get_history: Callable[[], GenerationHistory],
     get_provider: Callable[[], LLMProvider | None],
@@ -231,7 +233,7 @@ def create_mcp_app(
 
     server = Server(
         "Sidewit",
-        version="0.1.0",
+        version=__version__,
         instructions=(
             "Sidewit returns SQL operations, not database results, and never executes SQL. "
             "Discover a Context, then generate_operations for natural language or invoke_tool "
@@ -244,10 +246,9 @@ def create_mcp_app(
     http_app = server.streamable_http_app(
         json_response=True,
         stateless_http=True,
-        max_request_body_size=1024 * 1024,
-        transport_security=TransportSecuritySettings(
-            allowed_hosts=settings.mcp_allowed_hosts,
-            allowed_origins=settings.mcp_allowed_origins,
-        ),
+        max_request_body_size=MAX_BODY_BYTES,
+        # api.hosts.TrustedHosts checks Host and Origin in front of this app, by the same rules
+        # as the REST API; the SDK's own check reads the lists differently.
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
     return server, http_app

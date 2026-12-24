@@ -38,6 +38,7 @@ from sidewit.domain.context import ContextDefinition, definition_issues, generat
 from sidewit.domain.dialect import Dialect
 from sidewit.domain.issue import Issue
 from sidewit.domain.metric import MetricBinding
+from sidewit.domain.operation import STEP_ID_PATTERN
 from sidewit.domain.period import is_timezone
 from sidewit.domain.tool import TOOL_NAME_PATTERN, ToolOperation, ToolStatus
 from sidewit.observability import emit
@@ -152,7 +153,7 @@ class _ToolFile(BaseModel):
     validation_errors: list[Issue]
     validation: ValidationResult | None
     source_generation_id: uuid.UUID | None
-    source_step_id: str | None = Field(default=None, pattern=r"^step_[1-5]$")
+    source_step_id: str | None = Field(default=None, pattern=STEP_ID_PATTERN)
     metric_binding: MetricBinding | None
     created_at: AwareDatetime
     updated_at: AwareDatetime

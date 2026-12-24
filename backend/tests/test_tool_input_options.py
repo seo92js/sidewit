@@ -74,6 +74,10 @@ GUARDED = [
     "SELECT COUNT(*) FROM members m WHERE (m.city = :city OR CAST(:city AS text) IS NULL)",
     "SELECT COUNT(*) FROM members m "
     "WHERE (CAST(:city AS text) IS NULL OR (m.city = :city OR m.city = lower(:city)))",
+    "SELECT COUNT(*) FROM members m "
+    "WHERE (CAST(:city AS text) IS NULL OR m.city = :city OR m.status = :city)",
+    "SELECT COUNT(*) FROM members m "
+    "WHERE m.city = :city OR (m.status = :city OR CAST(:city AS text) IS NULL)",
     "SELECT COUNT(*) FILTER (WHERE CAST(:city AS text) IS NULL OR m.city = :city) FROM members m",
     "SELECT COUNT(*) FROM members m JOIN members n "
     "ON n.id = m.id AND (CAST(:city AS text) IS NULL OR n.city = :city)",
@@ -95,6 +99,10 @@ UNGUARDED = [
     "SELECT COUNT(*) FROM members m "
     "WHERE m.id > 0 OR (CAST(:city AS text) IS NULL OR m.city = :city)",
     "SELECT COUNT(*) FROM members m WHERE CAST(:city AS text) IS NOT NULL AND m.city = :city",
+    "SELECT COUNT(*) FROM members m WHERE (CAST(:city AS text) IS NOT NULL OR m.city = :city)",
+    "SELECT COUNT(*) FROM members m "
+    "WHERE (CAST(:city AS text) IS NULL AND m.id > 0) OR m.city = :city",
+    "SELECT COUNT(*) FROM members m WHERE (CAST(:city AS text) IS NULL OR m.id > 0 OR m.id < 0)",
     "SELECT CASE WHEN CAST(:city AS text) IS NULL THEN 1 ELSE 0 END FROM members m",
     "SELECT COUNT(*) FROM members m "
     "WHERE (CAST(:city AS text) IS NULL OR m.id > 0) AND m.city = :city",
@@ -108,6 +116,14 @@ UNGUARDED = [
 async def test_unguarded_optional_input_is_rejected(client, context, statement):
     errors, _ = await check(client, context, statement, schema(city=CITY))
     assert errors == ["optional_input_unguarded"]
+
+
+async def test_one_guard_may_cover_several_inputs(client, context):
+    statement = (
+        "SELECT COUNT(*) FROM members m WHERE (CAST(:a AS text) IS NULL "
+        "OR CAST(:b AS text) IS NULL OR m.city BETWEEN :a AND :b)"
+    )
+    assert (await check(client, context, statement, schema(a=CITY, b=CITY)))[0] == []
 
 
 async def test_uncast_null_guard_only_warns(client, context):

@@ -21,20 +21,20 @@ from sidewit.domain.params import (
     matches_allowed_value,
     sql_literal,
 )
+from sidewit.sql import render_sql
 from sidewit.validation.checks.base import _MISSING, ValidatorBase
-from sidewit.validation.comparisons import (
-    EQUALITY,
-    FLIPPED,
-)
+from sidewit.validation.comparisons import EQUALITY, FLIPPED
 from sidewit.validation.sql_analysis import FieldRef
 from sidewit.validation.sql_values import ValueOrigin
+
+_FieldComparison = tuple[FieldRef, str, ValueOrigin]  # field, operator, value
 
 
 class ValueChecks(ValidatorBase):
     # comparisons ----------------------------------------------------------------------
 
-    def _field_comparisons(self) -> Iterator[tuple[FieldRef, str, ValueOrigin]]:
-        """(field, operator, value) for every comparison of a Context field, field on the left."""
+    def _field_comparisons(self) -> Iterator[_FieldComparison]:
+        """Every comparison of a Context field, with the field on the left."""
         values = self.value_analysis
         for scope, c in self.comparisons:
             field = self.analysis.field(scope, c.left)
@@ -71,11 +71,11 @@ class ValueChecks(ValidatorBase):
 
     def _compared_ref(self, other: exp.Expression) -> str:
         column = other.find(exp.Column)
-        return (column if column is not None else other).sql(dialect=self.dialect)
+        return render_sql(column if column is not None else other, self.dialect)
 
     # allowed values -------------------------------------------------------------------
 
-    def _check_allowed_values(self, comparisons: list) -> None:
+    def _check_allowed_values(self, comparisons: list[_FieldComparison]) -> None:
         """Literals, and parameter values when given, compared with an enum-like field must be
         one of its allowed values, spelled exactly."""
         if not self.allowed:
@@ -87,7 +87,7 @@ class ValueChecks(ValidatorBase):
 
     # known values ----------------------------------------------------------------------
 
-    def _check_known_values(self, comparisons: list) -> None:
+    def _check_known_values(self, comparisons: list[_FieldComparison]) -> None:
         """Records which fields each parameter is compared with, and warns when a value
         compared with a field that lists known values is not one of them (others may exist,
         so this never fails validation)."""
@@ -120,7 +120,7 @@ class ValueChecks(ValidatorBase):
 
     # registered constants --------------------------------------------------------------
 
-    def _check_constants(self, comparisons: list) -> None:
+    def _check_constants(self, comparisons: list[_FieldComparison]) -> None:
         """A parameter bound to a registered constant's field and value makes a business
         definition caller-controlled. Checked by field and value, not by rule text; an
         undeterminable value fails closed."""
@@ -143,10 +143,7 @@ class ValueChecks(ValidatorBase):
                     matches_allowed_value(value, c.value) for c in matches
                 ):
                     # request_literal_issues looks at Literal nodes, also inside -n or casts.
-                    literal = (
-                        other.expression.find(exp.Literal) if other.expression is not None else None
-                    )
-                    if literal is not None:
+                    if (literal := other.expression.find(exp.Literal)) is not None:
                         self.constant_literals.add(id(literal))
                 continue
             if not enforce:
@@ -218,7 +215,7 @@ class ValueChecks(ValidatorBase):
         ref = ".".join(field)
         if origin is not None and origin.kind == "unknown" and origin.expression is not None:
             message = (
-                f"Array text {origin.expression.sql(dialect=self.dialect)} compared with {ref} "
+                f"Array text {render_sql(origin.expression, self.dialect)} compared with {ref} "
                 "is not decoded; list the values with ARRAY[...] or use an array parameter."
             )
         else:
@@ -262,8 +259,8 @@ class ValueChecks(ValidatorBase):
     def _resolve(
         self, field: FieldRef, origin: ValueOrigin
     ) -> tuple[Any, exp.Placeholder | None, bool]:
-        if origin.kind != "expression" or origin.expression is None:
-            return _MISSING, None, False
+        """Of an "expression": the value it gives `field`, its parameter, and whether that
+        reaches the field unchanged."""
         node = origin.expression
         casts = origin.casts
         placeholder = node if isinstance(node, exp.Placeholder) else None

@@ -192,9 +192,10 @@ Generation in the in-memory history. They do not bypass the overall 90-second de
 Request bodies are limited to 1 MiB, questions to 8,000 characters, DDL to 256,000
 characters, SQL to 64,000 characters and Context definitions to 128 KiB of UTF-8 JSON with at
 most 100 resources and 1,000 fields. These are admission limits, not a promise of accuracy or
-latency at the maximum. SQL/DDL also has complexity limits: 32 levels of parentheses/brackets
-(outside strings/comments), 20,000 tokens, and AST depth 64 / 10,000 nodes. Excessively complex
-input returns a validation error rather than an unhandled server error.
+latency at the maximum. SQL, and each CHECK condition of a DDL script, also has complexity
+limits: 32 levels of parentheses/brackets (outside strings/comments), 20,000 tokens, and AST
+depth 64 / 10,000 nodes. SQL beyond them returns a validation error rather than an unhandled
+server error; such a CHECK is skipped with a warning.
 
 ## Versions and conflicts
 

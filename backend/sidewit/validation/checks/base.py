@@ -25,8 +25,7 @@ class ValidatorBase:
     statement: str
     policy: ValidationPolicy
     context: ContextDefinition
-    sidewit_dialect: Dialect
-    dialect: str
+    dialect: Dialect
     declared: dict[str, InputType]
     values: dict[str, Any] | None
     # Stored names per resource, and the field kinds value checks need.
@@ -44,11 +43,9 @@ class ValidatorBase:
     parameter_nodes: dict[str, set[int]]
     relations: set[tuple[str | None, str | None]]
     comparisons: list[tuple[Scope, Comparison]]
-    # Not set by __init__: `_Validator._check` sets them while analyzing names, and they stay
-    # unset when SqlAnalysis or ValueAnalysis cannot be built. A later step may still fail
-    # after they are set, so checks read them only while `_check`'s `analyzed` flag is true.
-    # Reading an unset one raises AttributeError, which analyze_sql_operation reports as
-    # sql_analysis_error (fail closed), never as a pass.
+    # Not set by __init__: `_Validator._check` sets them, and runs the checks that read them only
+    # if the whole analysis succeeds. Reading an unset one raises AttributeError, which
+    # analyze_sql_operation reports as sql_analysis_error (fail closed), never as a pass.
     analysis: SqlAnalysis
     value_analysis: ValueAnalysis
     errors: list[Issue]

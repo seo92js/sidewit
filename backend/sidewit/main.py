@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI
 from starlette.routing import Route
 
+from sidewit import __version__
 from sidewit.api import admin, contexts, generate, health, tools
 from sidewit.api.auth import require_api_key
 from sidewit.api.errors import install_error_handlers
@@ -44,7 +45,7 @@ def create_app() -> FastAPI:
             "An AI agent that transforms natural-language queries into executable operations "
             "for your applications"
         ),
-        version="0.1.0",
+        version=__version__,
         lifespan=lifespan,
     )
     app.add_middleware(RequestSizeLimit)
@@ -70,14 +71,13 @@ def create_app() -> FastAPI:
     settings = get_settings()
     if settings.mcp_enabled:
         server, http_app = create_mcp_app(
-            settings,
             lambda: app.dependency_overrides.get(get_store, get_store)(),
             lambda: app.dependency_overrides.get(get_history, get_history)(),
             lambda: app.dependency_overrides.get(get_llm_provider, get_llm_provider)(),
         )
         app.state.mcp_server = server
         key = settings.mcp_key.get_secret_value() if settings.mcp_key else None
-        endpoint = MCPAuthentication(http_app, key)
+        endpoint = TrustedHosts(MCPAuthentication(http_app, key), mcp=True)
         # A direct ASGI route preserves /mcp without a redirect or a doubled mount prefix.
         app.router.routes.extend(
             [Route("/mcp", endpoint=endpoint), Route("/mcp/", endpoint=endpoint)]

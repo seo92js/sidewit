@@ -1,18 +1,19 @@
-import { fieldInputType, findField, scalarValueError } from "@/lib/scalars";
+import { fieldInputType } from "@/lib/scalars";
 import { ScalarInput } from "@/components/app/ScalarInput";
 import { ArrowDown, ArrowUp, Plus, Trash2 } from "lucide-react";
-import type { ContextDefinition, Comparison, FixedCondition } from "@/api/types";
+import type { Comparison, FixedCondition } from "@/api/types";
 import { NativeSelect } from "@/components/app/NativeSelect";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { type DraftDefinition, fieldValueError, findField } from "./draft";
 
 export function RulesEditor({
   definition,
   onChange,
 }: {
-  definition: ContextDefinition;
-  onChange: (d: ContextDefinition) => void;
+  definition: DraftDefinition;
+  onChange: (d: DraftDefinition) => void;
 }) {
   const rules = definition.rules;
   const setRules = (next: typeof rules) => onChange({ ...definition, rules: next });
@@ -112,7 +113,7 @@ function RuleConditionEditor({
   condition,
   onChange,
 }: {
-  definition: ContextDefinition;
+  definition: DraftDefinition;
   condition: FixedCondition | null;
   onChange: (condition: FixedCondition | null) => void;
 }) {
@@ -136,8 +137,7 @@ function RuleConditionEditor({
   const resolved = findField(definition, condition.field);
   const target = resolved?.field;
   const selected = resolved?.ref ?? condition.field;
-  const inputType = fieldInputType(target?.type ?? "text");
-  const valueError = scalarValueError(condition.value, inputType);
+  const valueError = target ? fieldValueError(condition.value, target.type) : null;
   const allowed = target?.allowed_values ?? [];
 
   return (
@@ -194,7 +194,7 @@ function RuleConditionEditor({
           className="h-7 w-40 font-mono"
           aria-label="Constant value"
           value={condition.value}
-          type={inputType}
+          type={target ? fieldInputType(target.type) : null}
           onChange={(value) => onChange({ ...condition, value })}
         />
       )}

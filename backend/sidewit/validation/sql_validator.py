@@ -16,22 +16,17 @@ import logging
 from dataclasses import replace
 from typing import Any
 
-from sqlglot import exp
 from sqlglot.optimizer.scope import Scope
 
 from sidewit.domain.context import ContextDefinition, registered_constants
-from sidewit.domain.dialect import (
-    Dialect,
-    to_sqlglot,
-    user_type_identity,
-)
+from sidewit.domain.dialect import Dialect, user_type_identity
 from sidewit.domain.issue import Issue
 from sidewit.domain.metric import field_type
 from sidewit.domain.params import (
     InputType,
     valid_json_unicode,
 )
-from sidewit.sql import COMPLEXITY_MESSAGE, SqlComplexityError
+from sidewit.sql import COMPLEXITY_MESSAGE, Query, SqlComplexityError
 from sidewit.validation.checks.base import ValidatorBase
 from sidewit.validation.checks.parameters import ParameterChecks
 from sidewit.validation.checks.relative_time import RelativeTimeChecks, is_current_time
@@ -208,8 +203,7 @@ class _Validator(StructureChecks, ValueChecks, ParameterChecks, RelativeTimeChec
         self.statement = statement
         self.policy = policy
         self.context = context
-        self.sidewit_dialect = dialect
-        self.dialect = to_sqlglot(dialect)
+        self.dialect = dialect
         self.declared = declared_params
         self.values = values
         # Stored names; the AST is normalized the same way, so names compare exactly.
@@ -228,7 +222,6 @@ class _Validator(StructureChecks, ValueChecks, ParameterChecks, RelativeTimeChec
             for f in r.fields
             if field_type(f) == "boolean"
         }
-        # (resource, field) -> declared allowed values (enum-like fields only).
         # Fields of a user-defined (enum) type: a cast to that same type keeps the value.
         self.user_types: dict[FieldRef, tuple[str, str]] = {
             (r.name, f.name): identity
@@ -236,6 +229,7 @@ class _Validator(StructureChecks, ValueChecks, ParameterChecks, RelativeTimeChec
             for f in r.fields
             if (identity := user_type_identity(f.type)) is not None
         }
+        # (resource, field) -> declared allowed values (enum-like fields only).
         self.allowed: dict[FieldRef, list[Any]] = {
             (r.name, f.name): f.allowed_values
             for r in context.resources
@@ -271,9 +265,9 @@ class _Validator(StructureChecks, ValueChecks, ParameterChecks, RelativeTimeChec
         self.checks: list[str] = []
 
     def run(self) -> ValidationResult:
-        ast = self._parse()
-        if ast is not None and self._check_statement_policy(ast):
-            self._check(ast)
+        query = self._parse()
+        if query is not None:
+            self._check(query)
         return ValidationResult(
             valid=not self.errors,
             errors=_dedupe(self.errors),
@@ -281,48 +275,41 @@ class _Validator(StructureChecks, ValueChecks, ParameterChecks, RelativeTimeChec
             checks=self.checks,
         )
 
-    def _check(self, ast: exp.Expression) -> None:
+    def _check(self, query: Query) -> None:
         """Checks that need name resolution are skipped when the analysis fails; the others
         (parameters, placeholders, relative time) still run."""
+        ast = query.tree
         self.checks.append("functions")
-        self.errors += function_issues(ast, self.statement, self.context.sql_extensions)
-        analyzed = True
+        self.errors += function_issues(query, self.context.sql_extensions)
+        comparisons = None
         try:
             self.analysis = SqlAnalysis(ast, self.fields, self.string_fields, self.user_types)
             scopes = self.analysis.scopes
             self._check_resources(ast)
             self._check_fields(scopes)
             self._check_relations(scopes)
+            self.comparisons = scope_comparisons(self.analysis)
+            self.value_analysis = ValueAnalysis(self.analysis)
+            comparisons = list(self._field_comparisons())
         except SqlAnalysisError as e:
             self._error("sql_analysis_error", str(e))
-            analyzed = False
-        self._check_parameters(ast)
+        self._check_parameters(query)
         if self.policy.period_parameters:
             self.checks.append("periods")
             self.errors += period_usage_issues(ast, self.policy.period_parameters)
-        if analyzed:
-            self.comparisons = scope_comparisons(self.analysis)
-            self.value_analysis = ValueAnalysis(self.analysis)
-            try:
-                comparisons = list(self._field_comparisons())
-            except SqlAnalysisError as e:
-                self._error("sql_analysis_error", str(e))
-                analyzed = False
-            else:
-                self._check_allowed_values(comparisons)
-                self._check_constants(comparisons)
-                self._check_known_values(comparisons)
-        if not analyzed and (
-            self.allowed or (self.constants and not self.policy.allow_constant_parameters)
-        ):
+        if comparisons is not None:
+            self._check_allowed_values(comparisons)
+            self._check_constants(comparisons)
+            self._check_known_values(comparisons)
+        elif self.allowed or (self.constants and not self.policy.allow_constant_parameters):
             self._error(
                 "value_unverifiable", "Required Context value policies could not be analyzed."
             )
         self._check_placeholder_safety(ast)
         if not self.policy.allow_relative_time:
-            self._check_relative_time(ast, analyzed)
+            self._check_relative_time(ast, analyzed=comparisons is not None)
         # Text matching is only meaningful on structurally valid SQL.
-        if analyzed and self.policy.request_text is not None and not self.errors:
+        if self.policy.request_text is not None and not self.errors:
             self.checks.append("request_literals")
             self.errors += request_literal_issues(
                 self._data_literals(),

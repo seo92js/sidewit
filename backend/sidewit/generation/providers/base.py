@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Literal, Protocol, TypeVar
+from typing import Any, Literal, Protocol, TypeVar
 
 from pydantic import BaseModel
 
@@ -30,6 +30,28 @@ class StructuredResult[T: BaseModel]:
     parsed: T
     input_tokens: int | None = None
     output_tokens: int | None = None
+
+
+@dataclass
+class Usage:
+    """Provider calls and the tokens they reported; a total is None until one is reported."""
+
+    attempts: int = 0
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+    def count(self, call: StructuredResult[Any] | LLMError) -> None:
+        """One provider call. A rejected response was still billed."""
+        self.merge(Usage(1, call.input_tokens, call.output_tokens))
+
+    def merge(self, other: "Usage") -> None:
+        self.attempts += other.attempts
+        self.input_tokens = _total(self.input_tokens, other.input_tokens)
+        self.output_tokens = _total(self.output_tokens, other.output_tokens)
+
+
+def _total(a: int | None, b: int | None) -> int | None:
+    return b if a is None else a if b is None else a + b
 
 
 class LLMProvider(Protocol):

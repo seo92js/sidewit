@@ -270,8 +270,8 @@ references:                               # one per step, same order (execution 
   - {statement: "SELECT category, COUNT(*) FROM workshops GROUP BY category"}
 ```
 
-A saved Tool step's SQL is the Tool's own, where an optional input's condition sits in a null
-guard; check its values with `parameters` and `argument_sources` rather than `constraints`.
+A saved Tool step's SQL is the Tool's own. `constraints` see the condition in an optional input's
+null guard when the input was given, and none when it was omitted.
 Array values match by elements in any order, and `null` matches an omitted optional input.
 The report lists each step's provenance (`tool:<name>`, `generated_sql`, `metric`).
 

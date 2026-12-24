@@ -94,18 +94,56 @@ def test_same_slug_contexts_get_distinct_directories(tmp_path):
         ("ctx/context.yaml", "name: x\ndialect: postgresql\nunknown: 1", "unknown: Extra inputs"),
         ("ctx/context.yaml", "name: x\ndialect: postgresql\ntimezone: Mars/Base", "unknown IANA"),
         ("ctx/context.yaml", "name: x", "dialect: Field required"),
-        ("ctx/tools/right.yml", None, "Tool files must end in .yaml"),
         ("ctx/tools/wrong.yaml", None, "file name must be right.yaml"),
+        # Skipping one of these would let `import --prune` delete the Tool it holds.
+        ("ctx/tools/right.yml", None, "not part of the bundle"),
+        ("ctx/tools/right.YAML", None, "not part of the bundle"),
+        ("ctx/tools/right.yaml.txt", None, "not part of the bundle"),
+        ("ctx/tools/right", None, "not part of the bundle"),
+        ("ctx/tools/sales/right.yaml", None, "not part of the bundle"),
+        ("ctx/right.yaml", None, "not part of the bundle"),
+        ("ctx/tool/right.yaml", None, "not part of the bundle"),
+        ("right.yaml", None, "not part of the bundle"),
+        ("tools/right.yaml", None, "not part of the bundle"),
+        ("group/ctx2/context.yaml", "name: y\ndialect: postgresql", "not part of the bundle"),
+        ("ctx2/context.yml", "name: y\ndialect: postgresql", "not part of the bundle"),
     ],
 )
 def test_unreadable_files_name_the_file(tmp_path, relative, content, message):
     (tmp_path / "ctx/tools").mkdir(parents=True)
     (tmp_path / "ctx/context.yaml").write_text("name: x\ndialect: postgresql\n")
     tool = {"name": "right", "description": "d", "input_schema": {}, "statement": "SELECT 1"}
+    (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / relative).write_text(content if content is not None else yaml.safe_dump(tool))
     with pytest.raises(BundleError, match=message) as error:
         load_bundle(tmp_path)
-    assert relative.split("/")[-1] in str(error.value)
+    assert str(error.value).startswith(str(tmp_path / relative))
+
+
+def test_hidden_and_other_files_do_not_belong_to_a_bundle(tmp_path, workshops):
+    write_bundle(tmp_path, [workshops])
+    for path in [
+        *[".github/workflows/ci.yml", ".git/config.yaml", ".pre-commit-config.yaml", "README.md"],
+        *["workshops-prod/notes.txt", "workshops-prod/tools/.DS_Store", "docs/notes.md"],
+    ]:
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text("not: [read")
+    assert normalized(load_bundle(tmp_path)) == normalized([workshops])
+
+
+def test_an_unreadable_directory_is_an_error_not_an_empty_one(tmp_path, workshops, monkeypatch):
+    write_bundle(tmp_path, [workshops])
+    tools = tmp_path / "workshops-prod/tools"
+    scandir = os.scandir
+
+    def refuse(path=".", *args):
+        if Path(path) == tools:
+            raise PermissionError(13, "Permission denied", str(path))
+        return scandir(path, *args)
+
+    monkeypatch.setattr(os, "scandir", refuse)
+    with pytest.raises(OSError, match="Permission denied"):
+        load_bundle(tmp_path)
 
 
 def test_empty_directory_is_not_a_bundle(tmp_path):

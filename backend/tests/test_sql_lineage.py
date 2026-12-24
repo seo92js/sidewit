@@ -164,6 +164,112 @@ def test_table_functions_and_recursive_ctes_are_valid(sql):
     assert result.valid, result.errors
 
 
+CATEGORIES = ContextDefinition.model_validate(
+    {
+        "resources": [
+            {
+                "name": "categories",
+                "fields": [
+                    {"name": "id", "type": "bigint"},
+                    {"name": "parent_id", "type": "bigint"},
+                    {"name": "status", "type": "text", "allowed_values": ["ACTIVE", "DONE"]},
+                    {"name": "region", "type": "text"},
+                ],
+            }
+        ]
+    }
+)
+
+
+@pytest.mark.parametrize(
+    "columns, reference",
+    [
+        ("id, parent_id, status, region", "t"),
+        ("*", "t"),
+        ("*", "t AS t(id, parent_id, status, region)"),
+    ],
+)
+@pytest.mark.parametrize(
+    "inside, outside, expected",
+    [
+        ("t.status = 'ACTIVE' AND t.region = 'x'", "status = 'DONE' AND region = 'x'", set()),
+        ("t.status = 'NOPE'", "true", {"value_not_allowed"}),
+        ("true", "status = 'NOPE'", {"value_not_allowed"}),
+    ],
+)
+def test_a_recursive_query_keeps_value_domains(columns, reference, inside, outside, expected):
+    sql = (
+        f"WITH RECURSIVE t AS (SELECT {columns} FROM categories WHERE parent_id IS NULL "
+        "UNION ALL SELECT c.id, c.parent_id, t.status, t.region FROM categories c "
+        f"JOIN {reference} ON c.parent_id = t.id WHERE {inside}) SELECT id FROM t WHERE {outside}"
+    )
+    result = validate_sql_operation(sql, "postgresql", CATEGORIES, {})
+    assert {e.code for e in result.errors} == expected
+
+
+@pytest.mark.parametrize(
+    "first, recursive, expected",
+    [
+        ("'ACTIVE', 'DONE', 'DONE'", "b, c, a", set()),
+        # The third value is the first one after two rounds.
+        ("'ACTIVE', 'DONE', 'NOPE'", "b, c, a", {"value_not_allowed"}),
+        ("'ACTIVE', 'DONE', 'NOPE'", "b, a, c", set()),
+        ("'ACTIVE', 'DONE', 'DONE'", "upper(a), b, c", {"value_unverifiable"}),
+        ("'ACTIVE', 'DONE', region", "a || c, b, c", {"value_unverifiable"}),
+        ("status, 'DONE', region", "c, a, b", set()),
+    ],
+)
+def test_values_are_followed_through_every_round_of_a_recursive_query(first, recursive, expected):
+    sql = (
+        f"WITH RECURSIVE t(a, b, c) AS (SELECT {first} FROM categories "
+        f"UNION ALL SELECT {recursive} FROM t WHERE a <> 'x') "
+        "SELECT id FROM categories JOIN t ON status = t.a"
+    )
+    result = validate_sql_operation(sql, "postgresql", CATEGORIES, {})
+    assert {e.code for e in result.errors} == expected
+
+
+def test_a_column_has_a_value_domain_if_every_round_of_the_query_gives_it():
+    sql = (
+        "WITH RECURSIVE t(a, b, c) AS (SELECT status, {}, status FROM categories "
+        "UNION ALL SELECT b, c, a FROM t) SELECT count(*) FROM t WHERE a = 'x' AND c = 'y'"
+    )
+    for field, expected in (("status", ["value_not_allowed"] * 2), ("region", [])):
+        result = validate_sql_operation(sql.format(field), "postgresql", CATEGORIES, {})
+        assert [e.code for e in result.errors] == expected
+
+
+def test_columns_of_an_array_of_rows_are_those_of_the_written_list():
+    context = ContextDefinition.model_validate(
+        {
+            "resources": [
+                {"name": "orders", "fields": [{"name": "lines", "type": "shop.order_line[]"}]}
+            ]
+        }
+    )
+
+    def codes(sql: str) -> list[str]:
+        return [e.code for e in validate_sql_operation(sql, "postgresql", context, {}).errors]
+
+    source = "FROM orders o, unnest(o.lines) AS l(sku, quantity)"
+    assert codes(f"SELECT l.sku, quantity {source}") == []
+    assert codes(f"SELECT l.price {source}") == ["unknown_field"]
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT a, b FROM (SELECT 1 AS a), (SELECT 2 AS b)", []),
+        ("SELECT unnamed_subquery.a FROM (SELECT 1 AS a)", ["unknown_resource"]),
+    ],
+)
+def test_queries_in_from_need_no_alias(sql, expected):
+    """As of PostgreSQL 16. Nothing can refer to such a query, only to its columns."""
+    context = ContextDefinition.model_validate(DEFINITION)
+    result = validate_sql_operation(sql, "postgresql", context, {})
+    assert [e.code for e in result.errors] == expected
+
+
 def test_column_list_of_a_table_function_is_checked():
     context = ContextDefinition.model_validate(DEFINITION)
     result = validate_sql_operation(

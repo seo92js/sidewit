@@ -1,3 +1,4 @@
+import re
 from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlsplit
@@ -26,10 +27,12 @@ class Settings(BaseSettings):
     mcp_enabled: bool = False
     mcp_key: SecretStr | None = None
     # Host headers the REST API and web UI answer (DNS-rebinding defence). `name:*` allows any
-    # port and `*` allows every Host. /mcp uses mcp_allowed_hosts; /api/v1/health is exempt.
+    # port and `*` allows every Host. /mcp uses mcp_allowed_hosts, written the same way;
+    # /api/v1/health is exempt.
     allowed_hosts: list[str] = Field(default_factory=lambda: list(LOOPBACK_HOSTS))
     mcp_allowed_hosts: list[str] = Field(default_factory=lambda: list(LOOPBACK_HOSTS))
-    # No cross-origin browser access by default. Non-browser clients omit Origin.
+    # Origin headers /mcp accepts: none by default. Non-browser clients omit Origin. `:*` allows
+    # any port and `*` every Origin, as for hosts.
     mcp_allowed_origins: list[str] = Field(default_factory=list)
     admin_username: str = Field(default="admin", min_length=1, max_length=128)
     admin_password: SecretStr = Field(default=SecretStr("admin"), min_length=1, max_length=1024)
@@ -79,9 +82,9 @@ class Settings(BaseSettings):
             raise ValueError("OpenAI base URL must not include credentials, query or fragment")
         return value.rstrip("/")
 
-    @field_validator("allowed_hosts")
+    @field_validator("allowed_hosts", "mcp_allowed_hosts")
     @classmethod
-    def _allowed_hosts(cls, value: list[str]) -> list[str]:
+    def _host_list(cls, value: list[str]) -> list[str]:
         hosts = [host.strip().lower() for host in value]
         if not hosts:
             raise ValueError("Allowed hosts must not be empty")
@@ -96,6 +99,19 @@ class Settings(BaseSettings):
                     "'example.com:8443' or 'example.com:*', or '*'"
                 )
         return hosts
+
+    @field_validator("mcp_allowed_origins")
+    @classmethod
+    def _origin_list(cls, value: list[str]) -> list[str]:
+        origins = [origin.strip().lower() for origin in value]
+        for origin in origins:
+            if origin != "*" and not re.fullmatch(r"[a-z][a-z0-9+.-]*://[^\s/*]+(:\*)?", origin):
+                # Browsers send no path or trailing slash, so such an entry would never match.
+                raise ValueError(
+                    f"Allowed origin {origin!r} must be an Origin value such as "
+                    "'https://client.example.com' or 'http://localhost:*', or '*'"
+                )
+        return origins
 
     @field_validator("admin_username", "admin_password", mode="before")
     @classmethod

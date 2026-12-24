@@ -97,6 +97,11 @@ export function isNotFound(error: unknown): boolean {
   return error instanceof ApiError && error.status === 404 && error.error.endsWith("_not_found");
 }
 
+/** Someone else saved a newer version; other conflicts (a taken name) keep the loaded one. */
+export function isVersionConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.error === "version_conflict";
+}
+
 /** An error blocks the view only before data exists; afterwards it is a notice. */
 export function splitQueryError({ data, error }: { data: unknown; error: unknown }): {
   blocking: unknown;

@@ -61,6 +61,10 @@ def allowed(sql, types):
         "SELECT 'x'::pg_catalog.regclass",
         "SELECT regclass 'x'",
         "SELECT 'x'::\"regtype\"",
+        "SELECT pg_catalog.regtype 'x'",
+        "SELECT '{x}'::regclass[]",
+        "SELECT ARRAY['x']::pg_catalog.regproc ARRAY",
+        "SELECT CAST('simple' AS regconfig)",
         "SELECT id FROM orders WHERE id = 'secret'::regclass::oid::bigint",
     ],
 )
@@ -70,7 +74,7 @@ def test_catalog_lookup_casts_are_rejected(sql, policy):
 
 
 def test_oid_itself_is_a_number():
-    assert codes("SELECT id::oid FROM orders") == []
+    assert codes("SELECT id::oid, ARRAY[id]::oid[] FROM orders") == []
 
 
 # value lineage through renamed, parenthesized and merged columns -----------------------------
@@ -245,18 +249,10 @@ def test_parameters_resolved_as_dates_are_checked():
 
 
 def test_placeholders_inside_national_strings_are_reported():
-    assert codes("SELECT N':x' FROM orders", GENERATE_POLICY) == ["placeholder_in_literal"]
+    sql = "SELECT N'a :x' FROM orders WHERE status = :x"
+    assert codes(sql, GENERATE_POLICY, {"x": "string"}) == ["placeholder_in_literal"]
 
 
 def test_only_the_unquoted_row_constructor_is_allowed():
     assert codes("SELECT 1 FROM orders WHERE ROW(id, status) = ROW(1, 'ACTIVE')") == []
     assert codes('SELECT 1 FROM orders WHERE "row"(id) = 1') == ["function_not_allowed"]
-
-
-def test_unaliased_rows_from_asks_for_an_alias():
-    result = validate_sql_operation(
-        "SELECT * FROM ROWS FROM (generate_series(1, 2))", "postgresql", CONTEXT, {}
-    )
-    assert result.errors[0].message == (  # PostgreSQL accepts it; Sidewit needs a name
-        "Give ROWS FROM (...) an alias, e.g. ROWS FROM (...) AS t(x)."
-    )

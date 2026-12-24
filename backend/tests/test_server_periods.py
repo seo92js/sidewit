@@ -59,7 +59,12 @@ def test_half_open_bounds_pass(where):
         ("x > :s AND x < :e", ["s"]),
         ("x >= :s::date AND x < :e", ["s"]),
         ("x >= :e AND x < :s", ["e", "s"]),
+        # Rows are ordered by their first element: the second is free where the first is larger.
         ("(x, y) >= (:s, 1) AND x < :e", ["s"]),
+        ("(y, x) >= (1, :s) AND x < :e", ["s"]),
+        ("x >= :s AND (y, x) < (1, :e)", ["e"]),
+        ("(1, :e) > ROW(y, x) AND x >= :s", ["e"]),
+        ("x BETWEEN SYMMETRIC :s AND y AND x < :e", ["s"]),
         ("x >= :s AND x < :e AND y = :s", ["s"]),
         (":s >= :e", ["e", "s"]),
         ("NOT (x >= :s) AND x < :e", ["s"]),

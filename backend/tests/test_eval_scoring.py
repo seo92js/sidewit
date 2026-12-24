@@ -114,6 +114,12 @@ def test_alias_cte_and_derived_table_variants(golden_suite, statement):
     assert score(golden_suite, expect, statement) == []
 
 
+def test_the_tables_must_be_those_expected(golden_suite):
+    expect = Expectations(status="ok", resources=["orders", "customers"])
+    failures = score(golden_suite, expect, "SELECT SUM(amount) FROM orders")
+    assert [f.expectation for f in failures] == ["resources"]
+
+
 def test_unused_cte_cannot_supply_expected_predicate(golden_suite):
     expect = Expectations(
         status="ok",
@@ -246,7 +252,11 @@ def test_date_values_compare_as_context_timezone_instants(golden_suite):
         ],
         parameters=[ParameterExpectation(value="2026-10-01T00:00:00+09:00")],
     )
-    for value, kind in [("2026-10-01", "date"), ("2026-09-30T15:00:00Z", "date-time")]:
+    for value, kind in [
+        ("2026-10-01", "date"),
+        ("2026-09-30T15:00:00Z", "date-time"),
+        ("2026-09-30t15:00:00z", "date-time"),  # RFC 3339 takes either case
+    ]:
         assert (
             score(
                 golden_suite,
@@ -340,6 +350,19 @@ def test_projection_stars_are_detected(golden_suite, statement):
     expect = Expectations(status="ok", forbidden_constructs=["select_star"])
     assert "forbidden_constructs" in {f.expectation for f in score(golden_suite, expect, statement)}
     assert score(golden_suite, expect, "SELECT COUNT(*) FROM orders") == []
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT id FROM orders WHERE id IN (VALUES (1), (2))",
+        "SELECT j.name FROM (orders o JOIN customers c ON o.customer_id = c.id) AS j",
+    ],
+)
+def test_only_a_written_star_is_a_projection_star(golden_suite, statement):
+    """Sidewit's own reading of these is a query with a star."""
+    expect = Expectations(status="ok", forbidden_constructs=["select_star"])
+    assert score(golden_suite, expect, statement) == []
 
 
 @pytest.mark.parametrize(
@@ -532,6 +555,4 @@ def test_null_safe_comparisons_count_as_constraints(condition, op):
         {"resources": [{"name": "rentals", "fields": [{"name": "state", "type": "text"}]}]}
     )
     facts = analyze(f"SELECT COUNT(*) FROM rentals WHERE {condition}", "postgresql", context)
-    assert [(c.field, c.op, c.literals) for c in facts.comparisons] == [
-        ("rentals.state", op, ("VOID",))
-    ]
+    assert [read.comparisons for read in facts.reads] == [{("rentals.state", op, ("VOID",))}]

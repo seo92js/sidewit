@@ -1,11 +1,11 @@
 """Developer-owned SQL metric contracts. No SQL supplied by the model lives here."""
 
 import math
-import re
 from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr
 
+from sidewit.domain.dialect import parsed_type, scalar_type
 from sidewit.domain.issue import Issue
 from sidewit.domain.params import (
     DATE_TYPES,
@@ -13,6 +13,7 @@ from sidewit.domain.params import (
     matches_allowed_value,
     value_matches_type,
 )
+from sidewit.postgres.types import TypeName
 
 if TYPE_CHECKING:
     from sidewit.domain.context import ContextDefinition, ContextField
@@ -92,10 +93,9 @@ def field_for(definition: "ContextDefinition", ref: str) -> "ContextField | None
 
 
 def field_type(field: "ContextField") -> ParamType | None:
-    """Deliberately small PostgreSQL scalar type set; unknown types fail closed, except an
-    enum-like field (user-defined type) whose allowed values are all strings."""
-    base = re.sub(r"\(.*?\)", "", field.type.lower()).strip()
-    known = _known_type(base)
+    """The field's scalar type; unknown types fail closed, except an enum-like field
+    (user-defined type) whose allowed values are all strings."""
+    known = scalar_type(field.type)
     if (
         known is None
         and field.allowed_values
@@ -103,37 +103,6 @@ def field_type(field: "ContextField") -> ParamType | None:
     ):
         return "string"
     return known
-
-
-def _known_type(base: str) -> ParamType | None:
-    if base == "date":
-        return "date"
-    if base in {
-        "timestamp",
-        "timestamp with time zone",
-        "timestamp without time zone",
-        "timestamptz",
-    }:
-        return "date-time"
-    if base in {
-        "int",
-        "integer",
-        "smallint",
-        "bigint",
-        "int2",
-        "int4",
-        "int8",
-        "serial",
-        "bigserial",
-    }:
-        return "integer"
-    if base in {"numeric", "decimal", "real", "float", "float4", "float8", "double precision"}:
-        return "number"
-    if base in {"bool", "boolean"}:
-        return "boolean"
-    if base in {"text", "varchar", "char", "character", "character varying", "uuid"}:
-        return "string"
-    return None
 
 
 def metric_issues(definition: "ContextDefinition") -> list[Issue]:
@@ -230,7 +199,7 @@ def _check_aggregate(
             _issue(metric, "aggregate.field", "sum/avg requires a known numeric field type.")
         )
     if aggregate.kind in {"min", "max"} and (
-        kind in {None, "boolean"} or field.type.strip().lower() == "uuid"
+        kind in {None, "boolean"} or parsed_type(field.type) == TypeName("uuid")
     ):
         issues.append(
             _issue(

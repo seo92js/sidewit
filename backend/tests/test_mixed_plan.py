@@ -217,6 +217,20 @@ async def test_changes_during_generation_reject_entire_plan(client, context, fak
         mixed(route="unanswerable", reason="unsupported"),
         mixed(route="generate"),
         mixed(reason="unexpected"),
+        mixed(clarifications=[{"question": "Which?", "options": []}]),
+        mixed(
+            route="ambiguous",
+            reason="unclear",
+            clarifications=[{"question": "Which?", "options": []}],
+        ),
+        mixed(calls=[], tasks=[], route="unanswerable", reason=" "),
+        mixed(
+            calls=[],
+            tasks=[],
+            route="unanswerable",
+            reason="absent",
+            clarifications=[{"question": "Which?", "options": []}],
+        ),
     ],
 )
 async def test_inconsistent_or_oversized_plan_stops_before_generation(
@@ -226,6 +240,60 @@ async def test_inconsistent_or_oversized_plan_stops_before_generation(
     provider = fake(selection, ids())
     response = await ask(client, context)
     assert response.status_code == 422
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "status"),
+    [
+        (not_ok("ambiguous", "Clarify", ["Which?"]), not_ok("unanswerable", "No data"), 200),
+        (not_ok("ambiguous", "Clarify", ["Which?"]), LLMError("down"), 502),
+        (not_ok("unanswerable", "No data"), LLMError("down"), 502),
+    ],
+)
+async def test_a_plan_fails_as_its_least_recoverable_task(
+    client, context, fake, first, second, status
+):
+    """Asking a question is useless when another task cannot succeed whatever the answer is."""
+    await saved_tool(client, context)
+    for outputs in ((first, second), (second, first)):
+        fake(mixed(["Customer IDs", "Customer names"]), *outputs)
+        response = await ask(client, context)
+        assert response.status_code == status, response.text
+        if status == 200:
+            assert response.json()["status"] == "unanswerable"
+
+
+async def test_a_context_change_during_selection_stops_before_generation(
+    client, context, fake, store
+):
+    await saved_tool(client, context)
+    provider = fake()
+    schemas = []
+
+    async def generate(system, messages, schema):
+        schemas.append(schema)
+        current = store.context_snapshot(UUID(context["id"]))
+        store.save_context(replace(current, version=current.version + 1))
+        return StructuredResult(parsed=mixed())
+
+    provider.generate_structured = generate
+    response = await ask(client, context)
+    assert response.status_code == 409 and response.json()["error"] == "context_changed"
+    assert schemas == [ToolPlanSelection]
+
+
+async def test_disabled_tools_are_not_offered(client, context, fake):
+    tool = await saved_tool(client, context)
+    toggled = await client.patch(
+        f"/api/v1/tools/{tool['id']}",
+        json={"expected_version": tool["version"], "enabled": False},
+    )
+    assert toggled.status_code == 200, toggled.text
+    provider = fake(ids())
+    response = await ask(client, context)
+    assert response.status_code == 200, response.text
+    assert response.json()["source"] == "generated_sql"
     assert len(provider.calls) == 1
 
 
@@ -309,11 +377,17 @@ async def test_generated_step_draft_save_preserves_provenance(
         restored.close()
 
     assert (await detail(client, gid))["operation"] is None
-    for step_id, code in [(None, 409), ("step_1", 409), ("step_5", 422)]:
+    for step_id, error in [
+        (None, "plan_not_draftable"),
+        ("step_1", "step_already_saved"),
+        ("step_3", "invalid_source_step"),
+        ("step_12", "invalid_source_step"),
+        ("third", "invalid_request"),
+    ]:
         r = await client.post(
             "/api/v1/tools/draft", json={"generation_id": gid, "step_id": step_id}
         )
-        assert r.status_code == code, r.text
+        assert r.json()["error"] == error, r.text
 
 
 async def test_metric_step_binding_cannot_be_stripped(client, metric_context, fake):

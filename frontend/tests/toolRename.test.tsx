@@ -216,7 +216,7 @@ test("an older list snapshot cannot undo a successful rename in the editor", asy
   await save();
   await waitFor(() => expect(qc.getQueryData(["tools", tool.id])).toEqual(current));
   await waitFor(() => expect(router.state.location.pathname).toBe("/tools/t"));
-  expect(screen.queryByText("Tool was renamed to report")).toBeNull();
+  expect(screen.getByLabelText("Name")).toHaveProperty("value", "new_report");
   fireEvent.change(screen.getByLabelText("Description"), { target: { value: "Next edit" } });
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "Save as v3" })).toHaveProperty("disabled", false),

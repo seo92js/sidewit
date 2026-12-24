@@ -1,11 +1,11 @@
 """Enum names are shared by import, value policy and isolated PostgreSQL planning."""
 
 import pytest
-from sqlglot import exp
 
 from sidewit.ddl.importer import import_ddl
 from sidewit.domain.context import ContextDefinition
 from sidewit.domain.dialect import user_type_identity
+from sidewit.sql import parse_query
 from sidewit.validation.input_schema import input_schema_for
 from sidewit.validation.sql_validator import (
     allowed_values_by_parameter,
@@ -38,10 +38,8 @@ def definition(type_name="public.mood"):
     ],
 )
 def test_type_identity_matches_field_and_cast(declared, expected):
-    assert user_type_identity(declared) == expected
-    assert (
-        user_type_identity(exp.DataType.build(declared, dialect="postgres", udt=True)) == expected
-    )
+    cast = parse_query(f"SELECT CAST(NULL AS {declared})", "postgresql").tree.expressions[0]
+    assert user_type_identity(declared) == user_type_identity(cast.to) == expected
 
 
 @pytest.mark.parametrize(

@@ -10,6 +10,7 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
+from sidewit import __version__
 from sidewit.application.runtime import get_history, get_llm_provider, get_store
 from sidewit.config import get_settings
 from sidewit.main import create_app
@@ -47,6 +48,7 @@ async def connect(app):
             async with ClientSession(streams[0], streams[1], read_timeout_seconds=5) as session:
                 initialized = await session.initialize()
                 assert initialized.server_info.name == "Sidewit"
+                assert initialized.server_info.version == __version__
                 yield session
 
 
@@ -165,14 +167,47 @@ async def test_explicit_no_auth(mcp_app, monkeypatch):
         assert response.status_code == 200, response.text
 
 
+ALLOWED = {
+    "SIDEWIT_MCP_ALLOWED_HOSTS": '["Mcp.Example.com", "localhost", "localhost:*"]',
+    "SIDEWIT_MCP_ALLOWED_ORIGINS": '["https://Client.example.com", "http://localhost:*"]',
+}
+
+
 @pytest.mark.parametrize(
-    "headers,status",
+    ("settings", "headers", "status"),
     [
-        ({"Host": "attacker.example"}, 421),
-        ({"Origin": "https://attacker.example"}, 403),
+        ({}, {"Host": "localhost"}, 200),
+        ({}, {"Host": "attacker.example"}, 421),
+        ({}, [("Host", "localhost"), ("Host", "attacker.example")], 421),
+        ({}, {"Origin": "https://attacker.example"}, 403),
+        ({}, {"Origin": "null"}, 403),
+        (ALLOWED, {"Host": "MCP.example.COM"}, 200),
+        (ALLOWED, {"Host": "mcp.example.com:8443"}, 421),
+        (ALLOWED, {"Host": "localhost:8443"}, 200),
+        (ALLOWED, {"Host": "localhost:evil"}, 421),
+        (ALLOWED, {"Origin": "https://client.example.com"}, 200),
+        (ALLOWED, {"Origin": "https://client.example.com:8443"}, 403),
+        (ALLOWED, {"Origin": "http://client.example.com"}, 403),
+        (ALLOWED, {"Origin": "http://LOCALHOST:5173"}, 200),
+        (ALLOWED, {"Origin": "http://localhost.attacker.example"}, 403),
+        (
+            ALLOWED,
+            [("Origin", "http://localhost:1"), ("Origin", "https://attacker.example")],
+            403,
+        ),
+        (
+            {"SIDEWIT_MCP_ALLOWED_HOSTS": '["*"]', "SIDEWIT_MCP_ALLOWED_ORIGINS": '["*"]'},
+            {"Host": "any.example", "Origin": "https://any.example"},
+            200,
+        ),
+        # The lists of the REST API do not open the MCP endpoint.
+        ({"SIDEWIT_ALLOWED_HOSTS": '["*"]'}, {"Host": "attacker.example"}, 421),
     ],
 )
-async def test_host_and_origin_validation(mcp_app, headers, status):
+async def test_host_and_origin_validation(mcp_app, monkeypatch, settings, headers, status):
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    get_settings.cache_clear()
     async with (
         mcp_app.router.lifespan_context(mcp_app),
         httpx.AsyncClient(
@@ -188,6 +223,10 @@ async def test_host_and_origin_validation(mcp_app, headers, status):
             "/mcp", headers=headers, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
         )
         assert response.status_code == status
+        if status != 200:
+            code = "host_not_allowed" if status == 421 else "origin_not_allowed"
+            assert response.json()["error"] == code
+            assert "SIDEWIT_MCP_ALLOWED_" in response.json()["message"]
 
 
 async def test_discovery_and_deterministic_invoke_share_rest_store(mcp_app, seed):

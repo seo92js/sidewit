@@ -1,23 +1,28 @@
 # SQL function policy
 
-Sidewit checks every function expression against a closed allowlist, including functions
-inside subqueries, CTEs and FROM sources. The check applies to /validate, generated SQL,
+Sidewit checks every function and operator against closed lists, including those inside
+subqueries, CTEs and FROM sources. The check applies to /validate, generated SQL,
 Tool saves and Tool invocations. It is independent of the model and cannot be changed by
 instructions in a question.
 
 Common aggregates, string, numeric, date/time, window and JSON functions are supported.
-The authoritative lists are [POSTGRES_FUNCTIONS and POSTGIS](../backend/sidewit/validation/functions.py),
+The authoritative lists are in [postgres/functions.py](../backend/sidewit/postgres/functions.py),
 written as PostgreSQL function names (for example `unnest`, `json_agg`, `var_pop`,
-`date_trunc`, `string_agg`).
+`date_trunc`, `string_agg`) with the number of arguments they take. A call with any other
+number, such as `lower(a, b)`, is a `sql_parse_error`.
 
 A call is identified by the name PostgreSQL resolves. An unquoted name folds to lower case;
 a quoted name is used exactly as written, so `"lower"(x)` is lower but `"LOWER"(x)` names a
 different (possibly user-defined) function and is rejected. Names SQLGlot understands but
 PostgreSQL does not provide, such as `median` or `timestamp_trunc`, are rejected too.
-A type name followed by parentheses (`uuid(x)`, `varchar(10)`) is treated as a cast.
-SQL syntax and operators that SQLGlot represents as functions (CASE, CAST, COLLATE, ARRAY,
-EXISTS, `->`, `->>`, `#>`, `#>>`, `?`, `@>`, `<@`, `&&`, `~`, `~*`, `^`) are listed separately as
-SYNTAX. The row constructor `ROW(a, b)` is allowed; a quoted `"row"(...)` is a function call.
+`date(x)` and `uuid(x)` are the only types that can be called like a function; write a cast for
+the others. SQL syntax (CASE, CAST, COLLATE, ARRAY, EXISTS, the row constructor `ROW(a, b)`) is no
+function; a quoted `"row"(...)` is a function call.
+
+Operators are listed as `OPERATORS` in the same file: comparison, arithmetic, bit, text matching,
+JSON, containment and distance (`<->`) operators. PostgreSQL reads operator characters without a
+space between them as one operator, so `a|-1` asks for an operator `|-` and is rejected; write
+`a | -1`.
 
 Unknown functions and schema-qualified calls are rejected with function_not_allowed, as are
 casts to object identifier types that look names up in the system catalogs (`regclass`,
@@ -44,18 +49,18 @@ database; Sidewit does not install extensions or verify function signatures.
 ## Strings and time
 
 Dollar-quoted strings participate in the same placeholder and value checks as ordinary
-strings. PostgreSQL escape and Unicode strings (E'...', U&'...') are rejected with
-unsupported_string_literal: decoding them incompletely would permit bypasses. Bind the
+strings. PostgreSQL escape, Unicode and bit strings (E'...', U&'...', B'...', X'...') are rejected
+with unsupported_string_literal: decoding them incompletely would permit bypasses. Bind the
 value as a parameter instead.
 
-Generate continues to reject database-clock expressions. This includes special date words
-in casts, dollar strings and comparisons against known temporal fields, with aliases and
-CTE lineage, and literals PostgreSQL reads as dates because another operand is one
-(`greatest(created_at, 'today')`, `ARRAY[created_at, 'today']`, a UNION column). Supplied string parameters containing special date words are checked when
-used as dates, including through nested casts, COALESCE, CASE and scalar subqueries.
-Computed text whose date interpretation cannot be verified, such as
-`('to' || 'day')::date`, is rejected with relative_time_unverifiable. Supply an absolute
-date/date-time parameter instead. Ordinary text such as name = 'today' remains valid.
+Generate continues to reject database-clock expressions. This includes the special date words
+`now`, `today`, `tomorrow` and `yesterday` wherever PostgreSQL reads the text as a date: in casts,
+and where a constant or string parameter takes the type of a date it is used with (a comparison,
+`greatest(created_at, 'today')`, `ARRAY[created_at, 'today']`, a UNION column), also through
+aliases, CTEs and subqueries. Text that the query puts together is rejected with
+relative_time_unverifiable if it could spell one of the words, such as `('to' || 'day')::date`;
+`(year || '-01-01')::date` is fine. Supply an absolute date/date-time parameter instead. Ordinary
+text such as name = 'today' remains valid. The rules are in [the specification](SPEC.md#72-policies-and-checks).
 Saved Tools retain the existing default policy that permits clock functions.
 
 ## Upgrade and execution boundary

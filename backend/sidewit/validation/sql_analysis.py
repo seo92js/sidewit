@@ -27,11 +27,13 @@ from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.scope import Scope, ScopeType, traverse_scope
 
 from sidewit.domain.dialect import unbounded_text, user_type_identity
+from sidewit.postgres.functions import POSTGRES_FUNCTIONS
 from sidewit.sql import AnalysisBudget
 from sidewit.validation.output_names import output_name
 
 FieldRef = tuple[str, str]
-Source = exp.Expression | Scope
+Source = exp.Table | Scope
+ColumnRef = tuple[Source, int]  # an item of FROM and the position of its column
 
 
 class SqlAnalysisError(Exception):
@@ -43,8 +45,6 @@ class OutputColumn:
     name: str
     scope: Scope
     expression: exp.Expression | None  # None: no traceable expression (VALUES, column list)
-    # For an aliased join `(a JOIN b) AS j`: the field the column carries, already resolved.
-    origin: FieldRef | None = None
 
 
 @dataclass(frozen=True)
@@ -53,7 +53,21 @@ class JoinedColumn:
     none when every side is opaque (an unknown table or function)."""
 
     name: str
-    aliases: tuple[str, ...]
+    origins: tuple[tuple[str, int], ...]  # items by alias, and the position in each
+    source: str | None  # the item PostgreSQL reads it from; None: any (FULL JOIN)
+
+    @property
+    def aliases(self) -> tuple[str, ...]:
+        return tuple(alias for alias, _ in self.origins)
+
+
+@dataclass(frozen=True)
+class FunctionValue:
+    """What a column of a function in FROM has the values of."""
+
+    scope: Scope
+    expression: exp.Expression
+    elements: bool  # unnest(expression)
 
 
 @dataclass(frozen=True)
@@ -79,58 +93,11 @@ def unwrap_preserving(node: exp.Expression) -> tuple[exp.Expression, bool]:
             return node, text_cast
 
 
-def selected(scope: Scope) -> dict[str, Source]:
-    """Sources in this scope's FROM/JOIN. `Scope.sources` also contains every CTE visible to
-    the scope, which must not take part in column resolution."""
-    try:
-        sources = {
-            name: _renamed_reference(node, source)
-            for name, (node, source) in scope.selected_sources.items()
-        }
-    except OptimizeError as e:
-        raise SqlAnalysisError(str(e)) from e
-    if _is_aliased_join(scope):
-        # sqlglot omits the first table of `(a JOIN b ...) AS j` from the join's scope.
-        sources.setdefault(scope.expression.alias_or_name, scope.expression)
-    return sources
-
-
-_RENAMED = "sidewit_renamed_scope"
-
-
-def _renamed_reference(node: exp.Expression, source: Source) -> Source:
-    """`FROM cte AS x(a, b)` renames the CTE's first columns for this reference only. The
-    CTE's scope is shared by every reference, so a reference with a column list gets its own
-    copy carrying those names (cached, so analysis caches keyed by scope hold)."""
-    if not isinstance(source, Scope) or not isinstance(node, exp.Table):
-        return source
-    alias = node.args.get("alias")
-    if not isinstance(alias, exp.TableAlias) or not alias.columns:
-        return source
-    # Cached on the CTE's scope (which lives as long as one analysis), keyed by reference.
-    copies = source.__dict__.setdefault(_RENAMED, {})
-    if id(node) not in copies:
-        renamed = copy.copy(source)
-        renamed.__dict__.pop(_RENAMED, None)
-        renamed.reference_columns = [c.name for c in alias.columns]
-        copies[id(node)] = (node, renamed)  # holding node keeps its id unique
-    return copies[id(node)][1]
-
-
 def from_clause(scope: Scope) -> tuple[exp.Expression, list[exp.Join]] | None:
-    """(first item, joins) of a SELECT's FROM or of an aliased join `(a JOIN b) AS j`."""
-    expression = scope.expression
-    if isinstance(expression, exp.Select):
-        from_ = expression.args.get("from_")
-        return None if from_ is None else (from_.this, expression.args.get("joins") or [])
-    if _is_aliased_join(scope):
-        return expression, expression.args["joins"]
-    return None
-
-
-def _is_aliased_join(scope: Scope) -> bool:
-    expression = scope.expression
-    return isinstance(expression, exp.Table) and bool(expression.args.get("joins"))
+    """(first item, joins) of a SELECT's FROM."""
+    select = scope.expression
+    from_ = select.args.get("from_") if isinstance(select, exp.Select) else None
+    return None if from_ is None else (from_.this, select.args.get("joins") or [])
 
 
 @dataclass(frozen=True)
@@ -181,27 +148,12 @@ def _concat(envs: list[Env]) -> Env:
     )
 
 
-def _unparenthesized(item: exp.Expression) -> exp.Expression:
-    """The FROM item inside redundant parentheses: `((a JOIN b ON ...))`, `((t))`. Each
-    level is an unaliased Subquery; a parenthesized query keeps its own parentheses."""
-    while (
-        isinstance(item, exp.Subquery)
-        and not item.alias
-        and (isinstance(item.this, exp.Subquery) or not isinstance(item.this, exp.Query))
-    ):
-        item = item.this
-    return item
-
-
 def _join_tree(item: exp.Expression) -> tuple[exp.Expression, list[exp.Join]] | None:
-    """`(a JOIN b ON ...)`: sqlglot nests the joins under the first table, at any depth of
-    parentheses. With an alias, `(a JOIN b) AS j` is one item instead (its own scope; a and
-    b are hidden outside)."""
-    inner = _unparenthesized(item)
-    if inner is item or isinstance(inner, exp.Subquery):
-        return None
-    joins = inner.args.get("joins") or []
-    return (inner, joins) if joins else None
+    """`(a JOIN b ON ...)`: a Subquery of its first item, under which sqlglot nests the
+    joins. (sql.py makes `(a JOIN b ON ...) AS j` a query.)"""
+    first = item.this if isinstance(item, exp.Subquery) else None
+    is_join = isinstance(first, exp.Subquery) or not isinstance(first, exp.Query | None)
+    return (first, first.args["joins"]) if is_join else None
 
 
 def _is_comma(join: exp.Join) -> bool:
@@ -222,19 +174,23 @@ class SqlAnalysis:
         self.string_fields = string_fields
         self.user_types = user_types or {}
         self.budget = AnalysisBudget()
-        self._fields: dict[tuple[int, int, bool], FieldRef | None] = {}
+        self._fields: dict[tuple[int, int, bool], frozenset[FieldRef | None]] = {}
         self._field_cycles = 0
+        # `FROM cte AS x(a, b)`, by id of that table: the CTE's scope as this reference has it.
+        self._references: dict[int, Scope] = {}
+        self._reference_names: dict[int, list[str]] = {}  # by id of the scope: `a` and `b`
         _check_with_names(ast)
-        try:
-            self.scopes = traverse_scope(ast)
-            for scope in self.scopes:
-                selected(scope)  # duplicate aliases fail before any policy checks
-        except OptimizeError as e:
-            raise SqlAnalysisError(str(e)) from e
+        self.scopes = traverse_scope(ast)
         self._roots = {id(scope.expression): scope for scope in self.scopes}
-        self._owners: dict[int, Scope | None] = {}  # id(expression) -> scope of its children
+        self._owners: dict[int, Scope | None] = {**self._roots}  # by id of a node above
+        for scope in self.scopes:
+            self._link_recursion(scope)
+            self.selected(scope)  # duplicate aliases fail before any policy checks
         _check_scoped(ast, self._roots)
         self._outputs: dict[int, list[OutputColumn] | None] = {}
+        # The columns that a `*` stands for, by id of their expression in `_outputs`: with
+        # `SELECT id, id` in FROM, `*` has two of one name.
+        self._expanded: dict[int, list[ColumnRef]] = {}
         self._joined: dict[int, _FromState] = {}
         for values in ast.find_all(exp.Values):
             if len({len(row.expressions) for row in values.expressions}) > 1:
@@ -251,41 +207,15 @@ class SqlAnalysis:
             # width; computing its outputs checks that.
             if isinstance(select, exp.SetOperation):
                 self.outputs(scope)
-            self._check_positions(scope)
         self._check_scalar_subqueries(ast)
 
-    def _check_positions(self, scope: Scope) -> None:
-        """`ORDER BY 2` / `GROUP BY 2` / `DISTINCT ON (2)` must name a select-list position,
-        as in PostgreSQL."""
-        query = scope.expression
-        clauses = [query.args.get("order")]
-        if isinstance(query, exp.Select):
-            clauses.append(query.args.get("group"))
-            distinct = query.args.get("distinct")
-            on = distinct.args.get("on") if isinstance(distinct, exp.Distinct) else None
-            clauses.append(on if isinstance(on, exp.Tuple) else None)
-        outputs = None
-        for clause in clauses:
-            for item in clause.expressions if clause else []:
-                item = item.this if isinstance(item, exp.Ordered) else item
-                if not (isinstance(item, exp.Literal) and item.is_int):
-                    continue
-                if outputs is None:
-                    outputs = self.outputs(scope)
-                    if outputs is None or any(
-                        u.args.get("offset") for u in query.find_all(exp.Unnest)
-                    ):
-                        return  # unknown star expansion, or WITH ORDINALITY's extra column
-                position = int(item.this)
-                if not 1 <= position <= len(outputs):
-                    kind = (
-                        "ORDER BY"
-                        if isinstance(clause, exp.Order)
-                        else "GROUP BY"
-                        if isinstance(clause, exp.Group)
-                        else "DISTINCT ON"
-                    )
-                    raise SqlAnalysisError(f"{kind} position {position} is not in the select list.")
+    def _link_recursion(self, scope: Scope) -> None:
+        """sqlglot stands an empty scope of its first arm in for a recursive query where that
+        reads itself: no name resolves there. It reads all of the query."""
+        for name, source in scope.sources.items():
+            if isinstance(source, Scope) and self._roots[id(source.expression)] is not source:
+                query = source.expression.find_ancestor(exp.SetOperation)
+                scope.sources[name] = self._roots[id(query)]
 
     def _check_scalar_subqueries(self, ast: exp.Expression) -> None:
         """PostgreSQL's column counts for subqueries used as values: a scalar subquery,
@@ -298,23 +228,17 @@ class SqlAnalysis:
                     if isinstance(query, exp.Select | exp.SetOperation):
                         self._expect_width(query, 1)
                 continue
-            parent = node.parent
-            query = _innermost_query(node)
-            if query is None or isinstance(parent, _ANY_WIDTH) or parent is None:
+            parent, query = node.parent, node.this
+            if not isinstance(query, exp.Select | exp.SetOperation):
                 continue
-            if isinstance(parent, exp.In):
-                if parent.args.get("query") is node:
-                    self._expect_width(query, _row_width(parent.this))
-            elif isinstance(parent, exp.Any | exp.All):
-                comparison = parent.parent
-                if isinstance(comparison, exp.Binary):
-                    other = comparison.this if comparison.expression is parent else None
-                    self._expect_width(query, _row_width(other) if other is not None else 1)
-            elif isinstance(parent, exp.Binary):
-                other = parent.expression if parent.this is node else parent.this
-                self._expect_width(query, _row_width(other))
-            else:
-                self._expect_width(query, 1)
+            if parent is None or isinstance(parent, _ANY_WIDTH):
+                continue
+            compared = parent.parent if isinstance(parent, exp.Any | exp.All) else parent
+            on_the_right = isinstance(parent, exp.Any | exp.All) or (
+                node.arg_key in {"query", "expression"}  # IN (SELECT ...), = (SELECT ...)
+                and isinstance(parent, exp.In | exp.Binary)
+            )
+            self._expect_width(query, _row_width(compared.this) if on_the_right else 1)
 
     def _expect_width(self, query: exp.Expression, width: int) -> None:
         scope = self._roots.get(id(query))
@@ -330,21 +254,11 @@ class SqlAnalysis:
         query has a scope (_check_scoped); None only for a node outside any query."""
         path = []
         current = node.parent
-        owner: Scope | None = None
-        while current is not None:
-            key = id(current)
-            if key in self._owners:
-                owner = self._owners[key]
-                break
-            if key in self._roots:
-                owner = self._owners[key] = self._roots[key]
-                break
-            path.append(key)
-            if isinstance(current, exp.Select | exp.SetOperation):
-                break  # unscoped query
+        while current is not None and id(current) not in self._owners:
+            path.append(id(current))
             current = current.parent
-        for key in path:
-            self._owners[key] = owner
+        owner = None if current is None else self._owners[id(current)]
+        self._owners.update(dict.fromkeys(path, owner))
         return owner
 
     def owned(self, scope: Scope, *types: type[exp.Expression]) -> Iterator[exp.Expression]:
@@ -355,36 +269,60 @@ class SqlAnalysis:
 
     # columns ----------------------------------------------------------------------------
 
+    def selected(self, scope: Scope) -> dict[str, Source]:
+        """Sources in this scope's FROM/JOIN. `Scope.sources` also contains every CTE visible
+        to the scope, which must not take part in column resolution."""
+        try:
+            sources = scope.selected_sources
+        except OptimizeError as e:
+            raise SqlAnalysisError(str(e)) from e
+        return {name: self._reference(node, source) for name, (node, source) in sources.items()}
+
+    def _reference(self, node: exp.Expression, source: Source) -> Source:
+        """`FROM cte AS x(a, b)` renames the CTE's first columns for this reference only. The
+        CTE's scope is shared by every reference, so this one gets a copy of its own."""
+        names = _alias_columns(node) if isinstance(node, exp.Table) else []
+        if not names or not isinstance(source, Scope):
+            return source
+        if id(node) not in self._references:
+            reference = self._references[id(node)] = copy.copy(source)
+            self._reference_names[id(reference)] = names
+        return self._references[id(node)]
+
     def source_names(self, source: Source) -> list[str] | None:
         """Column names a FROM source exposes, or None when they cannot be known."""
         if isinstance(source, Scope):
             outputs = self.outputs(source)
-            return None if outputs is None else [c.name for c in outputs]
-        if isinstance(source, exp.Table):
-            alias = source.args.get("alias")
-            renamed = (
-                [c.name for c in alias.columns]
-                if isinstance(alias, exp.TableAlias) and alias.columns
-                else []
-            )
-            if isinstance(source.this, exp.Identifier):
-                # Unknown Context tables are reported as unknown_resource by the caller.
-                stored = self.tables.get(source.name)
-                if stored is None:
-                    return None
-                if len(renamed) > len(stored):
-                    raise SqlAnalysisError(
-                        f"Table '{source.name}' has {len(stored)} columns but "
-                        f"{len(renamed)} column aliases."
-                    )
-                # `orders AS o(x, s)` renames the first columns; the rest keep their names.
-                return renamed + stored[len(renamed) :]
-            if renamed:
-                return renamed
-            # PostgreSQL's scalar generate_series exposes its function/table alias as a column.
-            if isinstance(source.this, exp.GenerateSeries | exp.ExplodingGenerateSeries):
-                return [source.alias_or_name or "generate_series"]
-        return None
+            given = self._given_names(source)
+            if outputs is None:
+                return given or None
+            return _renamed([c.name for c in outputs], given, "The query")
+        if not isinstance(source.this, exp.Identifier):
+            return function_columns(source)
+        # Unknown Context tables are reported as unknown_resource by the caller.
+        stored = self.tables.get(source.name)
+        return None if stored is None else _renamed_columns(source, stored)
+
+    def _given_names(self, scope: Scope) -> list[str]:
+        """The column names that `WITH r(n) AS ...` or `AS q(a, b)` gives to a query, for those
+        who read it."""
+        holder = scope.expression.parent
+        own = _alias_columns(holder) if isinstance(holder, exp.CTE | exp.Subquery) else []
+        own = own or list(scope.outer_columns)
+        # `FROM cte AS x(a)` renames the first columns again, over the CTE's own list.
+        reference = self._reference_names.get(id(scope), [])
+        return reference + own[len(reference) :]
+
+    def only_column(self, source: Source) -> str | None:
+        """Of a function that returns one value: `e` of `jsonb_array_elements(items) AS e` is
+        that value, not a row."""
+        item = source.expression if isinstance(source, Scope) else source
+        if not isinstance(item, exp.Unnest) and not (
+            isinstance(item, exp.Table) and isinstance(item.this, exp.Func)
+        ):
+            return None
+        names = function_columns(item) or [item.alias]
+        return names[0] if len(names) == 1 else None
 
     # names and positions -----------------------------------------------------------------
 
@@ -405,7 +343,7 @@ class SqlAnalysis:
     def find_source(self, scope: Scope, alias: str, node: exp.Expression) -> Source | None:
         """The source `alias` names where `node` (in `scope`) can see it."""
         for current, env in self.reachable(scope, node):
-            source = selected(current).get(alias)
+            source = self.selected(current).get(alias)
             if source is not None and (env is None or alias in env.aliases):
                 return source
         return None
@@ -461,15 +399,13 @@ class SqlAnalysis:
         child, parent = node, node.parent
         while parent is not None and child is not select:
             if isinstance(parent, exp.Join):
-                info = state.joins.get(id(parent))
-                if child is parent.this:
-                    if info is None:  # an item after a comma
-                        return state.before(state.comma_group[id(parent)])
-                    if info.side in ("RIGHT", "FULL"):
-                        return state.before(info.group)
-                    return _concat([state.before(info.group), info.left])
-                if info is not None:
+                if (info := state.joins.get(id(parent))) is None:  # an item after a comma
+                    return state.before(state.comma_group[id(parent)])
+                if child is not parent.this:
                     return info.on
+                if info.side in ("RIGHT", "FULL"):
+                    return state.before(info.group)
+                return _concat([state.before(info.group), info.left])
             elif isinstance(parent, exp.From):
                 return Env(frozenset(), [], False)  # the first FROM item sees nothing
             child, parent = parent, parent.parent
@@ -486,7 +422,7 @@ class SqlAnalysis:
         clause = from_clause(scope)
         if clause is None:
             return state
-        sources = selected(scope)
+        sources = self.selected(scope)
         first, joins = clause
         group_joins: list[exp.Join] = []
         for join in [*joins, None]:
@@ -524,26 +460,12 @@ class SqlAnalysis:
     ) -> Env:
         # The first table of a parenthesized join carries its joins but is a plain item.
         if (tree := _join_tree(expression)) is not None:
-            return self._tree_env(tree[0], tree[1], sources, group, state)
-        expression = _unparenthesized(expression)
+            return self._tree_env(*tree, sources, group, state)
         alias = expression.alias_or_name
         source = sources.get(alias)
         names = self.source_names(source) if source is not None else None
-        columns = [JoinedColumn(n, (alias,)) for n in names or []]
+        columns = [JoinedColumn(n, ((alias, i),), alias) for i, n in enumerate(names or [])]
         return Env(frozenset({alias}), columns, names is None)
-
-    def _aliased_join_outputs(self, scope: Scope) -> list[OutputColumn]:
-        sources = selected(scope)
-        env = self._from(scope).all()
-        columns = []
-        for column in env.columns:
-            origins = {
-                self._source_field(sources[alias], column.name, frozenset(), False)
-                for alias in column.aliases
-            }
-            origin = origins.pop() if len(origins) == 1 else None
-            columns.append(OutputColumn(column.name, scope, None, origin))
-        return columns
 
     @staticmethod
     def _join_columns(
@@ -564,12 +486,14 @@ class SqlAnalysis:
                 state.problems.append(UsingProblem(name, "left", bool(left_matches)))
             elif not right.opaque and len(right_matches) != 1:
                 state.problems.append(UsingProblem(name, "right", bool(right_matches)))
-            left_origins = tuple(a for c in left_matches for a in c.aliases)
-            right_origins = tuple(a for c in right_matches for a in c.aliases)
+            left_origins = tuple(o for c in left_matches for o in c.origins)
+            right_origins = tuple(o for c in right_matches for o in c.origins)
             if left_origins and right_origins:
-                state.equalities.append((join, name, left_origins, right_origins))
-            origins = left_origins + right_origins
-            merged.append(JoinedColumn(name, origins))
+                sides = [tuple(alias for alias, _ in o) for o in (left_origins, right_origins)]
+                state.equalities.append((join, name, *sides))
+            side = right_matches if join.side == "RIGHT" else left_matches
+            source = side[0].source if len(side) == 1 and join.side != "FULL" else None
+            merged.append(JoinedColumn(name, left_origins + right_origins, source))
         return (
             merged
             + [c for c in left.columns if c.name not in using]
@@ -577,45 +501,32 @@ class SqlAnalysis:
         )
 
     def outputs(self, scope: Scope) -> list[OutputColumn] | None:
-        """Output columns of a derived table, CTE or set operation; None when unknown."""
+        """Output columns of a query by the names they have in it (ORDER BY can use those);
+        None when unknown."""
         key = id(scope)
         if key not in self._outputs:
-            self._outputs[key] = self._compute_outputs(scope)
+            columns = self._outputs[key] = self._compute_outputs(scope)
+            for arm in scope.set_operation_scopes[1:]:  # may read `scope`, if that is recursive
+                others = self.outputs(arm)
+                if columns is not None and others is not None and len(others) != len(columns):
+                    raise SqlAnalysisError(
+                        "Set operation arms must have the same number of columns."
+                    )
         return self._outputs[key]
 
     def _compute_outputs(self, scope: Scope) -> list[OutputColumn] | None:
         expression = scope.expression
-        columns: list[OutputColumn] | None
         if isinstance(expression, exp.SetOperation):
-            arms = [self.outputs(s) for s in scope.set_operation_scopes]
-            columns = arms[0] if arms else None
-            if columns is not None and any(
-                arm is not None and len(arm) != len(columns) for arm in arms[1:]
-            ):
-                raise SqlAnalysisError("Set operation arms must have the same number of columns.")
-        elif isinstance(expression, exp.Values):
+            return self.outputs(scope.set_operation_scopes[0])
+        if isinstance(expression, exp.Values):
             width = len(expression.expressions[0].expressions) if expression.expressions else 0
-            columns = [OutputColumn(f"column{i + 1}", scope, None) for i in range(width)]
-        elif isinstance(expression, exp.Select):
-            columns = self._select_outputs(scope, expression)
-        elif isinstance(expression, exp.Lateral) and scope.subquery_scopes:
-            columns = self.outputs(scope.subquery_scopes[0])
-        elif isinstance(expression, exp.Table) and expression.args.get("joins"):
-            columns = self._aliased_join_outputs(scope)
-        else:
-            columns = None  # table function (unnest, jsonb_each, ...): known only by name list
-        aliases = _column_aliases(scope)
-        if aliases:
-            if columns is None:
-                return [OutputColumn(name, scope, None) for name in aliases]
-            if len(aliases) > len(columns):
-                raise SqlAnalysisError("Output alias list has more names than the query columns.")
-            names = aliases + [c.name for c in columns[len(aliases) :]]
-            columns = [
-                OutputColumn(n, c.scope, c.expression, c.origin)
-                for n, c in zip(names, columns, strict=True)
-            ]
-        return columns
+            return [OutputColumn(f"column{i + 1}", scope, None) for i in range(width)]
+        if isinstance(expression, exp.Select):
+            return self._select_outputs(scope, expression)
+        if isinstance(expression, exp.Lateral) and scope.subquery_scopes:
+            return self.outputs(scope.subquery_scopes[0])
+        names = function_columns(expression)  # unnest(...)
+        return None if names is None else [OutputColumn(n, scope, None) for n in names]
 
     def _select_outputs(self, scope: Scope, select: exp.Select) -> list[OutputColumn] | None:
         columns: list[OutputColumn] = []
@@ -625,142 +536,267 @@ class SqlAnalysis:
                 continue
             if isinstance(projection, exp.Column) and projection.table:
                 # alias.*: every column of that one item, merged USING columns included.
-                source = selected(scope).get(projection.table)
+                alias = projection.table
+                source = self.selected(scope).get(alias)
                 names = self.source_names(source) if source is not None else None
                 if names is None:
                     return None
-                columns.extend(
-                    OutputColumn(n, scope, exp.column(n, table=projection.table, quoted=True))
-                    for n in names
-                )
-                continue
-            joined, opaque = self.joined_columns(scope)
-            if opaque:
-                return None  # SELECT * over an opaque source
-            columns.extend(OutputColumn(c.name, scope, _column_ref(c)) for c in joined)
+                found = [JoinedColumn(n, ((alias, i),), alias) for i, n in enumerate(names)]
+            else:
+                found, opaque = self.joined_columns(scope)
+                if opaque:
+                    return None  # SELECT * over an opaque source
+            for column in found:
+                reference = _column_ref(column)
+                self._expanded[id(reference)] = self._origins(scope, column)
+                columns.append(OutputColumn(column.name, scope, reference))
         return columns
+
+    def named_outputs(self, scope: Scope) -> list[OutputColumn]:
+        """The output columns of a query, or only the written ones when a `*` has others that
+        cannot be known."""
+        outputs = self.outputs(scope)
+        if outputs is not None:
+            return outputs
+        query = scope.expression
+        written = query.expressions if isinstance(query, exp.Select) else []
+        return [
+            OutputColumn(output_name(projection) or "", scope, projection) for projection in written
+        ]
+
+    def same_value(self, columns: list[OutputColumn]) -> bool:
+        """Whether PostgreSQL has the same expression for all these outputs of one SELECT, as
+        for `id`, `o.id` and the `id` of `*`."""
+        first, *others = [self._qualified(column) for column in columns]
+        return first is not None and all(other == first for other in others)
+
+    def _qualified(self, column: OutputColumn) -> exp.Expression | None:
+        """The expression of an output, with its FROM columns written in full. None if that does
+        not tell which column it is: `*` can have two with one name."""
+        if column.expression is None:
+            return None
+        full = column.expression.copy()
+        for part in full.find_all(exp.Identifier):
+            part.set("quoted", False)  # names are as stored
+        nodes = zip(column.expression.find_all(exp.Column), full.find_all(exp.Column), strict=True)
+        for original, name in nodes:
+            if self.scope_of(original) not in (column.scope, None):
+                continue
+            matches, _ = self.candidates(column.scope, None, name.name)
+            if name.table:
+                matches = [match for match in matches if name.table in match.aliases]
+            if len(matches) > 1:
+                return None
+            if name.table:
+                continue
+            if matches:
+                if matches[0].source is not None:
+                    name.set("table", exp.to_identifier(matches[0].source))
+                continue
+            source = self.find_source(column.scope, name.name, original)
+            if source is not None and (only := self.only_column(source)):
+                name.set("table", name.this)
+                name.set("this", exp.to_identifier(only))
+        return full.unalias().unnest()
 
     # lineage ----------------------------------------------------------------------------
 
-    def field(
+    def column_sources(self, scope: Scope, column: exp.Column) -> list[ColumnRef]:
+        """What a reference reads: a column of one FROM item, or of each that JOIN USING merged.
+        Empty if that cannot be known: the name is ambiguous (reported by the validator) or
+        may be one of an opaque item."""
+        if (expanded := self._expanded.get(id(column))) is not None:
+            return expanded
+        if column.table:
+            source = self.find_source(scope, column.table, column)
+            names = self.source_names(source) if source is not None else None
+            if names is None or names.count(column.name) != 1:
+                return []
+            return [(source, names.index(column.name))]
+        opaque = False
+        for current, env in self.reachable(scope, column):
+            matches, opaque = self.candidates(current, env, column.name)
+            if matches:
+                return self._origins(current, matches[0]) if len(matches) == 1 else []
+            if opaque:
+                break
+        source = self.find_source(scope, column.name, column)
+        if source is None or not self.only_column(source):
+            return []
+        # `u` of `unnest(days) AS u` is opaque itself, as the array could hold rows.
+        return [] if opaque and self.source_names(source) is not None else [(source, 0)]
+
+    def _origins(self, scope: Scope, column: JoinedColumn) -> list[ColumnRef]:
+        sources = self.selected(scope)
+        return [(sources[alias], position) for alias, position in column.origins]
+
+    def stored_field(self, column: ColumnRef) -> FieldRef | None:
+        """The field behind a column of a Context table, also if renamed (`orders AS o(x)`)."""
+        source, position = column
+        if not isinstance(source, exp.Table) or not isinstance(source.this, exp.Identifier):
+            return None
+        stored = self.tables.get(source.name) or []
+        return (source.name, stored[position]) if position < len(stored) else None
+
+    def function_value(self, column: ColumnRef) -> FunctionValue | None:
+        """The call that a column of a function in FROM comes from. None for the number WITH
+        ORDINALITY adds, a further column of an array's rows and any other column."""
+        source, position = column
+        item = source.expression if isinstance(source, Scope) else source
+        scope = self.scope_of(item)
+        if scope is None or not isinstance(item, exp.Table | exp.Unnest):
+            return None
+        for function in _functions(item):
+            if isinstance(function, exp.Unnest):
+                if position < len(function.expressions):
+                    return FunctionValue(scope, function.expressions[position], True)
+                position -= len(function.expressions)
+            else:
+                width = len(OUTPUT_PARAMETERS.get(output_name(function.this), [""]))
+                if position < width:
+                    return FunctionValue(scope, function.this, False)
+                position -= width
+        return None
+
+    def written(self, column: ColumnRef) -> list[tuple[Scope, exp.Expression] | None]:
+        """What a column of a query is: an expression in its scope, or one of each arm of a set
+        operation and each row of VALUES. None where that cannot be known."""
+        source, position = column
+        query = source.expression if isinstance(source, Scope) else None
+        if isinstance(query, exp.Lateral) and source.subquery_scopes:
+            return self.written((source.subquery_scopes[0], position))
+        if isinstance(query, exp.SetOperation):
+            arms = source.set_operation_scopes
+            return [written for arm in arms for written in self.written((arm, position))]
+        if isinstance(query, exp.Values):
+            return [(source, row.expressions[position]) for row in query.expressions]
+        outputs = self.outputs(source) if query is not None else None
+        output = outputs[position] if outputs and position < len(outputs) else None
+        if output is None or output.expression is None:
+            return [None]
+        return [(output.scope, output.expression)]
+
+    def field(self, scope: Scope, node: exp.Expression) -> FieldRef | None:
+        """The Context field whose value `node` carries unchanged, or None (computed value,
+        opaque or ambiguous source). Only value-preserving wrappers are followed
+        (unwrap_preserving). A merged USING column or one of a set operation keeps a domain
+        only when every side or arm is that field."""
+        origins = self._origin_fields(scope, node)
+        return next(iter(origins)) if len(origins) == 1 else None
+
+    def _origin_fields(
         self,
         scope: Scope,
         node: exp.Expression,
-        seen: frozenset[tuple[int, str, str]] = frozenset(),
+        seen: frozenset[tuple[int, int, bool]] = frozenset(),
         text_cast: bool = False,
-    ) -> FieldRef | None:
-        """The Context field whose value `node` carries unchanged, or None (computed value,
-        opaque or ambiguous source, recursive reference). Only value-preserving wrappers are
-        followed (unwrap_preserving)."""
+    ) -> frozenset[FieldRef | None]:
+        """The fields whose values `node` may carry; None stands for any other value."""
         self.budget.consume()
         node, crossed = unwrap_preserving(node)
         text_cast = text_cast or crossed
         if isinstance(node, exp.Cast) and (identity := user_type_identity(node.to)) is not None:
-            origin = self.field(scope, node.this, seen, text_cast)
-            return (
+            return frozenset(
                 origin if origin is not None and self.user_types.get(origin) == identity else None
+                for origin in self._origin_fields(scope, node.this, seen, text_cast)
             )
         if not isinstance(node, exp.Column) or node.is_star:
-            return None
-        marker = (id(scope), node.table, node.name)
-        if marker in seen:
-            self._field_cycles += 1
-            return None  # recursive CTE: no single origin
+            return frozenset({None})
         # Visibility can differ between ON/LATERAL/projection positions in one scope.
         key = (id(scope), id(node), text_cast)
+        if key in seen:
+            self._field_cycles += 1
+            return frozenset()  # a recursive query hands on values of its other arms
         if key in self._fields:
             return self._fields[key]
         cycles = self._field_cycles
-        result = self._resolve_field(scope, node, seen | {marker}, text_cast)
+        columns = self.column_sources(scope, node)
+        origins = {
+            origin
+            for column in columns
+            for origin in self._column_fields(column, seen | {key}, text_cast)
+        }
+        result = frozenset(origins if columns else {None})
         # Cycle-cut results depend on the traversal path. Reuse only acyclic proofs.
         if cycles == self._field_cycles:
             self._fields[key] = result
         return result
 
-    def _resolve_field(
-        self,
-        scope: Scope,
-        node: exp.Column,
-        seen: frozenset[tuple[int, str, str]],
-        text_cast: bool,
-    ) -> FieldRef | None:
-        if node.table:
-            source = self.find_source(scope, node.table, node)
-            return (
-                None if source is None else self._source_field(source, node.name, seen, text_cast)
-            )
-        for current, env in self.reachable(scope, node):
-            matches, opaque = self.candidates(current, env, node.name)
-            if len(matches) > 1 or (not matches and opaque):
-                return None  # ambiguous (reported by the validator) or possibly opaque
-            if matches:
-                sources = selected(current)
-                origins = {
-                    self._source_field(sources[alias], node.name, seen, text_cast)
-                    for alias in matches[0].aliases
-                }
-                # A merged USING column keeps a domain only when every side is that field.
-                return origins.pop() if len(origins) == 1 else None
-        return None
+    def _column_fields(
+        self, column: ColumnRef, seen: frozenset[tuple[int, int, bool]], text_cast: bool
+    ) -> Iterator[FieldRef | None]:
+        if (field := self.stored_field(column)) is not None:
+            yield None if text_cast and field not in self.string_fields else field
+            return
+        for written in self.written(column):
+            if written is None:
+                yield None
+            else:
+                yield from self._origin_fields(*written, seen, text_cast)
 
-    def _source_field(
-        self,
-        source: Source,
-        name: str,
-        seen: frozenset[tuple[int, str, str]],
-        text_cast: bool,
-    ) -> FieldRef | None:
-        if isinstance(source, exp.Table):
-            names = self.source_names(source) if isinstance(source.this, exp.Identifier) else None
-            if names is None or names.count(name) != 1:
-                return None
-            # The stored field behind a possibly renamed column (`orders AS o(x)`).
-            ref = (source.name, self.tables[source.name][names.index(name)])
-            return None if text_cast and ref not in self.string_fields else ref
-        if not isinstance(source, Scope):
-            return None
-        outputs = self.outputs(source)
-        matches = [i for i, c in enumerate(outputs or []) if c.name == name]
-        if len(matches) != 1:
-            return None  # unknown, opaque or ambiguous output (reported by the validator)
-        return self._arm_field(source, matches[0], seen, text_cast)
 
-    def _arm_field(
-        self,
-        scope: Scope,
-        index: int,
-        seen: frozenset[tuple[int, str, str]],
-        text_cast: bool,
-    ) -> FieldRef | None:
-        """A set-operation value keeps its domain only when every arm reads the same field.
-        `A UNION B UNION C` nests as `(A UNION B) UNION C`, so arms are followed down."""
-        if not isinstance(scope.expression, exp.SetOperation):
-            return self._output_field(self.outputs(scope), index, seen, text_cast)
-        origins = {
-            self._arm_field(arm, index, seen, text_cast) for arm in scope.set_operation_scopes
-        }
-        return origins.pop() if len(origins) == 1 else None
+# Functions that return a row, or a value with a name of its own.
+_ROW_FUNCTIONS = {"json_each", "jsonb_each"}
+OUTPUT_PARAMETERS = {
+    **dict.fromkeys(_ROW_FUNCTIONS, ["key", "value"]),
+    **dict.fromkeys(("json_array_elements", "jsonb_array_elements"), ["value"]),
+}
 
-    def _output_field(
-        self,
-        outputs: list[OutputColumn] | None,
-        index: int,
-        seen: frozenset[tuple[int, str, str]],
-        text_cast: bool,
-    ) -> FieldRef | None:
-        if outputs is None or index >= len(outputs):
+
+def function_columns(item: exp.Expression) -> list[str] | None:
+    """The columns of a function in FROM, which PostgreSQL names after the alias or the
+    function; None when they cannot be known: unnest without a list of names, as its array may
+    hold rows, and a function outside the policy."""
+    given = _alias_columns(item)
+    ordinality = bool(item.args.get("ordinality") or item.args.get("offset"))
+    parts = _functions(item)
+    names: list[str] = []
+    unnested = False
+    for part in parts:
+        if isinstance(part, exp.Unnest):
+            unnested = True
+            names += ["unnest"] * len(part.expressions)
+            continue
+        name = output_name(part.this)  # None: syntax of its own, such as EXTRACT
+        one = item.alias if len(parts) == 1 else name
+        if one is None or name not in POSTGRES_FUNCTIONS | {None}:
+            return given or None
+        names += OUTPUT_PARAMETERS.get(name, [one])
+    if unnested:
+        if not given:
             return None
-        output = outputs[index]
-        if output.origin is not None:
-            return None if text_cast and output.origin not in self.string_fields else output.origin
-        if output.expression is None:
-            return None
-        return self.field(output.scope, output.expression, seen, text_cast)
+        names += ["unnest"] * (len(given) - ordinality - len(names))
+    return _renamed_columns(item, names + ["ordinality"] * ordinality)
+
+
+def _functions(item: exp.Expression) -> list[exp.Expression]:
+    """The functions of `ROWS FROM (a(), b())`, or the only one."""
+    return [item] if isinstance(item, exp.Unnest) or item.this else item.args["rows_from"]
+
+
+def _alias_columns(item: exp.Expression) -> list[str]:
+    """`x` and `s` of `orders AS o(x, s)`."""
+    alias = item.args.get("alias")
+    names = [column.name for column in alias.columns] if isinstance(alias, exp.TableAlias) else []
+    # Of `unnest(a) WITH ORDINALITY AS t(x, n)`, sqlglot keeps `n` apart.
+    last = item.args.get("offset") if isinstance(item, exp.Unnest) else None
+    return [*names, last.name] if isinstance(last, exp.Identifier) else names
+
+
+def _renamed_columns(item: exp.Expression, names: list[str]) -> list[str]:
+    return _renamed(names, _alias_columns(item), f"'{item.alias_or_name}'")
+
+
+def _renamed(names: list[str], given: list[str], what: str) -> list[str]:
+    """`orders AS o(x, s)` renames the first columns; the rest keep their names."""
+    if len(given) > len(names):
+        raise SqlAnalysisError(f"{what} has {len(names)} columns but {len(given)} column aliases.")
+    return given + names[len(given) :]
 
 
 # Positions where a parenthesized query may return any number of columns.
 _ANY_WIDTH = (
-    exp.Subquery,  # the inner level of ((SELECT ...))
+    exp.Subquery,  # the first item of ((SELECT ...) a JOIN b ON ...)
     exp.SetOperation,  # (SELECT a, b) UNION (SELECT c, d)
     exp.From,
     exp.Join,
@@ -770,39 +806,21 @@ _ANY_WIDTH = (
 )
 
 
-def _innermost_query(node: exp.Subquery) -> exp.Expression | None:
-    inner = node.this
-    while isinstance(inner, exp.Subquery):
-        inner = inner.this
-    return inner if isinstance(inner, exp.Select | exp.SetOperation) else None
-
-
 def _row_width(node: exp.Expression) -> int:
-    """Elements of a row operand: `(a, b)` and `ROW(a, b)` have two, anything else one."""
+    """Elements of a row operand: `(a, b)` has two, anything else one."""
     node = node.unnest()
-    if isinstance(node, exp.Tuple):
-        return len(node.expressions)
-    if (
-        isinstance(node, exp.Anonymous)
-        and not isinstance(node.this, exp.Identifier)
-        and node.name.lower() == "row"
-    ):
-        return len(node.expressions)
-    return 1
+    return len(node.expressions) if isinstance(node, exp.Tuple) else 1
 
 
 def _check_scoped(ast: exp.Expression, roots: dict[int, Scope]) -> None:
     """Fail closed on queries sqlglot builds no scope for: their names could not be checked.
-    They occur in a set operation's ORDER BY/LIMIT/OFFSET/FETCH, an aliased join's ON and a
-    LATERAL VALUES list."""
+    They occur in a set operation's ORDER BY/LIMIT/OFFSET/FETCH."""
     for query in ast.find_all(exp.Select, exp.SetOperation):
         if id(query) not in roots:
             raise SqlAnalysisError(
                 "Sidewit cannot check a subquery in the ORDER BY/LIMIT/OFFSET/FETCH of a "
-                "UNION, INTERSECT or EXCEPT, in the ON of an aliased join, or in a LATERAL "
-                "VALUES list. Wrap the set operation in a derived table "
-                "(SELECT * FROM (...) u LIMIT ...), move the join condition to WHERE, or use "
-                "LATERAL (SELECT ...)."
+                "UNION, INTERSECT or EXCEPT. Wrap the set operation in a derived table: "
+                "SELECT * FROM (...) u LIMIT ...."
             )
 
 
@@ -812,28 +830,6 @@ def _check_with_names(ast: exp.Expression) -> None:
         for name in names:
             if names.count(name) > 1:
                 raise SqlAnalysisError(f"WITH query name '{name}' is specified more than once.")
-    for table in ast.find_all(exp.Table):
-        if table.this is None and not table.alias:
-            # `ROWS FROM (...)`: sqlglot gives an unnamed one no name to resolve columns by.
-            raise SqlAnalysisError("Give ROWS FROM (...) an alias, e.g. ROWS FROM (...) AS t(x).")
-
-
-def _column_aliases(scope: Scope) -> list[str]:
-    """Column alias list (`WITH r(n) AS ...`, `AS q(a, b)`) naming this query's outputs. An
-    arm of a set operation takes the list of the whole operation; sqlglot resolves a
-    recursive CTE's self-reference to an arm, which must still see the CTE's names."""
-    expression = scope.expression
-    while isinstance(expression.parent, exp.SetOperation):
-        expression = expression.parent
-    holder = expression.parent
-    alias = holder.args.get("alias") if isinstance(holder, exp.CTE | exp.Subquery) else None
-    if isinstance(alias, exp.TableAlias) and alias.columns:
-        own = [c.name for c in alias.columns]
-    else:
-        own = list(scope.outer_columns)
-    # `FROM cte AS x(a)` renames the first columns again, over the CTE's own list.
-    reference = getattr(scope, "reference_columns", None) or []
-    return reference + own[len(reference) :]
 
 
 def _column_ref(column: JoinedColumn) -> exp.Column:

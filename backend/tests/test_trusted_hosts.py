@@ -53,11 +53,16 @@ def test_ports_must_be_ascii_digits():
     assert not host_allowed("localhost:\u00b2", LOOPBACK_HOSTS)
 
 
-def test_setting_is_normalised():
-    settings = Settings(allowed_hosts=[" Sidewit.Example.com ", "localhost:*", "*"])
-    assert settings.allowed_hosts == ["sidewit.example.com", "localhost:*", "*"]
+HOST_LISTS = ["allowed_hosts", "mcp_allowed_hosts"]
 
 
+@pytest.mark.parametrize("setting", HOST_LISTS)
+def test_setting_is_normalised(setting):
+    settings = Settings(**{setting: [" Sidewit.Example.com ", "localhost:*", "*"]})
+    assert getattr(settings, setting) == ["sidewit.example.com", "localhost:*", "*"]
+
+
+@pytest.mark.parametrize("setting", HOST_LISTS)
 @pytest.mark.parametrize(
     "bad",
     [
@@ -71,9 +76,30 @@ def test_setting_is_normalised():
         ["sidewit.example.com/api"],
     ],
 )
-def test_entries_that_could_never_match_are_rejected(bad):
+def test_entries_that_could_never_match_are_rejected(setting, bad):
     with pytest.raises(ValidationError):
-        Settings(allowed_hosts=bad)
+        Settings(**{setting: bad})
+
+
+def test_origins_are_normalised_and_may_be_empty():
+    origins = [" https://Client.Example.com ", "http://localhost:*", "http://[::1]:3000", "*"]
+    assert Settings(mcp_allowed_origins=origins).mcp_allowed_origins == [
+        *["https://client.example.com", "http://localhost:*", "http://[::1]:3000", "*"]
+    ]
+    assert Settings(mcp_allowed_origins=[]).mcp_allowed_origins == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        *["", "client.example.com", "localhost:*", "https://", "https://client.example.com/"],
+        *["https://client.example.com/app", "https://*.example.com", "https://a b"],
+        *["https://client.example.com:*:*", "://client.example.com", "null"],
+    ],
+)
+def test_origins_that_could_never_match_are_rejected(bad):
+    with pytest.raises(ValidationError):
+        Settings(mcp_allowed_origins=[bad])
 
 
 async def test_rebound_hosts_are_refused_on_rest_and_web_routes(client):

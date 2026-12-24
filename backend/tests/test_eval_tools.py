@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from sidewit.domain.context import ContextDefinition
 from sidewit.domain.operation import SqlOperation
-from sidewit.eval.analysis import analyze
+from sidewit.eval.analysis import Parameter, analyze
 from sidewit.eval.cases import GoldenCase, load_suite
 from sidewit.eval.runner import EvalSetupError, _sync_context, _sync_tools, run_suite
 from sidewit.eval.scoring import score_operation
@@ -204,8 +204,8 @@ def test_tool_step_omitted_input_must_stay_guarded(tool_suite):
 def test_array_input_comparisons_are_membership_constraints(tool_suite, statement, op):
     definition: ContextDefinition = tool_suite.context.definition
     facts = analyze(statement, "postgresql", definition)
-    assert [(c.field, c.op, c.parameter) for c in facts.comparisons] == [
-        ("workshops.category", op, "xs")
+    assert [read.comparisons for read in facts.reads] == [
+        {("workshops.category", op, (Parameter("xs"),))}
     ]
 
 
@@ -285,7 +285,7 @@ def test_invalid_or_repeated_suite_tools_are_rejected(tmp_path, tool_suite):
 )
 def test_other_quantified_comparisons_are_not_membership(tool_suite, statement):
     facts = analyze(statement, "postgresql", tool_suite.context.definition)
-    assert not any(c.op in {"in", "not in"} for c in facts.comparisons)
+    assert facts.tests == {("workshops.category", "other", (Parameter("xs"),))}
 
 
 def test_forbidden_parameter_values_are_found_inside_arrays(tool_suite):

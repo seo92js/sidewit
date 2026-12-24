@@ -17,7 +17,8 @@ export function ValueListInput({
   onChange,
 }: {
   values: readonly ScalarValue[] | null | undefined;
-  type: ParamType;
+  /** Null: not known (see ScalarInput). */
+  type: ParamType | null;
   label: string;
   disabled?: boolean;
   /** Hide "Add value" once the list holds this many values. */

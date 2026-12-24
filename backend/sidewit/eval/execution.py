@@ -18,14 +18,12 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
-from sqlglot import Dialect
-from sqlglot.errors import SqlglotError
-from sqlglot.tokens import TokenType
 
 from sidewit.domain.operation import SqlOperation
-from sidewit.domain.params import InputType, element_type, is_array_type
+from sidewit.domain.params import InputType, element_type, is_array_type, parse_date_time
 from sidewit.eval.cases import GoldenCase
 from sidewit.eval.runner import EvalSetupError, ExecutionComparison
+from sidewit.postgres.tokens import Lexer
 
 _MAX_ROWS = 1000
 _PARAM_TYPES = {
@@ -228,20 +226,13 @@ def _unmatched(expected: list[_Expected], actual: list[list[tuple[Any, ...]]]) -
 
 def _bindable(statement: str, names: Iterable[str]) -> str:
     """The statement for SQLAlchemy's text(), which would bind any `:word`, also inside
-    string literals, dollar quotes and comments. Like the validator, find placeholders with
-    the PostgreSQL tokenizer: a `:` token directly followed by a declared parameter name.
-    Every other colon is escaped (`\\:`, which text() turns back into `:`)."""
-    try:
-        tokens = Dialect.get_or_raise("postgres").tokenize(statement)
-    except SqlglotError as e:
-        raise ValueError("SQL could not be tokenized.") from e
-    declared = set(names)
+    string literals, dollar quotes and comments. Every colon that does not start a declared
+    placeholder is escaped (`\\:`, which text() turns back into `:`)."""
+    declared = {f":{name}" for name in names}
     placeholders = {
-        colon.start
-        for colon, name in zip(tokens, tokens[1:], strict=False)
-        if colon.token_type == TokenType.COLON
-        and name.start == colon.end + 1
-        and statement[name.start : name.end + 1] in declared
+        token.start
+        for token in Lexer(statement)
+        if token.kind == "parameter" and token.text in declared
     }
     return "".join(
         "\\:" if char == ":" and index not in placeholders else char
@@ -265,8 +256,9 @@ def _convert(value: Any, kind: InputType) -> Any:
     if kind == "date":
         return date.fromisoformat(value)
     if kind == "date-time":
-        # Sidewit accepts lowercase t/z (RFC 3339); fromisoformat rejects a lowercase z.
-        return datetime.fromisoformat(value.upper())
+        if (instant := parse_date_time(value)) is None:
+            raise ValueError("date-time parameter value must be an RFC 3339 date-time.")
+        return instant
     if kind == "number":
         return Decimal(str(value))
     return value

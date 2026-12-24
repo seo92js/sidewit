@@ -9,13 +9,12 @@ from collections import Counter
 from typing import Any
 
 from sqlglot import exp
-from sqlglot.errors import SqlglotError
 
 from sidewit.domain.context import ContextDefinition, value_key
-from sidewit.domain.dialect import Dialect, to_sqlglot
+from sidewit.domain.dialect import Dialect
 from sidewit.domain.issue import Issue
 from sidewit.domain.params import InputType
-from sidewit.sql import parse_sql
+from sidewit.sql import parse_query
 from sidewit.validation.sql_validator import ValidationResult, analyze_sql_operation
 
 
@@ -37,6 +36,8 @@ def apply_value_aliases(
     if not aliases or not parameters:
         return parameters, []
     analysis = analyze_sql_operation(statement, dialect, definition, parameter_types)
+    if not analysis.parameter_fields:
+        return parameters, []
     uses = _value_uses(statement, dialect)
     result = dict(parameters)
     warnings: list[Issue] = []
@@ -61,20 +62,15 @@ def apply_value_aliases(
 def _value_uses(statement: str, dialect: Dialect) -> Counter[str]:
     """Occurrences of each placeholder, not counting null tests (`CAST(:x AS text) IS NULL`
     guards an optional input without using its value)."""
-    try:
-        statements = [st for st in parse_sql(statement, to_sqlglot(dialect)) if st]
-    except (SqlglotError, RecursionError):
-        return Counter()
     uses: Counter[str] = Counter()
-    for tree in statements:
-        for node in tree.find_all(exp.Placeholder):
-            outer: exp.Expression = node
-            while isinstance(outer.parent, exp.Cast | exp.Paren):
-                outer = outer.parent
-            parent = outer.parent
-            if isinstance(parent, exp.Is) and isinstance(parent.expression, exp.Null):
-                continue
-            uses[node.name] += 1
+    for node in parse_query(statement, dialect).tree.find_all(exp.Placeholder):
+        outer: exp.Expression = node
+        while isinstance(outer.parent, exp.Cast | exp.Paren):
+            outer = outer.parent
+        parent = outer.parent
+        if isinstance(parent, exp.Is) and isinstance(parent.expression, exp.Null):
+            continue
+        uses[node.name] += 1
     return uses
 
 

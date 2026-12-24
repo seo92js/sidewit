@@ -6,6 +6,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from sidewit.application.generate import GenerateOk
+from sidewit.domain.operation import step_id
 from sidewit.eval.cases import Expectations, SuiteContext
 from sidewit.eval.scoring import Failure, score_operation
 from sidewit.generation.tool_plan import PlannedToolOperation
@@ -22,7 +23,7 @@ def score_plan(
     failures = []
     errors = []
     for index, step in enumerate(plan.operations, start=1):
-        if step.id != f"step_{index}":
+        if step.id != step_id(index):
             failures.append(Failure(expectation="steps", detail="Invalid or duplicate step IDs."))
         if not step.validation.valid:
             failures.append(

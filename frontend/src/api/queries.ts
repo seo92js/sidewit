@@ -66,6 +66,16 @@ async function getItem<T>(collection: Collection, id: string): Promise<T> {
   }
 }
 
+/**
+ * Lists feed pickers and summaries (names, versions, counts), so a number the browser cannot
+ * keep exactly in one item must not hide the others. Editing loads the item itself (`getItem`),
+ * which still refuses such numbers.
+ */
+async function getList<T>(collection: "contexts" | "tools"): Promise<T[]> {
+  const options = { inexactNumbers: true };
+  return (await request<ListResponse<T>>("GET", `/${collection}`, undefined, options)).items;
+}
+
 function isHealth(value: unknown): value is Health {
   const health = value as Partial<Health> | null;
   return typeof health?.status === "string" && typeof health.storage === "string";
@@ -89,21 +99,8 @@ export function useHealth() {
 
 // Contexts ---------------------------------------------------------------------------
 
-/**
- * The Context list feeds pickers and summaries (names, versions, counts, metric ids), so a
- * number the browser cannot keep exactly in one Context must not hide every Context. Editing
- * loads the Context itself (`useContextDetail`), which still refuses such numbers.
- */
 export function useContexts() {
-  return useQuery({
-    queryKey: keys.contexts,
-    queryFn: async () =>
-      (
-        await request<ListResponse<Context>>("GET", "/contexts", undefined, {
-          inexactNumbers: true,
-        })
-      ).items,
-  });
+  return useQuery({ queryKey: keys.contexts, queryFn: () => getList<Context>("contexts") });
 }
 
 export function useContextDetail(id: string | undefined) {
@@ -203,10 +200,7 @@ export function useGeneration(id: string | undefined) {
 // Tools ------------------------------------------------------------------------------
 
 export function useTools() {
-  return useQuery({
-    queryKey: keys.tools,
-    queryFn: async () => (await request<ListResponse<Tool>>("GET", "/tools")).items,
-  });
+  return useQuery({ queryKey: keys.tools, queryFn: () => getList<Tool>("tools") });
 }
 
 export function useTool(id: string | undefined) {

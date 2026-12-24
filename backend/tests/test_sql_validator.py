@@ -1,6 +1,7 @@
 import pytest
 
 from sidewit.domain.context import ContextDefinition
+from sidewit.domain.operation import MAX_STATEMENT_CHARACTERS
 from sidewit.validation.sql_validator import (
     DEFAULT_POLICY,
     GENERATE_POLICY,
@@ -145,8 +146,19 @@ def test_valid_query_shapes(sql):
 # syntax ---------------------------------------------------------------------------------
 
 
-def test_sql_parse_error():
-    result = validate("SELEC amount FROM orders")
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELEC amount FROM orders",
+        "SELECT\u3000amount FROM orders",  # a wide space is a letter to PostgreSQL
+        "SELECT amount FROM orders LIMIT 5, 10",
+        "SELECT `amount` FROM orders",
+        "SELECT TOP 5 amount FROM orders",
+        "SELECT amount FROM orders QUALIFY row_number() OVER () = 1",
+    ],
+)
+def test_sql_parse_error(sql):
+    result = validate(sql)
     assert_only_error(result, "sql_parse_error")
     assert result.checks == ["syntax"]
 
@@ -189,10 +201,24 @@ def test_non_select_statements_not_allowed(sql):
         "SELECT id INTO backup FROM orders",
         "SELECT id FROM orders FOR UPDATE",
         "SELECT id FROM orders FOR SHARE",
+        "(SELECT id FROM orders) FOR UPDATE",
+        "(SELECT id FROM orders FOR UPDATE)",
+        "SELECT id FROM (SELECT id FROM orders FOR NO KEY UPDATE) o",
+        "WITH o AS (SELECT id FROM orders FOR KEY SHARE) SELECT id FROM o",
+        "SELECT id FROM orders WHERE id IN (SELECT order_id FROM payments FOR SHARE)",
+        "SELECT id FROM orders UNION ALL (SELECT id FROM payments FOR UPDATE)",
+        "SELECT id FROM (SELECT id INTO backup FROM orders) o",
+        "SELECT id INTO TEMP backup FROM orders UNION SELECT id FROM payments",
     ],
 )
 def test_select_with_side_effects_not_allowed(sql):
-    assert "statement_not_allowed" in error_codes(validate(sql))
+    assert_only_error(validate(sql), "statement_not_allowed")
+
+
+def test_a_statement_that_is_too_long_is_not_read():
+    result = validate("SELECT id FROM orders" + " " * MAX_STATEMENT_CHARACTERS)
+    assert_only_error(result, "sql_parse_error")
+    assert result.checks == ["syntax"]
 
 
 # resources ------------------------------------------------------------------------------
@@ -361,9 +387,32 @@ def test_placeholder_in_literal():
     assert result.errors[1].ref == "days"
 
 
-@pytest.mark.parametrize("literal", ["env:prod", "10:30:00", "a::b", "http://x", "key: value"])
+@pytest.mark.parametrize(
+    ("sql", "params"),
+    [
+        ("SELECT id FROM orders WHERE status LIKE '%:word%'", {"word": "string"}),
+        ("SELECT id FROM orders WHERE status = ':word'", {}),
+        ("SELECT id FROM orders WHERE created_at >= '2026-01-01'::date - ':n days'::interval", {}),
+        ("SELECT id FROM orders WHERE created_at >= DATE ':day'", {}),
+        ("SELECT id FROM orders WHERE created_at >= CAST('2026-01-:day' AS timestamptz)", {}),
+    ],
+)
+def test_text_meant_as_a_placeholder_is_reported(sql, params):
+    assert "placeholder_in_literal" in error_codes(validate(sql, params))
+
+
+@pytest.mark.parametrize(
+    "literal",
+    ["env:prod", "10:30:00", "a::b", "http://x", "key: value", '{"active":true,"by":null}']
+    + ["see :other", "(:other)"],
+)
 def test_colons_in_ordinary_literals_are_not_placeholders(literal):
-    assert_valid(validate(f"SELECT id FROM orders WHERE status = '{literal}'"))
+    assert_valid(
+        validate(
+            f"SELECT id FROM orders WHERE status = '{literal}' AND id > :other_id",
+            {"other_id": "integer"},
+        )
+    )
 
 
 # undeclared_parameter / unused_parameter ------------------------------------------------

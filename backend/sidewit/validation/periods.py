@@ -13,11 +13,11 @@ from collections.abc import Iterable, Sequence
 from sqlglot import exp
 
 from sidewit.domain.issue import Issue
-from sidewit.validation.comparisons import FLIPPED, NODES, _negated, comparisons
+from sidewit.validation.comparisons import FLIPPED, NODES, comparisons, is_negated
 
 # One entry per placeholder occurrence: (operator as a bound, compared expression, id of the
 # condition it filters by), or None when that occurrence is not such a bound.
-_Use = tuple[str, str, int] | None
+_Use = tuple[str, exp.Expression, int] | None
 
 
 def period_usage_issues(ast: exp.Expression, parameters: Sequence[tuple[str, str]]) -> list[Issue]:
@@ -73,27 +73,23 @@ def period_inputs(ast: exp.Expression, names: Iterable[str]) -> list[tuple[str, 
 
 
 def _bound_uses(ast: exp.Expression) -> defaultdict[str, list[_Use]]:
-    found: dict[int, tuple[str, str, int]] = {}
+    found: dict[int, _Use] = {}
     for node in ast.find_all(*NODES):
         condition = _filter_condition(node)
         if condition is None:
             continue
-        if isinstance(node, exp.Between) and _negated(node):
-            # NOT BETWEEN a AND b is `x < a OR x > b`: neither side alone bounds the range.
-            for placeholder in node.find_all(exp.Placeholder):
-                found[id(placeholder)] = ("", "", 0)
-            continue
+        if isinstance(node, exp.Between) and is_negated(node):
+            continue  # NOT BETWEEN a AND b is `x < a OR x > b`: neither side bounds the range
         for c in comparisons(node):
-            if c.right is None or c.column is not None:
-                continue
+            if c.right is None or c.left.parent is not node:
+                continue  # in a row: `(id, x) >= (5, :start)` has any x where id is 6
             for bound, other, op in ((c.right, c.left, c.op), (c.left, c.right, FLIPPED[c.op])):
                 placeholder = _placeholder(bound)
                 if placeholder is not None and _placeholder(other) is None:
-                    if id(placeholder) in found:
-                        # One occurrence in several comparisons (a row comparison): no bound.
-                        found[id(placeholder)] = ("", "", 0)
+                    if id(placeholder) in found:  # BETWEEN SYMMETRIC: as low and as high
+                        found[id(placeholder)] = None
                     else:
-                        found[id(placeholder)] = (op, other.sql(), condition)
+                        found[id(placeholder)] = (op, other, condition)
     uses: defaultdict[str, list[_Use]] = defaultdict(list)
     for placeholder in ast.find_all(exp.Placeholder):
         uses[placeholder.this].append(found.get(id(placeholder)))
@@ -127,7 +123,7 @@ def _only(uses: list[_Use], op: str) -> bool:
     return bool(uses) and all(use is not None and use[0] == op for use in uses)
 
 
-def _bounded(uses: list[_Use]) -> frozenset[tuple[str, int]]:
+def _bounded(uses: list[_Use]) -> frozenset[tuple[exp.Expression, int]]:
     """(compared expression, condition) pairs: a start and its end must bound the same."""
     return frozenset((use[1], use[2]) for use in uses if use is not None)
 

@@ -8,14 +8,19 @@ columns or query shape, add the statements that motivated it here.
 """
 
 import asyncio
+import re
+from random import Random
 
+import asyncpg
 import pytest
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from sidewit.domain.context import ContextDefinition
 from sidewit.validation.sql_validator import validate_sql_operation
+from tests.random_sql import listed
 
 SCHEMA = "sidewit_parity"
 DDL = f"""
@@ -50,6 +55,8 @@ CONTEXT = ContextDefinition.model_validate(
 VALUE_RULES = {"value_not_allowed", "value_unverifiable"}
 
 STATEMENTS = [
+    "SELECT q.now FROM (SELECT now() FROM orders) q",
+    "SELECT length(name) FROM customers ORDER BY length",
     # JOIN USING / NATURAL
     "SELECT * FROM orders o JOIN customers c USING (id) "
     "UNION ALL SELECT o.id, status, flag, amount, tags, customer_id, name FROM orders o, customers",
@@ -283,7 +290,204 @@ STATEMENTS = [
     # an array operand of ANY is a subquery only when written as one
     "SELECT 1 FROM orders WHERE status = ANY('{ACTIVE}')",
     "SELECT 1 FROM orders WHERE status = ANY((SELECT 'ACTIVE'))",
+    # a join under one name hides its tables, also from the subqueries of the query around it
+    "SELECT * FROM (orders o JOIN customers c ON c.id IN (SELECT id FROM customers)) AS j",
+    "SELECT * FROM (orders o JOIN customers c ON c.id IN (SELECT bogus FROM customers)) AS j",
+    "SELECT * FROM (customers c JOIN orders o ON o.id = (SELECT c.id)) AS j",
+    "SELECT j.status FROM (orders o JOIN customers c ON true) AS j",
+    "SELECT o.status FROM (orders o JOIN customers c ON true) AS j",
+    "SELECT j.id FROM (orders o JOIN customers c ON true) AS j",
+    "SELECT j.id FROM (orders o JOIN customers c USING (id)) AS j",
+    "SELECT x FROM (orders o JOIN customers c ON true) AS j(x)",
+    # VALUES is a query like any other
+    "VALUES (1, 'a'), (2, 'b') ORDER BY column2",
+    "VALUES (1, 'a'), (2, 'b') ORDER BY column3",
+    "SELECT 1 FROM orders o JOIN LATERAL (VALUES ((SELECT max(id) FROM customers))) v(x) ON true",
+    "SELECT 1 FROM orders o JOIN LATERAL (VALUES (o.id)) v(x) ON v.x = o.id",
+    "SELECT 1 FROM orders o JOIN (VALUES (o.id)) v(x) ON true",
+    "SELECT 1 FROM orders WHERE id IN (VALUES (1), (2))",
+    "SELECT 1 FROM orders WHERE id IN (VALUES (1, 2))",
+    "SELECT 1 FROM orders WHERE (id, status) IN (VALUES (1, 'ACTIVE'))",
+    "SELECT id FROM orders UNION VALUES (1) ORDER BY id",
+    "SELECT id FROM orders UNION VALUES (1, 2)",
+    "WITH v(a, b) AS (VALUES (1, 'x')) SELECT a, b FROM v",
+    "WITH v AS (VALUES (1, 'x')) SELECT column1, column3 FROM v",
 ]
+
+# The same with the code of Sidewit's error (None: valid), so also checked without a database.
+VERDICTS = {
+    # a constant in ORDER BY, GROUP BY and DISTINCT ON is a position
+    "SELECT id, status FROM orders ORDER BY (2)": None,
+    "SELECT id, status FROM orders ORDER BY 2, 3": "sql_analysis_error",
+    "SELECT id, status FROM orders ORDER BY (3)": "sql_analysis_error",
+    "SELECT id, status FROM orders ORDER BY -1": "sql_analysis_error",
+    "SELECT id, status FROM orders ORDER BY 1.5": "sql_analysis_error",
+    "SELECT id, status FROM orders ORDER BY 99999999999": "sql_analysis_error",
+    "SELECT id, status FROM orders ORDER BY 'id'": "sql_analysis_error",
+    "SELECT id, status FROM orders ORDER BY NULL": "sql_analysis_error",
+    # since PostgreSQL 15; to 14, TRUE is 't'::bool
+    "SELECT id, status FROM orders ORDER BY TRUE": "sql_analysis_error",
+    "SELECT id FROM orders GROUP BY id, FALSE": "sql_analysis_error",
+    "SELECT id FROM orders GROUP BY 'id'": "sql_analysis_error",
+    "SELECT DISTINCT ON ('id') id FROM orders": "sql_analysis_error",
+    "SELECT status, count(*) FROM orders GROUP BY ROLLUP (1)": None,
+    "SELECT status, count(*) FROM orders GROUP BY CUBE (1, (3))": "sql_analysis_error",
+    "SELECT status, count(*) FROM orders GROUP BY GROUPING SETS ((1), (3), ())": (
+        "sql_analysis_error"
+    ),
+    "SELECT * FROM orders o JOIN customers c USING (id) ORDER BY 7": None,
+    "SELECT * FROM orders o JOIN customers c USING (id) ORDER BY 8": "sql_analysis_error",
+    # any other expression is not, nor is one in a window or an aggregate function
+    "SELECT id, status FROM orders ORDER BY 5::int": None,
+    "SELECT id, status FROM orders ORDER BY NOT TRUE": None,
+    "SELECT row_number() OVER (ORDER BY 5) FROM orders": None,
+    "SELECT string_agg(status, ',' ORDER BY 5) FROM orders": None,
+    # a name in ORDER BY and DISTINCT ON is an output column first, then one of FROM
+    "SELECT id AS status FROM orders ORDER BY status": None,
+    "SELECT id AS status, amount AS status FROM orders ORDER BY status": "ambiguous_field",
+    "SELECT DISTINCT ON (status) id AS status, amount AS status FROM orders": "ambiguous_field",
+    "SELECT id AS x FROM orders ORDER BY amount": None,
+    "SELECT id AS x FROM orders o, customers c ORDER BY id": "ambiguous_field",
+    "SELECT count(*) AS x, row_number() OVER (ORDER BY x) FROM orders GROUP BY id": "unknown_field",
+    "SELECT id AS x, string_agg(status, ',' ORDER BY x) FROM orders GROUP BY id": "unknown_field",
+    # an output written twice is one
+    "SELECT id, id FROM orders ORDER BY id": None,
+    "SELECT o.id, id FROM orders o ORDER BY id": None,
+    "SELECT (id), id AS id FROM orders ORDER BY id": None,
+    "SELECT *, id FROM orders ORDER BY id": None,
+    "SELECT o.*, o.id FROM orders o, customers c ORDER BY id": None,
+    "SELECT amount + 1 AS x, amount + 1 AS x FROM orders ORDER BY x": None,
+    "SELECT *, g AS n FROM generate_series(1, 3) AS g(n) ORDER BY n": None,
+    "SELECT *, amount AS id FROM orders ORDER BY id": "ambiguous_field",
+    "SELECT * FROM (SELECT id AS x, id AS x FROM orders) q ORDER BY x": "ambiguous_field",
+    "SELECT amount + 1 AS x, amount + 2 AS x FROM orders ORDER BY x": "ambiguous_field",
+    "SELECT * FROM orders o, customers c ORDER BY id": "ambiguous_field",
+    "SELECT o.id, c.id FROM orders o JOIN customers c ON o.id = c.id ORDER BY id": (
+        "ambiguous_field"
+    ),
+    "SELECT id, o.id FROM orders o JOIN customers c USING (id) ORDER BY id": None,
+    "SELECT id, c.id FROM orders o JOIN customers c USING (id) ORDER BY id": "ambiguous_field",
+    "SELECT id, c.id FROM orders o RIGHT JOIN customers c USING (id) ORDER BY id": None,
+    "SELECT id, o.id FROM orders o FULL JOIN customers c USING (id) ORDER BY id": "ambiguous_field",
+    # a name in GROUP BY is a column of this query's FROM first, then an output column
+    "SELECT count(*) AS status FROM orders GROUP BY status": None,
+    "SELECT count(*) AS name FROM orders GROUP BY name": "sql_analysis_error",
+    "SELECT (SELECT count(*) AS name FROM orders GROUP BY name) FROM customers": (
+        "sql_analysis_error"
+    ),
+    "SELECT o.id FROM orders o, customers c GROUP BY id": "ambiguous_field",
+    # and never something that is computed after grouping
+    "SELECT status, count(*) FROM orders GROUP BY 1, 2": "sql_analysis_error",
+    "SELECT status FROM orders GROUP BY status, max(id)": "sql_analysis_error",
+    "SELECT count(*) + 1 AS n FROM orders GROUP BY (n)": "sql_analysis_error",
+    "SELECT every(flag) AS n FROM orders GROUP BY n": "sql_analysis_error",
+    "SELECT jsonb_agg(id) AS n FROM orders GROUP BY ROLLUP (n)": "sql_analysis_error",
+    "SELECT rank() OVER (ORDER BY id) AS n FROM orders GROUP BY n": "sql_analysis_error",
+    "SELECT id FROM orders GROUP BY id, row_number() OVER ()": "sql_analysis_error",
+    "SELECT (SELECT max(id) FROM customers) AS n FROM orders GROUP BY n": None,
+    # UNION, INTERSECT and EXCEPT are ordered by their output only
+    "SELECT id FROM orders UNION SELECT id FROM customers ORDER BY (1) DESC": None,
+    "SELECT id FROM orders UNION SELECT id AS x FROM customers ORDER BY x": "sql_analysis_error",
+    "SELECT id FROM orders UNION SELECT id FROM customers ORDER BY 'id'": "sql_analysis_error",
+    "SELECT id FROM orders UNION SELECT id FROM customers ORDER BY -id": "sql_analysis_error",
+    "SELECT id, id FROM orders UNION SELECT id, 1 FROM customers ORDER BY id": "ambiguous_field",
+    # parentheses do not make another query of a SELECT
+    "(SELECT id AS x FROM orders) ORDER BY x": None,
+    "(SELECT id FROM orders) ORDER BY status": None,
+    "(SELECT id FROM orders) ORDER BY missing": "unknown_field",
+    "((SELECT id FROM orders)) ORDER BY 2": "sql_analysis_error",
+    # columns of a function in FROM
+    "SELECT key, value FROM jsonb_each('{}')": None,
+    "SELECT k, e.value FROM jsonb_each('{}') AS e(k)": None,
+    "SELECT e.key FROM jsonb_each('{}') AS e(k)": "unknown_field",
+    "SELECT key FROM jsonb_array_elements('[]')": "unknown_field",
+    "SELECT value, e, e.value FROM jsonb_array_elements('[]') AS e": None,
+    "SELECT e.e FROM jsonb_array_elements('[]') AS e": "unknown_field",
+    "SELECT generate_series FROM generate_series(1, 3)": None,
+    "SELECT generate_series FROM generate_series(1, 3) AS g": "unknown_field",
+    "SELECT g, g.g FROM generate_series(1, 3) AS g": None,
+    "SELECT g, g.n FROM generate_series(1, 3) AS g(n)": None,
+    "SELECT g.g FROM generate_series(1, 3) AS g(n)": "unknown_field",
+    "SELECT lower, l FROM lower('A'), lower('B') AS l": None,
+    "SELECT coalesce, date_trunc.date_trunc FROM coalesce(1, 2), date_trunc('day', now())": None,
+    "SELECT ltrim, btrim FROM trim(leading from 'a'), trim('a')": None,
+    "SELECT 1 FROM generate_series(1, 2), generate_series(3, 4)": "sql_analysis_error",
+    "SELECT lower.key, ordinality FROM ROWS FROM (lower('A'), jsonb_each('{}')) "
+    "WITH ORDINALITY": None,
+    "SELECT lower.upper FROM ROWS FROM (lower('A'), upper('b'))": None,
+    "SELECT upper.lower FROM ROWS FROM (lower('A'), upper('b'))": "unknown_resource",
+    "SELECT r.lower, r.upper FROM ROWS FROM (lower('A'), upper('b')) AS r": None,
+    "SELECT u, u.x FROM unnest(ARRAY[1]) AS u(x)": None,
+    "SELECT u.x, y FROM unnest(ARRAY[1], ARRAY['a']) AS u(x, y)": None,
+    "SELECT u.y FROM unnest(ARRAY[1]) AS u(x)": "unknown_field",
+    # WITH ORDINALITY adds one
+    "SELECT g.g, g.ordinality FROM generate_series(1, 3) WITH ORDINALITY AS g": None,
+    "SELECT n, i FROM generate_series(1, 3) WITH ORDINALITY AS g(n, i)": None,
+    "SELECT n, ordinality FROM generate_series(1, 3) WITH ORDINALITY AS g(n)": None,
+    "SELECT g.ordinality FROM generate_series(1, 3) WITH ORDINALITY AS g(n, i)": "unknown_field",
+    "SELECT g.ordinality FROM generate_series(1, 3) AS g": "unknown_field",
+    "SELECT 1 FROM generate_series(1, 3) WITH ORDINALITY AS g(n, i, x)": "sql_analysis_error",
+    "SELECT 1 FROM generate_series(1, 3) AS g(n, i)": "sql_analysis_error",
+    "SELECT key, ordinality FROM jsonb_each('{}') WITH ORDINALITY": None,
+    "SELECT x, ordinality FROM unnest(ARRAY[1]) WITH ORDINALITY AS u(x)": None,
+    "SELECT ordinality FROM unnest(ARRAY[1]) WITH ORDINALITY AS u(x, n)": "unknown_field",
+    "SELECT r.key, r.ordinality FROM ROWS FROM (generate_series(1, 2), jsonb_each('{}')) "
+    "WITH ORDINALITY AS r": None,
+    "SELECT r.n, r.key FROM ROWS FROM (generate_series(1, 2), jsonb_each('{}')) AS r(n, k)": (
+        "unknown_field"
+    ),
+    # a subquery has the columns of the row on the other side of a comparison, or one
+    "SELECT 1 FROM orders WHERE (id, status) = SOME (SELECT 1, 'ACTIVE')": None,
+    "SELECT 1 FROM orders WHERE ROW(id, status) <> ALL (SELECT 1, 'ACTIVE')": None,
+    "SELECT 1 FROM orders WHERE id = SOME (SELECT 1, 2)": "sql_analysis_error",
+    "SELECT 1 FROM orders WHERE id <> ALL (SELECT 1, 2)": "sql_analysis_error",
+    "SELECT 1 FROM orders WHERE (id, status) = ANY (SELECT 1)": "sql_analysis_error",
+    "SELECT 1 FROM orders WHERE (id, id) IN ((SELECT 1, 2), (3, 4))": "sql_analysis_error",
+    "SELECT 1 FROM orders WHERE id IN ((SELECT 1), (SELECT 2))": None,
+    "SELECT 1 FROM orders WHERE (SELECT 1, 2) = (id, id)": "sql_analysis_error",
+    "SELECT 1 FROM orders WHERE (SELECT 1, 2) IS NULL": "sql_analysis_error",
+    # a list of column names is for those who read a query, not for the query itself
+    "WITH t(a) AS (SELECT amount * 2 AS twice FROM orders ORDER BY twice) SELECT a FROM t": None,
+    "WITH t(a) AS (SELECT id FROM orders UNION SELECT id FROM customers ORDER BY id) "
+    "SELECT a FROM t": None,
+    "WITH t(a) AS (SELECT id FROM orders UNION SELECT id FROM customers ORDER BY a) "
+    "SELECT a FROM t": "sql_analysis_error",
+    "SELECT a FROM (SELECT amount * 2 AS twice FROM orders ORDER BY a) q(a)": "unknown_field",
+    "SELECT a, count FROM (SELECT status AS s, count(*) FROM orders GROUP BY s) q(a)": None,
+    "SELECT s FROM (SELECT status AS s, count(*) FROM orders GROUP BY s) q(a)": "unknown_field",
+    "SELECT x FROM (VALUES (1, 2) ORDER BY column1) v(x)": None,
+    "SELECT x FROM (VALUES (1, 2) ORDER BY x) v(x)": "unknown_field",
+    "SELECT l.a FROM orders o, LATERAL (SELECT o.id AS x ORDER BY x) l(a)": None,
+    "SELECT x, status FROM (SELECT id, status FROM orders) t(a) JOIN customers c(x, y) ON a = x": (
+        None
+    ),
+    "WITH t(a) AS (SELECT id, status FROM orders) SELECT x, status FROM t AS u(x)": None,
+    "WITH t(a) AS (SELECT id, status FROM orders) SELECT a FROM t AS u(x)": "unknown_field",
+    "WITH t(a, b) AS (SELECT id FROM orders) SELECT a FROM t": "sql_analysis_error",
+    # a recursive query reads all of itself, by the names of its first arm or of the list
+    "WITH RECURSIVE t AS (SELECT * FROM orders UNION ALL SELECT * FROM t) SELECT flag FROM t": None,
+    "WITH RECURSIVE t AS (SELECT * FROM orders UNION ALL SELECT t.* FROM t WHERE t.missing) "
+    "SELECT id FROM t": "unknown_field",
+    "WITH RECURSIVE t AS (SELECT * FROM orders UNION ALL SELECT *, 1 FROM t) SELECT id FROM t": (
+        "sql_analysis_error"
+    ),
+    "WITH RECURSIVE t(a) AS (SELECT id FROM orders UNION ALL SELECT id FROM t) SELECT a FROM t": (
+        "unknown_field"
+    ),
+    "WITH RECURSIVE t(a) AS (SELECT id FROM orders UNION ALL SELECT y FROM t AS x(y)) "
+    "SELECT a FROM t": None,
+    "WITH RECURSIVE t AS ((SELECT id FROM orders UNION SELECT id FROM customers) "
+    "UNION ALL SELECT t.id FROM t) SELECT id FROM t": None,
+    # names of columns without an alias
+    "SELECT q.ceil FROM (SELECT ceil(amount) FROM orders) q": None,
+    "SELECT q.ceil FROM (SELECT ceiling(amount) FROM orders) q": "unknown_field",
+    "SELECT q.extract FROM (SELECT extract(year FROM current_date) FROM orders) q": None,
+    "SELECT q.now FROM (SELECT current_timestamp FROM orders) q": "unknown_field",
+    "SELECT q.text FROM (SELECT 'a'::text FROM orders) q": None,
+    "SELECT int4 FROM (SELECT 1::int) q": None,
+    "SELECT int FROM (SELECT 1::int) q": "unknown_field",
+    'SELECT "case" FROM (SELECT CASE WHEN true THEN 1 ELSE amount + 1 END FROM orders) q': None,
+}
 
 # PostgreSQL accepts these, but Sidewit cannot check what they read: whole-row references
 # (every column as one value) and subqueries SQLGlot builds no scope for. They are rejected.
@@ -292,28 +496,13 @@ UNCHECKABLE = {
     "SELECT (o).status FROM orders o": "unknown_field",
     "SELECT count(o) FROM orders o WHERE o IS NOT NULL": "unknown_field",
     "SELECT q FROM (SELECT id FROM orders) q": "unknown_field",
+    "SELECT e FROM jsonb_each('{}') AS e": "unknown_field",
+    "SELECT g FROM generate_series(1, 3) WITH ORDINALITY AS g(n)": "unknown_field",
     "SELECT id FROM orders UNION SELECT id FROM orders LIMIT (SELECT max(id) FROM orders)": (
         "sql_analysis_error"
     ),
     "SELECT id FROM orders UNION SELECT id FROM orders OFFSET (SELECT 1)": "sql_analysis_error",
-    "SELECT * FROM (orders o JOIN customers c ON c.id IN (SELECT id FROM customers)) AS j": (
-        "sql_analysis_error"
-    ),
-    "SELECT * FROM (customers c JOIN orders o ON o.id = (SELECT c.id)) AS j": "sql_analysis_error",
-    "SELECT 1 FROM orders o JOIN LATERAL (VALUES ((SELECT max(id) FROM customers))) v(x) "
-    "ON true": "sql_analysis_error",
 }
-
-# PostgreSQL accepts these, but the written name is not certain from the parse tree (ceil and
-# ceiling, now() and CURRENT_TIMESTAMP, cast type names), so references are rejected instead
-# of guessed.
-UNCERTAIN_NAMES = [
-    "SELECT q.ceil FROM (SELECT ceil(amount) FROM orders) q",
-    "SELECT q.now FROM (SELECT now() FROM orders) q",
-    "SELECT q.extract FROM (SELECT extract(year FROM current_date) FROM orders) q",
-    "SELECT q.text FROM (SELECT 'a'::text FROM orders) q",
-    "SELECT length(name) FROM customers ORDER BY length",
-]
 
 
 @pytest.fixture(scope="module")
@@ -329,7 +518,7 @@ def postgres_verdicts(database_url) -> dict[str, str | None]:
                 for statement in filter(None, (s.strip() for s in DDL.split(";"))):
                     await conn.execute(text(statement))
                 await conn.execute(text(f"SET search_path TO {SCHEMA}"))
-                for sql in STATEMENTS + UNCERTAIN_NAMES + list(UNCHECKABLE):
+                for sql in [*STATEMENTS, *VERDICTS, *UNCHECKABLE]:
                     try:
                         await conn.exec_driver_sql("EXPLAIN " + sql)
                         verdicts[sql] = None
@@ -343,7 +532,14 @@ def postgres_verdicts(database_url) -> dict[str, str | None]:
     return asyncio.run(plan_all())
 
 
-@pytest.mark.parametrize("sql", STATEMENTS)
+@pytest.mark.parametrize(("sql", "expected"), (VERDICTS | UNCHECKABLE).items())
+def test_verdict(sql, expected):
+    result = validate_sql_operation(sql, "postgresql", CONTEXT, {})
+    codes = {e.code for e in result.errors} - VALUE_RULES
+    assert codes == ({expected} if expected else set())
+
+
+@pytest.mark.parametrize("sql", [*STATEMENTS, *VERDICTS])
 def test_validator_matches_postgres(sql, postgres_verdicts):
     result = validate_sql_operation(sql, "postgresql", CONTEXT, {})
     structural = [f"{e.code}: {e.message}" for e in result.errors if e.code not in VALUE_RULES]
@@ -353,15 +549,47 @@ def test_validator_matches_postgres(sql, postgres_verdicts):
     )
 
 
-@pytest.mark.parametrize("sql", UNCERTAIN_NAMES)
-def test_uncertain_output_names_are_rejected_not_guessed(sql, postgres_verdicts):
-    assert postgres_verdicts[sql] is None
-    result = validate_sql_operation(sql, "postgresql", CONTEXT, {})
-    assert [e.code for e in result.errors] == ["unknown_field"]
-
-
 @pytest.mark.parametrize("sql", UNCHECKABLE)
-def test_uncheckable_sql_is_rejected(sql, postgres_verdicts):
+def test_refused_sql_is_valid_in_postgres(sql, postgres_verdicts):
+    """Else it belongs to VERDICTS."""
     assert postgres_verdicts[sql] is None
-    result = validate_sql_operation(sql, "postgresql", CONTEXT, {})
-    assert {e.code for e in result.errors} - VALUE_RULES == {UNCHECKABLE[sql]}
+
+
+# Of the rules PostgreSQL applies to these items, Sidewit checks what an item names, not that
+# the other expressions of the query fit it ("must appear in the GROUP BY clause").
+_ABOUT_NAMES = re.compile(
+    r"^column .* does not exist|is ambiguous|is not in select list|non-integer constant|"
+    r"missing FROM-clause|not allowed in GROUP BY|invalid UNION/INTERSECT/EXCEPT ORDER BY|"
+    r"invalid reference"
+)
+
+
+async def test_list_items_are_looked_up_as_in_postgres(database_url):
+    """Random ORDER BY, GROUP BY and DISTINCT ON; change the seed to look for more."""
+    url = make_url(database_url).set(drivername="postgresql")
+    connection = await asyncpg.connect(
+        url.render_as_string(hide_password=False), statement_cache_size=0
+    )
+    rng = Random(20261226)
+    verdicts = {True: 0, False: 0}
+    try:
+        async with connection.transaction():
+            await connection.execute(DDL)
+            await connection.execute(f"SET LOCAL search_path = {SCHEMA}")
+            for _ in range(4000):
+                sql, error = listed(rng), None
+                try:
+                    async with connection.transaction():
+                        await connection.prepare(sql)
+                except asyncpg.PostgresError as e:
+                    error = str(e)
+                    if not _ABOUT_NAMES.search(error):
+                        continue
+                result = validate_sql_operation(sql, "postgresql", CONTEXT, {})
+                errors = [e.message for e in result.errors if e.code not in VALUE_RULES]
+                assert (error is None) == (not errors), f"{sql}: {error or errors}"
+                verdicts[error is None] += 1
+            await connection.execute(f"DROP SCHEMA {SCHEMA} CASCADE")
+    finally:
+        await connection.close()
+    assert min(verdicts.values()) > 500, verdicts

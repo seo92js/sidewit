@@ -8,12 +8,19 @@ from sqlglot import exp
 
 from sidewit.ddl.importer import import_ddl
 from sidewit.domain.context import ContextDefinition, definition_issues
-from sidewit.domain.metric import MetricBinding, MetricDefinition, MetricInput
+from sidewit.domain.metric import (
+    MetricAggregate,
+    MetricBinding,
+    MetricDefinition,
+    MetricInput,
+)
 from sidewit.domain.period import Period, period_bounds
 from sidewit.generation.dto import LLMParameter, LLMPeriod
 from sidewit.generation.metric_compiler import compile_plan
 from sidewit.generation.metric_plan import LLMMetricPlan
+from sidewit.generation.prompt import render_metrics
 from sidewit.validation.metric_contract import binding_issues as _binding_issues
+from sidewit.validation.metric_contract import metric_template
 
 DEFINITION = {
     "resources": [
@@ -106,6 +113,26 @@ def test_nullable_count_is_contract_owned():
     ast = sqlglot.parse_one(result.operation.statement, read="postgres")
     assert isinstance(ast.find(exp.Count).this, exp.Column)
     assert not result.errors
+
+
+def test_a_contract_may_count_distinct_values_by_group():
+    context = definition()
+    metric = context.metrics[1]
+    metric.aggregate = MetricAggregate(
+        kind="non_null_count", field="orders.customer_id", distinct=True
+    )
+    metric.group_by = ["customers.region", "orders.status"]
+    assert definition_issues(context) == []
+    statement, types = metric_template(context, metric, None, "postgresql")
+    assert statement == (
+        "SELECT customers.region, orders.status, COUNT(DISTINCT orders.customer_id) AS value "
+        "FROM orders INNER JOIN customers ON orders.customer_id = customers.id "
+        "WHERE orders.status = 'COMPLETED' AND customers.region = :region "
+        "GROUP BY customers.region, orders.status"
+    )
+    assert types == {"region": "string"}
+    assert binding_issues(context, MetricBinding(metric_id=metric.id), statement, types) == []
+    assert "  group by: customers.region, orders.status" in render_metrics(context)
 
 
 def test_fixed_rule_and_dates_are_not_model_parameters():

@@ -8,6 +8,7 @@ import { ApiError, request } from "@/api/client";
 import type { Context, ContextDefinition } from "@/api/types";
 import { ContextEditor } from "@/pages/ContextEditor";
 import ContextsPage from "@/pages/ContextsPage";
+import ToolsPage from "@/pages/ToolsPage";
 import { importChanges } from "@/pages/context/importChanges";
 import {
   canonicalSchema,
@@ -125,18 +126,30 @@ const LIST =
   '"definition":{"resources":[],"relations":[],"rules":[{"id":"r","text":"t",' +
   '"condition":{"field":"t.tenant_id","op":"=","value":1234567890123456789}}]}}]}';
 
-test("one inexact number does not hide the whole Context list", async () => {
+const TOOLS =
+  '{"items":[{"id":"a","name":"ok","context_id":"c","description":"","version":1,"status":"valid",' +
+  '"enabled":true,"context_version":1,"validation_errors":[],"input_schema":{"type":"object",' +
+  '"properties":{},"required":[],"additionalProperties":false}},' +
+  '{"id":"b","name":"tenant","context_id":"c","description":"","version":1,"status":"valid",' +
+  '"enabled":true,"context_version":1,"validation_errors":[],"input_schema":{"type":"object",' +
+  '"properties":{"tenant_id":{"type":"integer","default":1234567890123456789}},"required":[],' +
+  '"additionalProperties":false}}]}';
+
+test.each([
+  ["Context", "/contexts", <ContextsPage />],
+  ["Tool", "/tools", <ToolsPage />],
+])("one inexact number does not hide the whole %s list", async (_, path, page) => {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => new Response(LIST, { status: 200 })),
+    vi.fn(async (url: string) => new Response(url.endsWith("/tools") ? TOOLS : LIST)),
   );
   // Exact parsing still refuses it everywhere else.
-  const refused = await request("GET", "/contexts").catch((e: unknown) => e);
+  const refused = await request("GET", path).catch((e: unknown) => e);
   expect(refused).toBeInstanceOf(ApiError);
   expect((refused as ApiError).error).toBe("numeric_precision_loss");
 
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const router = createMemoryRouter([{ path: "*", element: <ContextsPage /> }]);
+  const router = createMemoryRouter([{ path: "*", element: page }]);
   render(
     <QueryClientProvider client={qc}>
       <RouterProvider router={router} />

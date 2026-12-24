@@ -1,14 +1,15 @@
 """Generate: question + Context → validated Operation, or ambiguous/unanswerable
-(SPEC §5.3, §6). Runs the planner/repair loop and records the Generation; the planners own
-the prompts and provider DTOs."""
+(SPEC §5.3, §6). Tries saved Tools first, then the planner/repair loop, and records the
+Generation; the planners own the prompts and provider DTOs."""
 
 import time
-import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC
+from typing import Any
 
 from sidewit.domain.context import ContextDefinition
 from sidewit.domain.issue import Issue
+from sidewit.domain.operation import step_id
 from sidewit.generation.clarification import (
     MAX_CLARIFICATION_ANSWERS,
     MAX_CONTINUATION_CHARACTERS,
@@ -19,19 +20,19 @@ from sidewit.generation.clarification import (
 from sidewit.generation.draft import DraftResult, Outcome, generate_draft
 from sidewit.generation.history import GenerationHistory, GenerationRecord
 from sidewit.generation.mixed_plan import generate_remaining
-from sidewit.generation.planners import GenerationInput, planner_for
-from sidewit.generation.providers.base import LLMError, LLMProvider, Message
+from sidewit.generation.planners import GenerationInput, Planner, planner_for
+from sidewit.generation.providers.base import LLMError, LLMProvider, Message, Usage
 from sidewit.generation.tool_plan import (
-    MAX_PLAN_OPERATIONS,
+    PROMPT_VERSION as PLAN_PROMPT_VERSION,
+)
+from sidewit.generation.tool_plan import (
     PlannedDraftOperation,
     PlannedOperation,
     PlannedToolOperation,
     ToolPlanSelection,
+    check_plan,
     invoke_plan,
     plan_prompt,
-)
-from sidewit.generation.tool_plan import (
-    PROMPT_VERSION as PLAN_PROMPT_VERSION,
 )
 from sidewit.generation.tool_selection import (
     ToolSelectionError,
@@ -40,7 +41,7 @@ from sidewit.generation.tool_selection import (
 )
 from sidewit.observability import annotate
 from sidewit.security import redact
-from sidewit.store import ContextRecord, Store
+from sidewit.store import ContextRecord, Store, ToolRecord
 
 
 class ContextDeleted(Exception):
@@ -52,6 +53,27 @@ class GenerationResult:
     outcome: Outcome
     record: GenerationRecord
     errors: list[Issue]
+
+
+@dataclass
+class _Answer:
+    outcome: Outcome
+    errors: list[Issue] = field(default_factory=list)
+
+
+@dataclass
+class _Run:
+    """What one request is answered from, and what answering it has used so far."""
+
+    store: Store
+    provider: LLMProvider
+    context: ContextRecord
+    definition: ContextDefinition
+    request: GenerationInput
+    planner: Planner[Any]
+    messages: list[Message]
+    record: GenerationRecord
+    usage: Usage = field(default_factory=Usage)
 
 
 async def generate(
@@ -84,197 +106,183 @@ async def generate(
     )
     annotate(generation_id=str(record.id))
     started = time.monotonic()
-    input_tokens: list[int] = []
-    output_tokens: list[int] = []
-
-    outcome: Outcome = "llm_error"
-    errors: list[Issue] = []
-    selection_error: ToolSelectionError | None = None
-    handled = False
-    candidates = (
-        [tool for tool in store.tool_snapshots(context.id) if tool.enabled]
-        if not request.options.any()
-        else []
-    )
-    if candidates:
-        # Large catalogs are shortlisted by relevance; Tools left out cannot be selected.
-        enabled = len(candidates)
-        candidates, oversized = shortlist_tools(candidates, context, request)
-        record.tool_catalog = {
-            "total": enabled,
-            "included": [t.name for t in candidates],
-            "oversized": oversized,
-        }
-    if candidates:
-        tool_prompt = plan_prompt(candidates, context, request)
-        record.prompt_version = PLAN_PROMPT_VERSION
-        record.attempts += 1
-        try:
-            selection_result = await provider.generate_structured(
-                tool_prompt, messages, ToolPlanSelection
-            )
-            if selection_result.input_tokens is not None:
-                input_tokens.append(selection_result.input_tokens)
-            if selection_result.output_tokens is not None:
-                output_tokens.append(selection_result.output_tokens)
-            record.tool_selection = selection_result.parsed.model_dump(mode="json")
-            current_context = _unchanged_context(store, context.id, record.context_version)
-            selection = selection_result.parsed
-            if selection.route == "plan":
-                if len(selection.calls) + len(selection.generated_tasks) > MAX_PLAN_OPERATIONS:
-                    raise ToolSelectionError(422, "invalid_tool_plan", "Inconsistent plan steps.")
-                operations = invoke_plan(
-                    selection, candidates, store, current_context, request.reference_time
-                )
-                if selection.generated_tasks:
-                    drafts = await generate_remaining(
-                        selection.generated_tasks, provider, context, definition, request
-                    )
-                    record.prompt_version += "+" + planner.prompt_version
-                    for draft in drafts:
-                        record.attempts += draft.attempts
-                        input_tokens.extend(draft.input_tokens)
-                        output_tokens.extend(draft.output_tokens)
-                    # Recheck ALL selected Tools after generation; never mix snapshots.
-                    # Invocation is deterministic per Context and Tool version.
-                    _unchanged_context(store, context.id, record.context_version)
-                    _require_selected_tools_unchanged(operations, store)
-                    failures = [(i, d) for i, d in enumerate(drafts) if d.outcome != "ok"]
-                    if failures:
-                        priority = {"llm_error": 0, "invalid": 1, "unanswerable": 2, "ambiguous": 3}
-                        index, failed = min(failures, key=lambda item: priority[item[1].outcome])
-                        _apply_draft(record, failed)
-                        outcome, errors = failed.outcome, failed.errors
-                        # For ambiguity, keep only the first unresolved task's questions.
-                        # Follow-up answers replan the whole request; do not merge questions
-                        # whose identical wording may refer to different tasks.
-                        if outcome == "invalid":
-                            raise ToolSelectionError(
-                                422,
-                                "generation_invalid",
-                                "A generated step failed validation.",
-                                {
-                                    "step_id": f"step_{len(selection.calls) + index + 1}",
-                                    "validation_errors": [e.model_dump() for e in errors],
-                                },
-                            )
-                    else:
-                        for index, (task, draft) in enumerate(
-                            zip(selection.generated_tasks, drafts, strict=True),
-                            start=len(operations) + 1,
-                        ):
-                            plan = draft.plan
-                            assert (
-                                plan is not None
-                                and plan.operation is not None
-                                and plan.validation is not None
-                            )
-                            operations.append(
-                                PlannedDraftOperation(
-                                    id=f"step_{index}",
-                                    task=task,
-                                    source="metric" if plan.binding else "generated_sql",
-                                    operation=plan.operation,
-                                    validation=plan.validation,
-                                    metric_binding=plan.binding,
-                                    tool_suggestion=draft.suggestion,
-                                )
-                            )
-                        record.operations = [step.model_dump(mode="json") for step in operations]
-                        record.status, outcome = "ok", "ok"
-                else:
-                    record.operations = [step.model_dump(mode="json") for step in operations]
-                    record.status, outcome = "ok", "ok"
-                handled = True
-            elif selection.route == "generate":
-                # The worker answers the original question, so generated_tasks are ignored
-                # here: models often restate the whole question in them. Nothing a task says
-                # can narrow or replace the request on this route.
-                if selection.calls or selection.clarifications or selection.reason is not None:
-                    raise ToolSelectionError(
-                        422, "invalid_tool_plan", "Inconsistent generation fallback response."
-                    )
-            else:
-                if (
-                    selection.calls
-                    or selection.generated_tasks
-                    or not selection.reason
-                    or not selection.reason.strip()
-                    or (selection.route == "ambiguous") != bool(selection.clarifications)
-                ):
-                    raise ToolSelectionError(
-                        422, "invalid_tool_plan", "Inconsistent Tool plan response."
-                    )
-                _conclude(record, selection.route, selection.reason)
-                if selection.route == "ambiguous":
-                    _clarify(record, selection.clarifications)
-                outcome, handled = selection.route, True
-        except ToolSelectionError as exc:
-            # Persist diagnostics and usage through the same finalization as other outcomes.
-            # Never resume generation after a failed selection or invocation.
-            record.reason = f"{exc.code}: {exc}"
-            selection_error = exc
-            handled = True
-        except LLMError as exc:
-            # A rejected selection response was still billed.
-            if exc.input_tokens is not None:
-                input_tokens.append(exc.input_tokens)
-            if exc.output_tokens is not None:
-                output_tokens.append(exc.output_tokens)
-            record.reason = redact(f"LLM call failed: {exc}")
-            outcome, handled = "llm_error", True
-    if candidates and not handled:
-        record.prompt_version += "+" + planner.prompt_version
-    if not handled:
-        draft = await generate_draft(provider, planner, messages)
-        record.attempts += draft.attempts
-        input_tokens.extend(draft.input_tokens)
-        output_tokens.extend(draft.output_tokens)
-        outcome, errors = draft.outcome, draft.errors
-        _apply_draft(record, draft)
-
-    if outcome == "ambiguous" and selection_error is None:
-        questions = record.clarification_questions
-        # Reserve at least one character per answer. Actual free-text length remains
-        # checked by the UI and request schema; it cannot be known in advance.
-        minimum_characters = continuation_characters(
-            request.question, request.clarification_answers
-        )
-        minimum_characters += sum(len(q["question"]) + 1 for q in questions)
-        if (
-            len(request.clarification_answers) + len(questions) > MAX_CLARIFICATION_ANSWERS
-            or minimum_characters > MAX_CONTINUATION_CHARACTERS
-        ):
-            outcome = "unanswerable"
+    run = _Run(store, provider, context, definition, request, planner, messages, record)
+    answer = _Answer("llm_error")
+    failure: ToolSelectionError | None = None
+    try:
+        answer = await _answer_with_tools(run) or await _answer_with_planner(run)
+        if answer.outcome == "ambiguous" and not _can_continue(run):
+            answer = _Answer("unanswerable")
             _conclude(
                 record,
-                outcome,
+                "unanswerable",
                 "This request needs more clarification than the continuation limits allow. "
                 "Split it into smaller requests and include the details already provided.",
             )
+    except ToolSelectionError as exc:
+        # Diagnostics and usage are recorded as for any other outcome. A failed selection or
+        # invocation never falls back to generation.
+        record.reason = f"{exc.code}: {exc}"
+        failure = exc
 
     record.latency_ms = round((time.monotonic() - started) * 1000)
-    record.input_tokens = sum(input_tokens) if input_tokens else None
-    record.output_tokens = sum(output_tokens) if output_tokens else None
+    record.attempts = run.usage.attempts
+    record.input_tokens = run.usage.input_tokens
+    record.output_tokens = run.usage.output_tokens
     # The Context is not held while the model answers, so it may have been deleted since.
     current_context = store.context_snapshot(context.id)
     if current_context is None:
         raise ContextDeleted(context.id)
     if current_context.version != record.context_version:
         _conclude(record, "failed", "Context changed. Start a new request.")
-        selection_error = ToolSelectionError(409, "context_changed", record.reason)
+        failure = ToolSelectionError(409, "context_changed", record.reason)
     history.add(record)
-    if selection_error is not None:
-        selection_error.details = {**selection_error.details, "generation_id": str(record.id)}
-        raise selection_error
-    return GenerationResult(outcome=outcome, record=record, errors=errors)
+    if failure is not None:
+        failure.details = {**failure.details, "generation_id": str(record.id)}
+        raise failure
+    return GenerationResult(outcome=answer.outcome, record=record, errors=answer.errors)
 
 
-def _unchanged_context(store: Store, context_id: uuid.UUID, version: int) -> ContextRecord:
-    current = store.context_snapshot(context_id)
+async def _answer_with_tools(run: _Run) -> _Answer | None:
+    """Reuses saved Tools and generates only the parts they leave uncovered. None when the
+    planner should answer the whole question: no Tools to offer, or none fits any part."""
+    record = run.record
+    candidates = _offered_tools(run)
+    if not candidates:
+        return None
+    record.prompt_version = PLAN_PROMPT_VERSION
+    try:
+        response = await run.provider.generate_structured(
+            plan_prompt(candidates, run.context, run.request), run.messages, ToolPlanSelection
+        )
+    except LLMError as exc:
+        run.usage.count(exc)
+        record.reason = redact(f"LLM call failed: {exc}")
+        return _Answer("llm_error")
+    run.usage.count(response)
+    selection = response.parsed
+    record.tool_selection = selection.model_dump(mode="json")
+    context = _unchanged_context(run)  # before paying for tasks that could not be used
+    check_plan(selection)
+    if selection.route == "generate":
+        record.prompt_version += "+" + run.planner.prompt_version
+        return None
+    if selection.route == "plan":
+        operations = invoke_plan(
+            selection, candidates, run.store, context, run.request.reference_time
+        )
+        return await _complete_plan(run, operations, selection.generated_tasks)
+    _conclude(record, selection.route, selection.reason)
+    _clarify(record, selection.clarifications)
+    return _Answer(selection.route)
+
+
+def _offered_tools(run: _Run) -> list[ToolRecord]:
+    """Enabled Tools the planner may select. Large catalogs are shortlisted by relevance;
+    Tools left out cannot be selected. Metric options bypass saved Tools."""
+    if run.request.options.any():
+        return []
+    enabled = [tool for tool in run.store.tool_snapshots(run.context.id) if tool.enabled]
+    if not enabled:
+        return []
+    candidates, oversized = shortlist_tools(enabled, run.context, run.request)
+    run.record.tool_catalog = {
+        "total": len(enabled),
+        "included": [t.name for t in candidates],
+        "oversized": oversized,
+    }
+    return candidates
+
+
+async def _complete_plan(
+    run: _Run, operations: list[PlannedOperation], tasks: list[str]
+) -> _Answer:
+    """Adds the generated tasks to the invoked Tools. All steps succeed or the plan fails."""
+    if tasks:
+        drafts = await generate_remaining(
+            tasks, run.provider, run.context, run.definition, run.request
+        )
+        run.record.prompt_version += "+" + run.planner.prompt_version
+        for draft in drafts:
+            run.usage.merge(draft.usage)
+        # Recheck ALL selected Tools after generation; never mix snapshots. Invocation is
+        # deterministic per Context and Tool version; generate() checks the Context last.
+        _require_selected_tools_unchanged(operations, run.store)
+        steps = list(enumerate(zip(tasks, drafts, strict=True), start=len(operations) + 1))
+        failures = [(position, d) for position, (_, d) in steps if d.outcome != "ok"]
+        if failures:
+            return _failed_task(run.record, failures)
+        operations = [
+            *operations,
+            *(_generated_step(position, task, draft) for position, (task, draft) in steps),
+        ]
+    run.record.operations = [step.model_dump(mode="json") for step in operations]
+    run.record.status = "ok"
+    return _Answer("ok")
+
+
+def _generated_step(position: int, task: str, draft: DraftResult) -> PlannedDraftOperation:
+    plan = draft.plan
+    assert plan is not None and plan.operation is not None and plan.validation is not None
+    return PlannedDraftOperation(
+        id=step_id(position),
+        task=task,
+        source="metric" if plan.binding else "generated_sql",
+        operation=plan.operation,
+        validation=plan.validation,
+        metric_binding=plan.binding,
+        tool_suggestion=draft.suggestion,
+    )
+
+
+# The failure a plan reports when several of its tasks fail.
+_FAILURE_PRIORITY: tuple[Outcome, ...] = ("llm_error", "invalid", "unanswerable", "ambiguous")
+
+
+def _failed_task(record: GenerationRecord, failures: list[tuple[int, DraftResult]]) -> _Answer:
+    """For ambiguity, only the first unresolved task's questions are kept. Follow-up answers
+    replan the whole request; do not merge questions whose identical wording may refer to
+    different tasks."""
+    position, failed = min(failures, key=lambda item: _FAILURE_PRIORITY.index(item[1].outcome))
+    _apply_draft(record, failed)
+    if failed.outcome == "invalid":
+        raise ToolSelectionError(
+            422,
+            "generation_invalid",
+            "A generated step failed validation.",
+            {
+                "step_id": step_id(position),
+                "validation_errors": [e.model_dump() for e in failed.errors],
+            },
+        )
+    return _Answer(failed.outcome, failed.errors)
+
+
+async def _answer_with_planner(run: _Run) -> _Answer:
+    draft = await generate_draft(run.provider, run.planner, run.messages)
+    run.usage.merge(draft.usage)
+    _apply_draft(run.record, draft)
+    return _Answer(draft.outcome, draft.errors)
+
+
+def _can_continue(run: _Run) -> bool:
+    """Whether answers to the recorded questions still fit a follow-up request."""
+    answered, questions = run.request.clarification_answers, run.record.clarification_questions
+    # Reserve at least one character per answer. Actual free-text length remains
+    # checked by the UI and request schema; it cannot be known in advance.
+    minimum_characters = continuation_characters(run.request.question, answered)
+    minimum_characters += sum(len(q["question"]) + 1 for q in questions)
+    return (
+        len(answered) + len(questions) <= MAX_CLARIFICATION_ANSWERS
+        and minimum_characters <= MAX_CONTINUATION_CHARACTERS
+    )
+
+
+def _unchanged_context(run: _Run) -> ContextRecord:
+    current = run.store.context_snapshot(run.context.id)
     if current is None:
-        raise ContextDeleted(context_id)
-    if current.version != version:
+        raise ContextDeleted(run.context.id)
+    if current.version != run.context.version:
         raise ToolSelectionError(409, "context_changed", "Context changed. Start a new request.")
     return current
 

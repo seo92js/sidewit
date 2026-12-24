@@ -80,6 +80,19 @@ def is_array_type(param_type: str | None) -> bool:
     return isinstance(param_type, str) and param_type.endswith("[]")
 
 
+def parse_date_time(text: str) -> datetime | None:
+    """The instant an RFC 3339 date-time denotes (`t` and `z` in either case), or None when it
+    is not one, has no offset, or PostgreSQL would reject it."""
+    if not _DATE_TIME.fullmatch(text):
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.upper())  # rejects a lowercase z itself
+    except ValueError:
+        return None
+    offset = parsed.utcoffset()
+    return parsed if offset is not None and abs(offset) < _MAX_UTC_OFFSET else None
+
+
 def value_matches_type(value: Any, param_type: InputType) -> bool:
     if is_array_type(param_type):
         scalar = element_type(param_type)
@@ -111,14 +124,7 @@ def value_matches_type(value: Any, param_type: InputType) -> bool:
                 return False
             return True
         case "date-time":
-            if not isinstance(value, str) or not _DATE_TIME.fullmatch(value):
-                return False
-            try:
-                parsed = datetime.fromisoformat(value.upper())
-            except ValueError:
-                return False
-            offset = parsed.utcoffset()
-            return offset is not None and abs(offset) < _MAX_UTC_OFFSET
+            return isinstance(value, str) and parse_date_time(value) is not None
 
 
 def sql_literal(value: Any) -> str:

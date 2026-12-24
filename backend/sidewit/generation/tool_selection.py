@@ -8,9 +8,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict
-from sqlglot.errors import SqlglotError
 
-from sidewit.domain.dialect import Dialect, to_sqlglot
+from sidewit.domain.dialect import Dialect
 from sidewit.domain.issue import Issue
 from sidewit.domain.params import DATE_TYPES, element_type, is_array_type
 from sidewit.generation.clarification import CLARIFICATION_INSTRUCTIONS
@@ -19,7 +18,7 @@ from sidewit.generation.parameters import convert_parameter
 from sidewit.generation.periods import bind_periods
 from sidewit.generation.planners import GenerationInput
 from sidewit.generation.tool_ranking import rank
-from sidewit.sql import parse_sql
+from sidewit.sql import SqlError, parse_query
 from sidewit.store import ContextRecord, Store, ToolRecord
 from sidewit.tools.service import (
     InvalidArguments,
@@ -143,10 +142,9 @@ def _statement_periods(
 ) -> tuple[tuple[str, str], ...]:
     # Cached: every Generate sizes and serializes each Tool's catalog entry.
     try:
-        ast = parse_sql(statement, to_sqlglot(dialect))[0]
-    except (SqlglotError, RecursionError):
+        return tuple(period_inputs(parse_query(statement, dialect).tree, list(dates)))
+    except SqlError:
         return ()
-    return tuple(period_inputs(ast, list(dates))) if ast is not None else ()
 
 
 def unchanged_tool(

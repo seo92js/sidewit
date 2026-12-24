@@ -1,14 +1,14 @@
 import { Plus, Trash2 } from "lucide-react";
-import type { ContextDefinition } from "@/api/types";
 import { NativeSelect } from "@/components/app/NativeSelect";
 import { Button } from "@/components/ui/button";
+import type { DraftDefinition } from "./draft";
 
 export function RelationsEditor({
   definition,
   onChange,
 }: {
-  definition: ContextDefinition;
-  onChange: (d: ContextDefinition) => void;
+  definition: DraftDefinition;
+  onChange: (d: DraftDefinition) => void;
 }) {
   const refs = definition.resources.flatMap((r) => r.fields.map((f) => `${r.name}.${f.name}`));
   const options = (value: string) => (refs.includes(value) || !value ? refs : [value, ...refs]);

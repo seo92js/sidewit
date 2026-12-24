@@ -1,11 +1,17 @@
-"""Review regressions; SQL is parsed only, never executed."""
+"""Which functions and operators SQL may use. It is parsed only, never executed."""
 
 from dataclasses import replace
+from random import Random
 
 import pytest
 
 from sidewit.domain.context import ContextDefinition
-from sidewit.validation.sql_validator import generate_policy, validate_sql_operation
+from sidewit.postgres.functions import POSTGIS, POSTGRES_FUNCTIONS
+from sidewit.validation.sql_validator import (
+    UNEXPECTED_MESSAGE,
+    generate_policy,
+    validate_sql_operation,
+)
 
 DEFINITION = {
     "resources": [
@@ -15,6 +21,11 @@ DEFINITION = {
                 {"name": "id", "type": "bigint"},
                 {"name": "name", "type": "text"},
                 {"name": "created_at", "type": "timestamptz"},
+                {"name": "region", "type": "text"},
+                {"name": "amount", "type": "numeric"},
+                {"name": "paid_at", "type": "timestamptz"},
+                {"name": "tags", "type": "text[]"},
+                {"name": "doc", "type": "jsonb"},
             ],
         }
     ],
@@ -25,6 +36,10 @@ def check(sql, *, extensions=(), generated=False):
     definition = ContextDefinition.model_validate(DEFINITION | {"sql_extensions": list(extensions)})
     kwargs = {"policy": generate_policy("서울")} if generated else {}
     return validate_sql_operation(sql, "postgresql", definition, {}, **kwargs)
+
+
+def codes(result):
+    return {e.code for e in result.errors}
 
 
 @pytest.mark.parametrize(
@@ -38,12 +53,23 @@ def check(sql, *, extensions=(), generated=False):
         "SELECT nextval('s')",
         "SELECT pg_catalog.pg_sleep(5)",
         "SELECT evil.f(id) FROM orders",
+        "SELECT evil(a => 1)",
+        "SELECT xmlelement(name x, id) FROM orders",  # with a syntax of its own
+        "SELECT json_objectagg(id : name) FROM orders",
+        "SELECT normalize(name, NFD) FROM orders",
         "SELECT query_to_xml('SELECT * FROM pg_shadow', false, false, '')",
         "SELECT * FROM dblink('host=evil', 'DELETE FROM orders') AS t(x int)",
         "SELECT * FROM pg_ls_dir('/')",
         "SELECT (SELECT pg_sleep(1)) FROM orders",
         "WITH x AS (SELECT pg_sleep(1)) SELECT * FROM x",
         "SELECT pg_catalog.count(*) FROM orders",
+        # In quotes, a keyword such as COALESCE names a function of the database.
+        'SELECT "coalesce"(id, 0) FROM orders',
+        'SELECT "Lower"(name) FROM orders',
+        # Operators with a schema, or with characters that touch: `!=-` is one operator.
+        "SELECT id FROM orders WHERE id OPERATOR(pg_catalog.=) 1",
+        "SELECT id FROM orders WHERE id OPERATOR(public.=) 1",
+        "SELECT id FROM orders WHERE id !=-1",
     ],
 )
 def test_unapproved_functions_fail_closed(sql):
@@ -59,11 +85,76 @@ def test_unapproved_functions_fail_closed(sql):
         "SELECT lower(name), date_trunc('day', created_at) FROM orders",
         "SELECT row_number() OVER (ORDER BY id) FROM orders",
         "SELECT * FROM unnest(ARRAY[1,2]) AS t(x)",
+        'SELECT "lower"(name), id != -1, id <>-1 FROM orders',
+        "SELECT o.id FROM generate_series(1, 3) AS g, orders o, orders p WHERE g.g = p.id",
     ],
 )
 def test_supported_functions_remain_available(sql):
     result = check(sql)
     assert result.valid, result.errors
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        'SELECT "LOWER"(region) FROM orders',
+        'SELECT "AGE"(paid_at) FROM orders',
+        'SELECT "JSON_AGG"(id) FROM orders',
+        'SELECT "Count"(*) FROM orders',
+        "SELECT median(amount) FROM orders",
+        "SELECT timestamp_trunc('day', paid_at) FROM orders",
+    ],
+)
+def test_functions_postgresql_does_not_provide_are_rejected(sql):
+    assert "function_not_allowed" in codes(check(sql)), sql
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT truncate(amount) FROM orders",
+        "SELECT if(id > 1, 1) FROM orders",
+        "SELECT glob(region, 'x') FROM orders",
+        'SELECT "Truncate"(amount) FROM orders',
+    ],
+)
+def test_sqlglot_only_function_names_are_rejected(sql):
+    assert "function_not_allowed" in codes(check(sql)), sql
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT CAST(region AS varchar(10)), amount::numeric(10, 2) FROM orders",
+        "SELECT paid_at::timestamp(3), paid_at::time(0), region::char(1) FROM orders",
+        "SELECT COUNT(*) FILTER (WHERE id > 1) FROM orders",
+        "SELECT EXISTS (SELECT 1), ARRAY(SELECT id FROM orders) FROM orders",
+        "SELECT CURRENT_TIMESTAMP(0), LOCALTIME(2) FROM orders",
+        "SELECT date(paid_at), uuid(region) FROM orders",
+    ],
+)
+def test_grammar_and_type_names_with_parentheses_are_not_calls(sql):
+    result = check(sql)
+    assert "function_not_allowed" not in codes(result), result.errors
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT unnest(tags) FROM orders",
+        "SELECT json_agg(id), jsonb_agg(id) FROM orders",
+        "SELECT var_pop(amount), var_samp(amount), variance(amount) FROM orders",
+        "SELECT id FROM orders WHERE tags @> ARRAY['a']",
+        "SELECT id FROM orders WHERE doc @> '{\"k\": 1}'::jsonb",
+        'SELECT "lower"(region), "unnest"(tags), "date_trunc"(\'day\', paid_at) FROM orders',
+        "SELECT string_agg(region, ',') FROM orders",
+        'SELECT a FROM orders AS "T"(a)',
+        'WITH "Q"(x) AS (SELECT id FROM orders) SELECT x FROM "Q"',
+    ],
+)
+def test_documented_postgresql_functions_are_allowed(sql):
+    result = check(sql)
+    assert "function_not_allowed" not in codes(result), result.errors
 
 
 def test_postgis_requires_explicit_extension_and_does_not_allow_any_st_prefix():
@@ -118,6 +209,7 @@ def test_plain_text_is_not_a_clock_expression(sql):
         "SELECT date('today')",
         "SELECT age('today', created_at) FROM orders",
         "SELECT ARRAY['today']::date[]",
+        "SELECT '{today}'::date[]",
         "SELECT id FROM orders WHERE date_trunc('day', created_at) >= 'today'",
         "WITH d AS (SELECT date_trunc('day', created_at) AS v FROM orders) "
         "SELECT v FROM d WHERE v >= 'today'",
@@ -154,7 +246,6 @@ def test_temporal_parameter_values_cannot_use_database_clock(sql, value):
     [
         "SELECT ('to' || 'day')::date",
         "WITH d AS (SELECT upper('today') AS v) SELECT v::date FROM d",
-        "SELECT '{today}'::date[]",
     ],
 )
 def test_unverifiable_computed_date_inputs_fail_closed(sql):
@@ -286,11 +377,45 @@ def test_temporal_operands_still_reject_database_clock(sql):
 
 
 def test_every_allowed_postgresql_function_passes_the_policy():
-    from sidewit.validation.functions import POSTGIS, POSTGRES_FUNCTIONS
-
     for name in sorted(POSTGRES_FUNCTIONS | POSTGIS):
         verdicts = []
         for args in ("id", "id, id", "id, id, id"):
             result = check(f"SELECT {name}({args}) FROM orders", extensions=["postgis"])
             verdicts.append("function_not_allowed" in {e.code for e in result.errors})
         assert not all(verdicts), name
+
+
+ANY_ARGUMENT = (
+    """
+id;name;created_at;1;-2.5;'x';'';'1 mon 2 days';'YYYY-MM';NULL;true;date '2024-01-01'
+interval '1' day;'1'::int;ARRAY[1, 2];ARRAY['a']::text[];(SELECT 1);(SELECT id FROM orders)
+id + 1;name || 'x';lower(name);*;x => 1;DISTINCT id;ALL name;id ORDER BY name;now();ROW(1, 2);(1, 2)
+'{a,b}';('{1}'::int[])[1];CASE WHEN id > 1 THEN 1 END;VARIADIC '{1}'::int[];year FROM created_at
+'a' IN name;LEADING 'x' FROM name;name FROM 1 FOR 2
+""".strip()
+    .replace("\n", ";")
+    .split(";")
+)
+ANYWHERE = [
+    "SELECT {} AS x FROM orders",
+    "SELECT * FROM {} AS g",
+    "SELECT * FROM orders, {} AS g(x)",
+    "SELECT id FROM orders WHERE created_at > {}::date",
+    "SELECT name, {} AS x FROM orders GROUP BY name",
+    "SELECT id FROM orders ORDER BY {}",
+    "SELECT {} OVER (PARTITION BY id) AS x FROM orders",
+    "SELECT {} FILTER (WHERE id > 1) AS x FROM orders",
+    "SELECT {} WITHIN GROUP (ORDER BY id) AS x FROM orders",
+]
+
+
+def test_a_call_is_accepted_or_refused_with_a_reason_whatever_its_arguments():
+    rng = Random(20261223)
+    accepted = 0
+    for name in sorted(POSTGRES_FUNCTIONS | {"var_map", "if", "convert"}) * 12:
+        arguments = rng.choices(ANY_ARGUMENT, k=rng.choice([0, 1, 1, 1, 2, 2, 3, 4]))
+        sql = rng.choice(ANYWHERE).format(f"{name}({', '.join(arguments)})")
+        result = check(sql, generated=True)
+        assert UNEXPECTED_MESSAGE not in {e.message for e in result.errors}, sql
+        accepted += result.valid
+    assert accepted > 100

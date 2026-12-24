@@ -1,96 +1,247 @@
-"""Trace values PostgreSQL interprets as dates, without evaluating arbitrary SQL functions."""
+"""Where a query reads text as a date, and which text that is: PostgreSQL's 'now', 'today',
+'tomorrow' and 'yesterday' depend on the database's clock, as now() does.
+
+sql_kinds.py says which expressions are dates. Text is read as one where a cast asks for it, and
+a constant or parameter also where it takes the type of what it is used with.
+"""
 
 import re
-from dataclasses import replace
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from typing import Any
 
 from sqlglot import exp
 from sqlglot.optimizer.scope import Scope
 
-from sidewit.validation.sql_analysis import FieldRef, SqlAnalysis
-from sidewit.validation.sql_values import ValueAnalysis, ValueOrigin
+from sidewit.domain.dialect import cast_value
+from sidewit.validation.comparisons import NODES as COMPARISONS
+from sidewit.validation.comparisons import Comparison
+from sidewit.validation.functions import arguments, function_name
+from sidewit.validation.sql_analysis import SqlAnalysis
+from sidewit.validation.sql_kinds import (
+    ARRAYS,
+    DATES,
+    JSON_OPERATORS,
+    KindAnalysis,
+    one_of,
+    ordered,
+)
+from sidewit.validation.sql_values import DATABASE, UNKNOWN, ValueAnalysis, ValueOrigin
 
-
-def temporal_type(kind: exp.DataType) -> bool:
-    if kind.is_type(*exp.DataType.TEMPORAL_TYPES):
-        return True
-    return kind.is_type(exp.DataType.Type.ARRAY) and any(
-        isinstance(child, exp.DataType) and temporal_type(child) for child in kind.expressions
-    )
-
-
-def temporal_inputs(node: exp.Expression) -> list[exp.Expression]:
-    if isinstance(node, exp.Cast) and temporal_type(node.to):
-        return [node.this]
-    if isinstance(node, exp.Date | exp.DateTrunc | exp.TimestampTrunc):
-        return [node.this]
-    if isinstance(node, exp.Anonymous) and node.name.lower() == "age":
-        return list(node.expressions)
-    return []
-
-
+_WORDS = ("now", "today", "tomorrow", "yesterday")
 # PostgreSQL reads these as whole runs of letters anywhere: '10:00yesterday' yes, 'todayx' no.
-_SPECIAL_DATE_WORD = re.compile(r"(?<![a-z])(?:now|today|tomorrow|yesterday)(?![a-z])", re.I)
+_SPECIAL_DATE_WORD = re.compile(rf"(?<![a-z])(?:{'|'.join(_WORDS)})(?![a-z])", re.I)
+_CLOCKS = frozenset(
+    """
+now clock_timestamp statement_timestamp transaction_timestamp timeofday
+current_date current_time current_timestamp localtime localtimestamp
+""".split()
+)
 
 
 def special_time_literal(value: str) -> bool:
-    return _SPECIAL_DATE_WORD.search(value) is not None
+    # In the text of an array or range, quotes and backslashes are not part of a value.
+    return _SPECIAL_DATE_WORD.search(re.sub(r'["\\]', "", value)) is not None
 
 
-class TemporalValues(ValueAnalysis):
-    """Branch selection preserves possible date inputs; arbitrary text computations do not.
+def is_current_time(node: exp.Expression) -> bool:
+    if isinstance(node, exp.Cast) and isinstance(node.this, exp.Literal) and node.this.is_string:
+        return node.to.is_type(*exp.DataType.TEMPORAL_TYPES) and (
+            special_time_literal(node.this.this)
+        )
+    name = function_name(node)
+    # age(x) with a single argument is measured from current_date.
+    return name in _CLOCKS or (name == "age" and len(arguments(node)) == 1)
 
-    UNKNOWN is rejected at temporal conversion sites. This prevents strings assembled by
-    functions/concatenation from evading the reference-time policy. Database values and
-    absolute caller values remain usable, including through CTEs and scalar subqueries.
+
+Operand = tuple[Scope, exp.Expression]
+
+
+@dataclass(frozen=True)
+class DateInput:
+    node: exp.Expression  # the cast, function or operator that reads a date
+    values: list[ValueOrigin]  # of one operand
+    certain: bool  # False: of a type that Sidewit does not know, which may be a date
+
+
+_RETURN_ONE_OF_SEVERAL = frozenset("case coalesce greatest least lag lead".split())
+# These take text on their right, whatever is on their left.
+_TEXT_OPERATORS = (
+    *JSON_OPERATORS,
+    *(exp.Like, exp.ILike, exp.SimilarTo, exp.RegexpLike, exp.RegexpILike, exp.Escape),
+    exp.Collate,
+)
+# These, and the JSON operators, read their first operand as JSON or bytes, where a letter can
+# be written as its number.
+_DECODING_FUNCTIONS = frozenset(
     """
+encode decode json_extract_path json_extract_path_text json_array_elements
+jsonb_array_elements json_each jsonb_each
+""".split()
+)
 
-    def __init__(self, analysis: SqlAnalysis, temporal_fields: set[FieldRef]):
+
+class DateInputs(ValueAnalysis):
+    """The values are the constants and parameters that an operand may return as they are, and
+    UNKNOWN for text that the query puts together and could spell one of the words."""
+
+    def __init__(
+        self, analysis: SqlAnalysis, kinds: KindAnalysis, parameters: dict[str, Any] | None
+    ):
         super().__init__(analysis)
-        self.temporal_fields = temporal_fields
+        self.kinds = kinds
+        self.parameters = parameters
 
-    def source(self, source, name: str, seen: frozenset[tuple[int, int]]) -> list[ValueOrigin]:
-        origins = super().source(source, name, seen)
-        if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier):
-            names = self.analysis.source_names(source)
-            if names is not None and names.count(name) == 1:
-                field = self.analysis.tables[source.name][names.index(name)]
-                if (source.name, field) in self.temporal_fields:
-                    return [replace(value, temporal=True) for value in origins]
-        return origins
+    def all(self, comparisons: Iterable[tuple[Scope, Comparison]]) -> Iterator[DateInput]:
+        for scope in self.analysis.scopes:
+            for node in self.analysis.owned(scope, exp.Expression):
+                if (converted := _converted(node)) is not None:
+                    kind = self.kinds.of(scope, node)
+                    if kind in DATES or kind == "unknown":
+                        yield DateInput(node, self.values(scope, converted), kind in DATES)
+                elif dates := _date_arguments(node):
+                    yield from self._typed(node, [(scope, date) for date in dates], date=True)
+                else:
+                    yield from self._typed(node, [(scope, o) for o in self._one_type(scope, node)])
+            for column in self._columns(scope):
+                yield from self._typed(None, column)
+        for scope, comparison in comparisons:
+            if comparison.op != "like":
+                right = self._compared(scope, comparison)
+                yield from self._typed(comparison.node, [(scope, comparison.left), *right])
+
+    def _typed(
+        self, node: exp.Expression | None, operands: list[Operand | None], date: bool = False
+    ) -> Iterator[DateInput]:
+        """Operands of one type: that of those which have one, unless they are said to be dates.
+        PostgreSQL refuses text that has a type there, so it does no harm to report a word in it."""
+        kinds = ["unknown" if operand is None else self.kinds.of(*operand) for operand in operands]
+        certain = date or not DATES.isdisjoint(kinds)
+        if not certain and "unknown" not in kinds:
+            return
+        for operand, kind in zip(operands, kinds, strict=True):
+            if operand is not None and kind in ("untyped", "text"):
+                yield DateInput(node or operand[1], self.values(*operand), certain)
+
+    def _one_type(self, scope: Scope, node: exp.Expression) -> list[exp.Expression]:
+        """The operands of `node` to which PostgreSQL gives one type, except in comparisons."""
+        name = function_name(node)
+        if name in _RETURN_ONE_OF_SEVERAL:
+            return one_of(node) or []
+        if name == "array_position":
+            return arguments(node)[:2]
+        if isinstance(node, exp.Array):  # not ARRAY(SELECT ...)
+            return [e for e in node.expressions if not isinstance(e, exp.Select | exp.SetOperation)]
+        if isinstance(node, exp.In):  # comparisons only have it with each of the others
+            return [node.this, *node.expressions]
+        if isinstance(node, exp.WithinGroup):  # rank('today') WITHIN GROUP (ORDER BY paid_at)
+            return [*node.this.expressions, *ordered(node)]
+        if isinstance(node, exp.Overlaps):
+            return [*node.this.unnest().expressions, *node.expression.unnest().expressions]
+        if isinstance(node, exp.Binary) and not isinstance(
+            node, (exp.Connector, *COMPARISONS, *_TEXT_OPERATORS)
+        ):
+            operands = [node.this, node.expression]
+            kinds = [self.kinds.of(scope, operand) for operand in operands]
+            if isinstance(node, exp.DPipe) and ARRAYS.isdisjoint(kinds):
+                return []  # || of anything but arrays is of text
+            return operands
+        return []
+
+    def _columns(self, scope: Scope) -> Iterator[list[Operand | None]]:
+        """What each column of a set operation or VALUES is in its arms or rows."""
+        if isinstance(scope.expression, exp.SetOperation | exp.Values):
+            # The columns of the first arm may not be known.
+            arms = map(self.analysis.outputs, [scope, *scope.set_operation_scopes])
+            for position in range(max(len(outputs or []) for outputs in arms)):
+                yield self.analysis.written((scope, position))
+
+    def _compared(self, scope: Scope, comparison: Comparison) -> list[Operand | None]:
+        if comparison.right is None:
+            return []  # a row and a composite value, which PostgreSQL does not convert
+        if comparison.column is None:
+            return [(scope, comparison.right)]
+        query = self.scopes.get(id(comparison.right))
+        return [None] if query is None else self.analysis.written((query, comparison.column))
+
+    def texts(self, value: ValueOrigin) -> list[str] | None:
+        """The texts that a value can be, as far as the query and its inputs say; None if it is
+        put together in a way that is not known."""
+        if value.kind == "unknown":
+            return None
+        found: Any = None
+        if isinstance(value.expression, exp.Literal):
+            found = value.expression.this
+        elif isinstance(value.expression, exp.Placeholder) and self.parameters is not None:
+            found = self.parameters.get(value.expression.name)
+        texts = [t for t in (found if isinstance(found, list) else [found]) if isinstance(t, str)]
+        for target in value.casts:
+            texts = [cast_value(text, target) for text in texts]
+            if None in texts:
+                return None
+        return texts
+
+    def values(
+        self,
+        scope: Scope,
+        node: exp.Expression,
+        seen: frozenset[tuple[int, int, bool]] = frozenset(),
+        elements: bool = False,
+    ) -> list[ValueOrigin]:
+        return super().values(scope, node, seen)  # a word is found in the text of an array too
 
     def _resolve_values(
-        self, scope: Scope, node: exp.Expression, seen: frozenset[tuple[int, int]]
+        self,
+        scope: Scope,
+        node: exp.Expression,
+        seen: frozenset[tuple[int, int, bool]],
+        elements: bool,
     ) -> list[ValueOrigin]:
-        if isinstance(node, exp.Cast):
-            return [
-                replace(value, temporal=temporal_type(node.to))
-                for value in super()._resolve_values(scope, node, seen)
-            ]
-        if isinstance(node, exp.Coalesce):
-            return [
-                value
-                for branch in [node.this, *node.expressions]
-                for value in self.values(scope, branch, seen)
-            ]
-        if isinstance(node, exp.Case):
-            branches = [branch.args["true"] for branch in node.args.get("ifs", [])]
-            if node.args.get("default") is not None:
-                branches.append(node.args["default"])
-            return [v for branch in branches for v in self.values(scope, branch, seen)]
-        if isinstance(node, exp.If):
-            return [
-                v
-                for key in ("true", "false")
-                if (branch := node.args.get(key)) is not None
-                for v in self.values(scope, branch, seen)
-            ]
-        if isinstance(node, exp.Date | exp.DateTrunc | exp.TimestampTrunc):
-            # Units/timezones describe the conversion, not the date input itself.
-            return [replace(v, temporal=True) for v in self.values(scope, node.this, seen)]
-        if isinstance(node, exp.AtTimeZone):
-            return self.values(scope, node.this, seen)
-        if isinstance(node, exp.Add | exp.Sub) and isinstance(node.expression, exp.Interval):
-            return self.values(scope, node.this, seen)
-        if isinstance(node, exp.Add) and isinstance(node.this, exp.Interval):
-            return self.values(scope, node.expression, seen)
-        return super()._resolve_values(scope, node, seen)
+        if self.kinds.of(scope, node) in DATES | {"other"}:
+            return [DATABASE]  # no text: what it was read from is an input of its own
+        if (operands := one_of(node)) is not None:
+            return [value for operand in operands for value in self.values(scope, operand, seen)]
+        if isinstance(node, exp.Tuple):  # ROW('today', 1)::order_item
+            return [value for part in node.expressions for value in self.values(scope, part, seen)]
+        return super()._resolve_values(scope, node, seen, elements)
+
+    def _computed(
+        self, scope: Scope, node: exp.Expression, seen: frozenset[tuple[int, int, bool]]
+    ) -> list[ValueOrigin]:
+        """Text of the database may be anything already. Without its letters, those of the
+        constants have to make up a word."""
+        operands, decoded = list(node.iter_expressions()), isinstance(node, JSON_OPERATORS)
+        if decoded:
+            operands = [node.this]
+        elif function_name(node) in _DECODING_FUNCTIONS:
+            operands, decoded = arguments(node)[:1], True
+        values = [value for operand in operands for value in self.values(scope, operand, seen)]
+        if all(value.kind == "database" and value.letters is None for value in values):
+            return [DATABASE]
+        letters: set[str] = set()
+        for value in values:
+            if decoded or (texts := self.texts(value)) is None:
+                return [UNKNOWN]
+            letters.update("".join(texts).lower(), value.letters or ())
+        if any(letters.issuperset(word) for word in _WORDS):
+            return [UNKNOWN]
+        return [ValueOrigin("database", letters=frozenset(letters))]
+
+
+def _converted(node: exp.Expression) -> exp.Expression | None:
+    """`x` of `x::date` and `date(x)`."""
+    if isinstance(node, exp.Cast):
+        return node.this
+    return arguments(node)[0] if function_name(node) == "date" and arguments(node) else None
+
+
+def _date_arguments(node: exp.Expression) -> list[exp.Expression]:
+    """The arguments of functions that are dates even if all of them are untyped constants."""
+    if isinstance(node, exp.AtTimeZone):
+        return [node.this]
+    name = function_name(node)
+    if name == "date_trunc":  # ('day', x)
+        return arguments(node)[1:2]
+    if name == "generate_series":  # (start, end, step)
+        return arguments(node)[:2]
+    return arguments(node) if name == "age" else []

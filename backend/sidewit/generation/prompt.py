@@ -3,18 +3,25 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from sidewit.domain.context import ContextDefinition, ContextField, Rule
-from sidewit.domain.dialect import Dialect, identifier, to_sqlglot
+from sidewit.domain.dialect import Dialect, identifier
 from sidewit.domain.issue import Issue
 from sidewit.domain.metric import field_type
 from sidewit.domain.params import DATE_TYPES, sql_literal
 from sidewit.generation.clarification import CLARIFICATION_INSTRUCTIONS
 from sidewit.generation.periods import PERIOD_KINDS, PERIOD_LIMITS
 from sidewit.generation.prompts import template
-from sidewit.validation.functions import POSTGIS
+from sidewit.postgres.functions import POSTGIS
+from sidewit.sql import render_sql
 
 PROMPT_VERSION = "generate_v12"
-# Bookkeeping timestamps rarely define a business period; they never make a period ambiguous.
-_AUDIT_FIELD = re.compile(r"(^|_)(updated|modified|deleted|synced|archived)(_at|_on)?$", re.I)
+# Bookkeeping timestamps record row maintenance, not a business event, so they never make a
+# period ambiguous. Matched on letters only: updated_at, updatedAt, updatedat (PostgreSQL's
+# folding of an unquoted updatedAt) and LAST_MODIFIED_DATE are one naming habit. Abbreviations
+# (upd_dt) are left to the model; a field description settles any name.
+_BOOKKEEPING = re.compile(
+    r"(updated?|modif(y|ied|ication)|deleted?|deletion|archived?|sync(ed)?)"
+    r"(at|on|date|dt|time|stamp|ts|utc)*$"
+)
 
 
 def render_system_prompt(
@@ -149,14 +156,13 @@ def render_identifier_hints(definition: ContextDefinition, dialect: Dialect) -> 
     """SQL spellings from the same quoting rules used by the metric compiler."""
     lines: list[str] = []
     for resource in definition.resources:
-        table = identifier(resource.name, dialect)
-        fields = [identifier(field.name, dialect) for field in resource.fields]
+        table = identifier(resource.name)
+        fields = [identifier(field.name) for field in resource.fields]
         if table.quoted or any(column.quoted for column in fields):
-            table_sql = table.sql(dialect=to_sqlglot(dialect))
+            table_sql = render_sql(table, dialect)
             lines.append(f"- Resource SQL: {table_sql}")
             lines.extend(
-                f"  - Field SQL: {table_sql}.{column.sql(dialect=to_sqlglot(dialect))}"
-                for column in fields
+                f"  - Field SQL: {table_sql}.{render_sql(column, dialect)}" for column in fields
             )
     if not lines:
         return ""
@@ -202,8 +208,12 @@ def _period_candidate(field: ContextField) -> bool:
     return (
         not field.description
         and field_type(field) in DATE_TYPES
-        and not _AUDIT_FIELD.search(field.name)
+        and not _is_bookkeeping(field.name)
     )
+
+
+def _is_bookkeeping(name: str) -> bool:
+    return bool(_BOOKKEEPING.search(re.sub(r"[^a-z]", "", name.lower())))
 
 
 def _render_rule(rule: Rule) -> str:

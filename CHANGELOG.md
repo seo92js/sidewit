@@ -14,11 +14,17 @@ below are relative to earlier release-candidate builds from source.
   `listen 80`) must switch to 8080.
 
 - Some SQL that used to validate is rejected (revalidate saved Tools, e.g. by saving the
-  Context or calling `/validate`): array text compared via `ANY`/`ALL` on fields with allowed
-  values or registered constants, subqueries the validator cannot scope (in a set operation's
-  ORDER BY/LIMIT/OFFSET/FETCH, an aliased join's ON, a `LATERAL (VALUES ...)` list), and
+  Context or calling `/validate`): text that PostgreSQL's own grammar rejects, functions called
+  with a wrong number of arguments, unknown operators and `B'...'`/`X'...'` strings (see
+  Validator under Fixes); array text compared via `ANY`/`ALL` on fields with allowed values or
+  registered constants; a subquery in the ORDER BY/LIMIT/OFFSET/FETCH of a set operation; and
   server period bounds combined with OR or placed on different expressions. Generate Tool
   plans whose `periods` pair is not one of the Tool's `period_inputs` return 422.
+
+- `sidewit validate` and `sidewit import` stop at a YAML file that is not where a bundle keeps
+  it (`.yml`, a Tool outside `tools/` or in a subdirectory of it, a Context at the root) and at
+  any other file inside `tools/`. They used to skip most of these, and `--prune` then deleted the
+  skipped Tool from the server.
 
 - New request limits (422): Context names 200 characters, Tool descriptions 4,000, Generate
   `metric_id` 64 and `date_field` 512 (bundle files too); `integer` values outside the bigint
@@ -50,7 +56,9 @@ below are relative to earlier release-candidate builds from source.
   otherwise, so a DNS-rebinding page can no longer call a loopback-bound API with the default
   empty API key or `admin/admin`. Remote deployments must add their public host, e.g.
   `SIDEWIT_ALLOWED_HOSTS=["localhost","localhost:*","api:8000","sidewit.example.com"]`.
-  `/api/v1/health` is exempt, and `/mcp` keeps `SIDEWIT_MCP_ALLOWED_HOSTS`.
+  `/api/v1/health` is exempt, and `/mcp` keeps `SIDEWIT_MCP_ALLOWED_HOSTS`, whose entries now
+  mean the same (`*`, any case, `name:*`). An entry that could never match, such as a URL as a
+  Host or an Origin with a path, stops the API at startup.
 
 - The bundled Compose file requires Docker Engine 25 or later (`healthcheck.start_interval`).
 
@@ -112,10 +120,11 @@ below are relative to earlier release-candidate builds from source.
 ### Fixes
 
 - Config bundles and evaluation suites reject a repeated YAML key instead of silently using
-  the last value, reject aliases (which could take minutes to expand) and merge keys, and keep unquoted
-  dates as strings. Malformed bundle files (a non-string key such as `no:`, an integer too
-  long to convert, deep nesting) end in a file error (exit 2) or a finding instead of a
-  traceback. `sidewit export` no longer writes into an existing directory whose name differs
+  the last value, reject aliases (which could take minutes to expand) and merge keys, and read
+  unquoted values as they look (the YAML 1.2 core schema): dates, `NO`, `on` and `12:30` are
+  text and `010` is 10. Malformed bundle files (a key that is not a string such as `1:`, an
+  integer too long to convert, deep nesting) end in a file error (exit 2) or a finding instead
+  of a traceback. `sidewit export` no longer writes into an existing directory whose name differs
   only in case (on macOS and Windows that deleted hand-made `tools/*.yaml` files there) or
   whose name matches the hashed fallback. Text with U+0085, U+2028 or U+2029 survives a round
   trip. Redirects, non-JSON or unexpected API responses and a non-ASCII `--api-key` are
@@ -143,6 +152,16 @@ below are relative to earlier release-candidate builds from source.
   `previous_day`/`week`/`month` start at the first local midnight where DST changes at
   midnight (e.g. America/Havana).
 
+- Generation: a number counts as a period only before a whole word for a unit of time
+  (`30일간의`, `7-day`), so the 10 of `재고 10 초과` and the 7 of `7 주문` written into the SQL ask
+  for a repair again. Prompts leave out bookkeeping timestamps in any naming style (`updatedAt`,
+  `LAST_MODIFIED_DATE`), not only `updated_at`. When two tasks of one plan are repaired at the
+  same time, each gets the message about its own answer.
+
+- Field types are recognized in all of PostgreSQL's spellings (`pg_catalog.int4`, `dec(5,2)`,
+  `bpchar`, `timestamp (3) with time zone`). Allowed values, Rule conditions and metrics treated
+  such fields as having an unknown type, and the web UI has the same list.
+
 - Validator: `DISTINCT ON (alias)` accepts output column names and rejects positions outside
   the select list, as PostgreSQL does; whole-row references (`SELECT o FROM orders o`) are
   still rejected, now with a clear message. DDL import case-folds schema names (`Public` and
@@ -168,13 +187,36 @@ below are relative to earlier release-candidate builds from source.
   dropping them silently. A merge keeps hand-set primary keys when the DDL declares none for
   that table, and drops them when it declares one.
 
+- DDL import splits a script into statements as psql does and reads tables, enums and
+  constraints by PostgreSQL's grammar, so a pg_dump file imports as it is. `COPY` data, psql
+  commands, functions and `CREATE INDEX ... ON ONLY` no longer fail the whole script, and
+  nothing is lost without a warning:
+  - A foreign key to a table of another schema (`auth.users`) is skipped (`schema_mismatch`)
+    instead of pointing at a table that only has the same name.
+  - `LIKE` and `INHERITS` take over the columns of a table in the script; for any other table a
+    `missing_source_table` warning says that they are missing. They used to be left out.
+  - Allowed values follow `ALTER TYPE ... ADD VALUE`/`RENAME VALUE`, and CHECKs with
+    `OR ... IS NULL` or several conditions joined by AND. A clause or CHECK that cannot be read
+    is reported (`ignored_clause`, `unsupported_check`), and a `NOT ENFORCED` one is not used.
+  - A merge drops an alias that became a stored value, which made the preview impossible to
+    save.
+
 - Web UI: the DDL import preview lists the known values and value aliases it removes; a
   repeated alias row (as the server matches aliases) is marked, counts as unsaved and blocks saving instead of showing
-  "Saved" while it would be dropped; one Context holding a number the browser cannot keep
-  exactly no longer hides the whole Context list (opening that Context still reports it); the
+  "Saved" while it would be dropped; one Context or Tool holding a number the browser cannot
+  keep exactly no longer hides the whole list (opening it still reports the number); the
   Tool editor names new inputs without repeating an existing name, blocks saving repeated
   input names (they were merged into one), and no longer stays dirty and saves identical
   versions after optional inputs are reordered.
+
+- Web UI: saving a Tool keeps the allowed values of its date inputs. They were dropped, and
+  invoking the Tool then accepted any date. **Reload latest** discards edits only once the new
+  version has been read. A draft that cannot be loaded shows the reason with a link to an empty
+  Tool, not a form that signing in again wiped. An unedited form follows the saved Tool, and a
+  duplicate Tool name no longer suggests a reload that would discard the edits. Unfinished
+  alias rows stay with their field when another table or field is removed, descriptions keep
+  their line breaks, and values of a field type the browser does not know are left to the
+  server instead of blocking the Context.
 
 - The evaluator no longer scores some wrong answers as PASS. The execution-workshops fixture
   moves some timestamps next to midnight in Seoul and adds rows at the month boundary, so a
@@ -183,13 +225,46 @@ below are relative to earlier release-candidate builds from source.
   timezone and UTC as the session `TimeZone` and requires the same rows from each, so SQL
   that is right only in one session (a `date` bound on a timestamp column) fails; a reference
   that differs is a setup error, as is a timezone PostgreSQL does not know. Structural scoring
-  no longer counts a filter in a LEFT JOIN's `ON` clause, or inside a LEFT-joined subquery,
-  unless the query reads that side; no longer lets `NOT IN (a, b)`, `<> a AND <> b`,
-  `<> ALL(:xs)` or `= b` satisfy "exclude a", or `IN (a, b)`/`IN (a, :p)` satisfy "= a";
-  compares two strings as strings (`'007'` is not `'7'`) while `forbidden_literals` still
+  counts a condition only if every row the answer is made of had to meet it (SPEC §9.2): not
+  inside `NOT IN`, `NOT EXISTS` or one branch of an OR, not in one part of a UNION only, and in
+  an outer join only for the side it limits and the query reads. It no longer lets
+  `NOT IN (a, b)`, `<> ALL(:xs)`, `= b` or `<> a AND status LIKE 'P%'` satisfy "exclude a", or
+  `IN (a, b)`/`IN (a, :p)` satisfy "= a"; reads every spelling of a condition alike
+  (`<> ALL (ARRAY['a'])` is `<> 'a'`); compares two strings as strings (`'007'` is not `'7'`) while `forbidden_literals` still
   catches quoted numbers; and parameter expectations can name the parameter (saved Tool
   period bounds can no longer be swapped). Result rows no longer treat `true` as `1`.
   Execution results recorded before this change were measured on the earlier fixture.
+
+- The validator reads SQL by PostgreSQL's own rules (the keywords, SELECT grammar, operator
+  precedence, type names and function argument counts of versions 14 to 18) before SQLGlot, a
+  parser for many databases, builds the tree. Development tests compare the verdicts with a
+  real PostgreSQL.
+  - Rejected now, with the line: `SELECT id, status, FROM orders`, `LIMIT 10, 20`,
+    `INTERVAL 1 DAY`, `GROUP BY ALL`, `... LIMIT 1 UNION ALL ...`, `id = 1 = 2`,
+    `extract(foo FROM x)`, the unknown operator in `a|-1`, `X'41'`, and a row lock after
+    parentheses, `(SELECT ...) FOR UPDATE`. A data change in WITH, SELECT INTO and a row lock
+    are the only error reported, without a missing table or column that follows from them.
+  - Accepted now: `VALUES` as a statement, `FROM ((SELECT ...) a JOIN b ON ...)`, subqueries in
+    the ON of an aliased join, `ROWS FROM (...)` without an alias, and the column that
+    `WITH ORDINALITY` adds.
+  - `t.* AS x` selects the columns of `t`, not one named `x`.
+  - Values compared with a field that has allowed values are followed through `unnest(...)`,
+    `(ARRAY[...])[1]` and `ARRAY(SELECT x FROM (...) q)`, which used to be unverifiable.
+  - A name in ORDER BY, GROUP BY or DISTINCT ON means what it means to PostgreSQL. A selected
+    column that two tables have (`SELECT o.id ... ORDER BY id`) is no longer ambiguous, and
+    `GROUP BY 2` of an aggregate is an error.
+  - Errors quote a part of the statement in PostgreSQL's words: `:name` instead of `%(name)s`,
+    `CURRENT_TIME` instead of `CURRENT_TIME()`, `a ^ 2` instead of `POWER(a, 2)`.
+
+- Generate finds the database clock by where PostgreSQL reads text as a date instead of by a
+  list of query shapes. `created_at + 7 * interval '1 day'` and
+  `(extract(year FROM created_at) || '-01-01')::date` are no longer
+  `relative_time_unverifiable`; `greatest(created_at, paid_at) > 'today'`,
+  `lag(created_at, 1, 'today')` and `'{today}'` compared with a date array no longer pass.
+
+- An optional Tool input can guard several conditions
+  (`:q IS NULL OR name ILIKE :q OR email ILIKE :q`, in any order). `:name` inside a string is
+  `placeholder_in_literal` only where it was meant as a placeholder: `'{"active":true}'` is text.
 
 - The validator closes query shapes that slipped past its checks, and now rejects SQL that
   PostgreSQL rejects (each verified against PostgreSQL 16; revalidate saved Tools):
@@ -209,15 +284,13 @@ below are relative to earlier release-candidate builds from source.
     `sql_analysis_error`: a repeated WITH name, an ORDER BY/GROUP BY position outside the
     select list, a scalar, ARRAY, IN or row-comparison subquery with the wrong number of
     columns. `unknown_resource`: `schema.table.column`.
-  - `:name` inside `N'...'` is `placeholder_in_literal`; `&&`, `<@`, `~*`, `!~*` and
-    `ROW(...)` are no longer rejected as functions; an unaliased `ROWS FROM (...)` asks for
-    an alias.
+  - `&&`, `<@`, `~*`, `!~*` and `ROW(...)` are no longer rejected as functions.
 
 - SQL the validator cannot analyze is reported as `sql_analysis_error` instead of failing the
   request with `500 internal_error`. This covers `/validate`, saving and invoking Tools, and
   Generate, which now repairs such SQL once and records a failed Generation as usual.
-  `ROWS FROM (...)` and a scalar subquery with an empty select list no longer crash it; an
-  unaliased `ROWS FROM` is rejected. A 2xx provider response that cannot be read (an HTML
+  `ROWS FROM (...)` and a scalar subquery with an empty select list no longer crash it. A 2xx
+  provider response that cannot be read (an HTML
   page from a proxy, truncated JSON, `"choices": null` from an OpenAI-compatible server, a
   Gemini body of the wrong shape) is now `502 llm_error` with a recorded Generation.
 
@@ -246,7 +319,8 @@ below are relative to earlier release-candidate builds from source.
 - The server computes relative periods for model-written SQL and saved Tool calls, as it
   already did for metrics. The model returns `periods` (kind and the two bound parameter
   names) instead of calculating dates; bounds must be used as `>= :start` and `< :end`
-  (`period_bound_misused`). Prompt versions `generate_v11`, `hybrid_v6` and `tool_plan_v4`.
+  (`period_bound_misused`), not in a row such as `(id, x) >= (5, :start)`, which lets earlier
+  dates through. Prompt versions `generate_v11`, `hybrid_v6` and `tool_plan_v4`.
 
 - Server-computed periods now include the current and previous calendar day, week, month,
   quarter and year (`current_month`, `previous_quarter`, ...) in metrics, the `period` request
@@ -280,9 +354,8 @@ below are relative to earlier release-candidate builds from source.
 
 - Validator: unaliased output columns get PostgreSQL's names, so `ORDER BY count` and
   `q.count` over `count(*)` are accepted, and `q.year` over `extract(year FROM ...)` is no
-  longer accepted. Names that are not certain from the parse are rejected, not guessed. GROUP BY
-  naming an aggregate or window output, and an ORDER BY name matching two outputs, are
-  rejected as PostgreSQL does. A JOIN USING of two unknown tables reports them instead of
+  longer accepted. GROUP BY naming an aggregate or window output, and an ORDER BY name of two
+  different outputs, are rejected as PostgreSQL does. A JOIN USING of two unknown tables reports them instead of
   failing with an internal error.
 
 - Storage: a store closed after failed recovery answers 503 and retries the reload at most

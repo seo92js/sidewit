@@ -12,27 +12,30 @@ from sidewit.domain.params import (
     is_array_type,
     value_matches_type,
 )
+from sidewit.sql import Query
 from sidewit.validation.checks.base import _MISSING, ValidatorBase
 
 # A `:name` inside a string literal, e.g. INTERVAL ':days days'. The lookbehind skips
 # `::casts` and words such as 'env:prod'.
 _LITERAL_PLACEHOLDER = re.compile(r"(?<![:\w]):([A-Za-z_][A-Za-z0-9_]*)")
+_TIME_TYPES = (*exp.DataType.TEMPORAL_TYPES, exp.DataType.Type.INTERVAL)
 
 
 class ParameterChecks(ValidatorBase):
     # parameters -----------------------------------------------------------------------
 
-    def _check_parameters(self, ast: exp.Expression) -> None:
+    def _check_parameters(self, query: Query) -> None:
         self.checks.append("parameters")
+        ast = query.tree
         used: set[str] = set()
-        for node in ast.find_all(exp.Placeholder, exp.Parameter):
-            name = node.this if isinstance(node, exp.Placeholder) else None
-            if not isinstance(name, str) or not name:
+        for placeholder in sorted(query.placeholders):
+            name = placeholder[1:]
+            if not placeholder.startswith(":"):
                 self._error(
                     "unsupported_placeholder_style",
-                    f"Placeholder '{node.sql(dialect=self.dialect)}' is not supported; "
-                    "use named ':name' placeholders.",
-                    node.sql(dialect=self.dialect),
+                    f"Placeholder '{placeholder}' is not supported; use named ':name' "
+                    "placeholders.",
+                    placeholder,
                 )
             elif not PARAM_NAME_PATTERN.match(name):
                 self._error(
@@ -77,36 +80,34 @@ class ParameterChecks(ValidatorBase):
 
     def _check_null_guards(self, ast: exp.Expression) -> None:
         """An omitted optional input is null; outside a guard it would silently turn its
-        condition unknown. A guard is `(:x IS NULL OR <condition using :x>)` as a top-level
-        conjunct of WHERE, HAVING, JOIN ON or FILTER, so omission drops exactly that
-        condition."""
+        condition unknown. A guard is `(:x IS NULL OR <condition using :x> OR ...)` as its own
+        AND condition of WHERE, HAVING, JOIN ON or FILTER, so omission drops exactly the
+        conditions on the input."""
         nullable = self.policy.nullable_parameters & self.declared.keys()
         if not nullable:
             return
         self.checks.append("null_guards")
-        placeholders = [p for p in ast.find_all(exp.Placeholder) if p.this in nullable]
-        guards: dict[str, set[int]] = {}
-        tests: set[int] = set()
+        guarded: set[int] = set()  # placeholders
         untyped: set[str] = set()
-        for placeholder in placeholders:
-            found = _null_test(placeholder)
-            condition = _guard_condition(found[0]) if found is not None else None
-            if condition is None or not any(
-                p.this == placeholder.this for p in condition.find_all(exp.Placeholder)
-            ):
-                continue
-            guards.setdefault(placeholder.this, set()).add(id(condition))
-            tests.add(id(placeholder))
-            if found is not None and not found[1]:
-                untyped.add(placeholder.this)
-        reported: set[str] = set()
-        for placeholder in placeholders:
-            name = placeholder.this
-            if id(placeholder) in tests or name in reported:
-                continue
-            if any(id(node) in guards.get(name, ()) for node in _ancestors(placeholder)):
-                continue
-            reported.add(name)
+        for condition in _and_conditions(ast):
+            tests: list[exp.Placeholder] = []
+            used: list[set[str]] = []  # by each of the other conditions
+            for alternative in _operands(condition, exp.Or):
+                tested = _null_tested(alternative)
+                if tested is not None and not alternative.args.get("negate"):
+                    tests.append(tested)
+                else:
+                    used.append({p.this for p in _placeholders(alternative)})
+            for test in tests:
+                if not used or not all(test.this in names for names in used):
+                    continue
+                guarded |= {id(p) for p in _placeholders(condition) if p.this == test.this}
+                if not isinstance(test.find_ancestor(exp.Cast, exp.Is), exp.Cast):
+                    untyped.add(test.this)
+        unguarded = {
+            p.this for p in _placeholders(ast) if p.this in nullable and id(p) not in guarded
+        }
+        for name in sorted(unguarded):
             self._error(
                 "optional_input_unguarded",
                 f"Optional input ':{name}' has no default, so omitting it binds NULL. Use it only "
@@ -114,7 +115,7 @@ class ParameterChecks(ValidatorBase):
                 "written as its own AND condition of WHERE, HAVING, JOIN ON or FILTER.",
                 name,
             )
-        for name in sorted(untyped):
+        for name in sorted(untyped & nullable):
             self.warnings.append(
                 Issue(
                     code="untyped_null_guard",
@@ -132,12 +133,13 @@ class ParameterChecks(ValidatorBase):
         if not arrays:
             return
         self.checks.append("array_parameters")
+        tested = {id(_null_tested(test)) for test in ast.find_all(exp.Is)}
         reported: set[str] = set()
         for placeholder in ast.find_all(exp.Placeholder):
             name = placeholder.this
             if name not in arrays or name in reported:
                 continue
-            if _null_test(placeholder) is not None or _array_comparison(placeholder):
+            if id(placeholder) in tested or _array_comparison(placeholder):
                 continue
             reported.add(name)
             hint = (
@@ -150,63 +152,55 @@ class ParameterChecks(ValidatorBase):
     # placeholder_safety ---------------------------------------------------------------
 
     def _check_placeholder_safety(self, ast: exp.Expression) -> None:
+        """A `:name` in a string is text, as in `'{"active":true}'`. It was meant as a
+        placeholder if a parameter has that name, if the string is nothing else, or if it is
+        read as a date, time or interval, which have no such text."""
         self.checks.append("placeholder_safety")
-        # N'...' is a string too; SQLGlot gives it its own node.
-        for literal in ast.find_all(exp.Literal, exp.National):
-            if isinstance(literal, exp.Literal) and not literal.is_string:
+        for literal in ast.find_all(exp.Literal):
+            if not literal.is_string:
                 continue
+            cast = literal.parent
+            timed = isinstance(cast, exp.Cast) and cast.to.is_type(*_TIME_TYPES)
             for match in _LITERAL_PLACEHOLDER.finditer(literal.this):
+                if not (timed or match[1] in self.declared or match[0] == literal.this):
+                    continue
                 self._error(
                     "placeholder_in_literal",
-                    f"Placeholder ':{match.group(1)}' inside string literal '{literal.this}' "
+                    f"Placeholder ':{match[1]}' inside string literal '{literal.this}' "
                     "will not be bound.",
-                    match.group(1),
+                    match[1],
                 )
 
 
-def _ancestors(node: exp.Expression) -> Iterator[exp.Expression]:
-    parent = node.parent
-    while parent is not None:
-        yield parent
-        parent = parent.parent
+def _placeholders(node: exp.Expression) -> Iterator[exp.Placeholder]:
+    return node.find_all(exp.Placeholder)
 
 
-def _null_test(placeholder: exp.Placeholder) -> tuple[exp.Is, bool] | None:
-    """The `:x IS NULL` or `CAST(:x AS t) IS NULL` test whose subject is this placeholder,
-    and whether the parameter is cast there."""
-    subject: exp.Expression = placeholder
-    typed = False
-    if isinstance(subject.parent, exp.Cast) and subject.arg_key == "this":
-        subject, typed = subject.parent, True
-    test = subject.parent
-    if (
-        isinstance(test, exp.Is)
-        and subject.arg_key == "this"
-        and isinstance(test.expression, exp.Null)
-    ):
-        return test, typed
-    return None
+def _and_conditions(ast: exp.Expression) -> Iterator[exp.Expression]:
+    """The conditions that WHERE, HAVING, JOIN ON and FILTER (WHERE ...) join by AND."""
+    for clause in ast.find_all(exp.Where, exp.Having, exp.Join):
+        condition = clause.args.get("on") if isinstance(clause, exp.Join) else clause.this
+        if condition is not None:
+            yield from _operands(condition, exp.And)
 
 
-def _guard_condition(test: exp.Is) -> exp.Expression | None:
-    """For `(<test> OR <condition>)` written as a top-level conjunct of WHERE, HAVING,
-    JOIN ON or FILTER (WHERE ...), the condition the test guards."""
-    operand: exp.Expression = test
-    while isinstance(operand.parent, exp.Paren):
-        operand = operand.parent
-    disjunction = operand.parent
-    if not isinstance(disjunction, exp.Or) or not _top_level_conjunct(disjunction):
+def _operands(node: exp.Expression, connector: type[exp.Connector]) -> Iterator[exp.Expression]:
+    node = node.unnest()
+    if isinstance(node, connector):
+        yield from _operands(node.this, connector)
+        yield from _operands(node.expression, connector)
+    else:
+        yield node
+
+
+def _null_tested(node: exp.Expression) -> exp.Placeholder | None:
+    """`:x` of `:x IS [NOT] NULL`, also with a cast: `CAST(:x AS text) IS NULL`."""
+    if not isinstance(node, exp.Is) or not isinstance(node.expression, exp.Null):
         return None
-    return disjunction.expression if operand is disjunction.this else disjunction.this
-
-
-def _top_level_conjunct(node: exp.Expression) -> bool:
-    while isinstance(node.parent, exp.Paren | exp.And):
-        node = node.parent
-    parent = node.parent
-    return isinstance(parent, exp.Where | exp.Having) or (
-        isinstance(parent, exp.Join) and parent.args.get("on") is node
-    )
+    subject = node.this
+    while isinstance(subject, exp.Paren | exp.Cast):
+        subject = subject.this
+    return subject if isinstance(subject, exp.Placeholder) else None
 
 
 def _array_comparison(placeholder: exp.Placeholder) -> bool:
@@ -222,17 +216,6 @@ def _array_comparison(placeholder: exp.Placeholder) -> bool:
     while isinstance(operand.parent, exp.Paren):
         operand = operand.parent
     quantifier = operand.parent
-    if isinstance(quantifier, exp.Any | exp.All) and operand.arg_key == "this":
-        kind = "ALL" if isinstance(quantifier, exp.All) else "ANY"
-    elif (
-        isinstance(quantifier, exp.Anonymous)
-        and quantifier.name.upper() in {"ANY", "SOME", "ALL"}
-        and len(quantifier.expressions) == 1
-    ):
-        kind = "ALL" if quantifier.name.upper() == "ALL" else "ANY"
-    else:
-        return False
-    comparison = quantifier.parent
-    if quantifier.arg_key != "expression":
-        return False
-    return isinstance(comparison, exp.EQ) if kind == "ANY" else isinstance(comparison, exp.NEQ)
+    if isinstance(quantifier, exp.Any):
+        return isinstance(quantifier.parent, exp.EQ)
+    return isinstance(quantifier, exp.All) and isinstance(quantifier.parent, exp.NEQ)

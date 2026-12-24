@@ -1,13 +1,12 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, test } from "vitest";
-import type { ContextDefinition } from "@/api/types";
+import { type DraftDefinition, draftErrors, setFieldType } from "@/pages/context/draft";
 import { RulesEditor } from "@/pages/context/RulesEditor";
-import { contextValueErrors, setFieldType } from "@/lib/scalars";
 
 afterEach(cleanup);
 
-function definitionWith(field: string, value: string | number): ContextDefinition {
+function definitionWith(field: string, value: string | number): DraftDefinition {
   return {
     resources: [
       {
@@ -40,8 +39,13 @@ test("a constant on a field missing from the schema shows its own ref", () => {
   expect(field.selectedOptions[0].textContent).toContain("orders.gone");
 });
 
+test("a constant that does not fit its field says why next to it", () => {
+  render(<RulesEditor definition={definitionWith("orders.amount", "abc")} onChange={() => {}} />);
+  expect(screen.getByRole("alert").textContent).toBe("Enter a finite decimal number.");
+});
+
 test("value checks resolve the rule's field case-insensitively", () => {
-  expect(contextValueErrors(definitionWith("ORDERS.AMOUNT", "abc"))).toEqual([
+  expect(draftErrors(definitionWith("ORDERS.AMOUNT", "abc"))).toEqual([
     "Rule r1: Enter a finite decimal number.",
   ]);
 });
