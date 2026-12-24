@@ -2,7 +2,6 @@
 
 import json
 import uuid
-from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -147,7 +146,7 @@ def invoke_plan(
     candidates: list[ToolRecord],
     store: Store,
     context: ContextRecord,
-    reference_time: datetime,
+    request: GenerationInput,
 ) -> list[PlannedOperation]:
     operations: list[PlannedOperation] = []
     seen = set()
@@ -155,7 +154,7 @@ def invoke_plan(
     # Publish only after ALL invocations validate. invoke() never executes SQL.
     for index, call in enumerate(selection.calls, start=1):
         try:
-            invocation, tool = invoke_selection(call, candidates, store, context, reference_time)
+            invocation, tool = invoke_selection(call, candidates, store, context, request)
         except ToolSelectionError as exc:
             exc.details = {**exc.details, "step_id": step_id(index)}
             raise

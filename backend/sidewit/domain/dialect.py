@@ -179,6 +179,13 @@ def scalar_type(text: str) -> ParamType | None:
     return _SCALAR_TYPES.get(type_.name)
 
 
+def holds_text(text: str) -> bool:
+    """Whether values of a column of this type are written as text: text itself, a user-defined
+    or extension type (an enum, citext), or an array of either."""
+    type_ = parsed_type(text)
+    return type_ is not None and (not type_.built_in or _SCALAR_TYPES.get(type_.name) == "string")
+
+
 def user_type_identity(type_: str | exp.DataType) -> tuple[str, str] | None:
     """(schema, name) of the user-defined type of a Context field (text) or of a cast in a
     query. None for built-in types and arrays."""

@@ -5,6 +5,7 @@ from dataclasses import field as dataclass_field
 from typing import Any
 
 from pydantic import BaseModel
+from sqlglot import exp
 
 from sidewit.domain.issue import Issue
 
@@ -58,3 +59,6 @@ class OperationAnalysis:
     parameter_fields: dict[str, set[tuple[str, str]]] = dataclass_field(default_factory=dict)
     # Placeholder -> how many of its occurrences are such comparisons.
     parameter_compared: dict[str, int] = dataclass_field(default_factory=dict)
+    # String constants and string placeholders that have to match what a text field holds,
+    # with that field. Used to report values the model made up.
+    compared_text: list[tuple[exp.Expression, str]] = dataclass_field(default_factory=list)

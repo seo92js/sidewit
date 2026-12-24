@@ -73,6 +73,8 @@ def test_explicit_request_literals_are_rejected(sql, question, ref):
 @pytest.mark.parametrize(
     ("sql", "question"),
     [
+        ("SELECT id FROM members WHERE fee >= 30", "이용료 1.30 이상"),
+        ("SELECT id FROM members WHERE fee >= 30", "이용료 -30 이상"),
         ("SELECT id FROM members WHERE zone = :zone", "Oslo 지역 회원"),
         ("SELECT id FROM members WHERE state = 'ACTIVE'", "ACTIVE 회원"),
         ("SELECT 'Oslo' AS label, id FROM members", "Oslo라는 label을 붙여줘"),

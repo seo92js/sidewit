@@ -2,7 +2,6 @@
 
 import json
 import uuid
-from datetime import datetime
 from functools import lru_cache
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -29,8 +28,8 @@ from sidewit.tools.service import (
     invoke,
 )
 from sidewit.validation.input_schema import parameter_types, required_inputs
+from sidewit.validation.model_values import settle_model_values, with_warnings
 from sidewit.validation.periods import period_inputs
-from sidewit.validation.value_aliases import apply_value_aliases, with_warnings
 
 # Characters of catalog JSON sent to the planner; larger catalogs are shortlisted.
 MAX_CATALOG_CHARS = 100_000
@@ -66,7 +65,7 @@ def _catalog_entry(tool: ToolRecord, context: ContextRecord) -> dict[str, Any]:
 
 
 def _search_text(tool: ToolRecord) -> str:
-    """What a request is matched against: name, description, inputs and the saved SQL."""
+    """What the Tool says about itself: name, description, inputs and the saved SQL."""
     parts = [tool.name.replace("_", " "), tool.description, tool.description]
     properties = tool.input_schema.get("properties", {})
     for name, prop in properties.items() if isinstance(properties, dict) else []:
@@ -77,6 +76,8 @@ def _search_text(tool: ToolRecord) -> str:
             for spec in (prop, items if isinstance(items, dict) else {}):
                 if isinstance(spec.get("enum"), list):
                     parts.extend(str(value) for value in spec["enum"])
+                if "default" in spec:
+                    parts.append(str(spec["default"]))
     parts.append(str(tool.operation.get("statement", "")))
     return "\n".join(parts)
 
@@ -164,7 +165,7 @@ def invoke_selection(
     candidates: list[ToolRecord],
     store: Store,
     context: ContextRecord,
-    reference_time: datetime,
+    request: GenerationInput,
 ) -> tuple[Invocation, ToolRecord]:
     selected = next((t for t in candidates if t.name == selection.tool_name), None)
     if selected is None:
@@ -214,7 +215,9 @@ def invoke_selection(
         )
     required = set(required_inputs(selected.input_schema))
     period_types = {name: kind for name, kind in types.items() if name in required}
-    periods = bind_periods(selection.periods, period_types, reference_time, context.timezone)
+    periods = bind_periods(
+        selection.periods, period_types, request.reference_time, context.timezone
+    )
     if periods.errors:
         raise ToolSelectionError(
             422,
@@ -223,13 +226,14 @@ def invoke_selection(
             {"tool": current.name, "errors": [issue.model_dump() for issue in periods.errors]},
         )
     arguments.update(periods.values)
-    # Values the model wrote take the Context's stored spelling (direct invoke does not).
-    arguments, alias_warnings = apply_value_aliases(
+    arguments, value_warnings = settle_model_values(
         current.operation["statement"],
         context.dialect,
         store.definition(context),
         types,
         arguments,
+        request.intent,
+        documented=[_search_text(current)],
     )
     try:
         invocation = invoke(
@@ -254,8 +258,5 @@ def invoke_selection(
             "Selected Tool arguments do not satisfy its contract.",
             {"tool": current.name, "errors": [issue.model_dump() for issue in exc.errors]},
         ) from exc
-    if alias_warnings:
-        invocation = invocation._replace(
-            validation=with_warnings(invocation.validation, alias_warnings)
-        )
-    return invocation, current
+    validation = with_warnings(invocation.validation, value_warnings)
+    return invocation._replace(validation=validation), current

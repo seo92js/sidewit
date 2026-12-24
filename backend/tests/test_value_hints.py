@@ -9,8 +9,8 @@ from sidewit.ddl.importer import import_ddl
 from sidewit.domain.context import ContextDefinition, definition_issues
 from sidewit.generation.dto import LLMParameter
 from sidewit.generation.prompt import render_system_prompt
+from sidewit.validation.model_values import settle_model_values
 from sidewit.validation.sql_validator import validate_sql_operation
-from sidewit.validation.value_aliases import apply_value_aliases
 from tests.test_generate_api import DEFINITION, REFERENCE_TIME, ok
 from tests.test_generate_api import fake as fake
 from tests.test_tool_selection import choice
@@ -114,9 +114,11 @@ def test_known_values_and_arrays_are_checked_without_false_warnings():
     assert [w.code for w in literal.warnings] == ["value_not_known"]
 
 
-def aliased(statement, parameters, types):
-    definition = ContextDefinition.model_validate(hinted_definition())
-    return apply_value_aliases(statement, "postgresql", definition, types, parameters)
+def aliased(statement, parameters, types, definition=None):
+    """Aliases only: the request names every value (test_unrequested_values.py has the rest)."""
+    definition = ContextDefinition.model_validate(definition or hinted_definition())
+    request = str(list(parameters.values()))
+    return settle_model_values(statement, "postgresql", definition, types, parameters, request)
 
 
 def test_aliases_replace_values_case_width_and_space_insensitively():
@@ -277,13 +279,7 @@ def test_ddl_allowed_values_supersede_known_values():
 def test_parameter_used_beyond_aliased_comparisons_keeps_its_value(statement):
     definition = hinted_definition()
     definition["resources"][1]["fields"][3].pop("value_aliases")  # orders.status: no aliases
-    values, warnings = apply_value_aliases(
-        statement,
-        "postgresql",
-        ContextDefinition.model_validate(definition),
-        {"s": "string"},
-        {"s": "AI 입문 워크숍"},
-    )
+    values, warnings = aliased(statement, {"s": "AI 입문 워크숍"}, {"s": "string"}, definition)
     assert values == {"s": "AI 입문 워크숍"} and warnings == []
 
 

@@ -48,15 +48,13 @@ def test_a_subquery_with_an_empty_select_list_is_no_value(sql):
 
 @pytest.fixture
 def crashing_checks(monkeypatch):
-    """Makes the next `count` validations fail inside the checks, as an unknown bug would."""
+    """Makes the checks of a statement (default: of any) fail, as an unknown bug would."""
 
-    def install(count=1_000):
+    def install(statement=None):
         original = sql_validator._Validator.run
-        calls = {"left": count}
 
         def run(self):
-            if calls["left"] > 0:
-                calls["left"] -= 1
+            if statement in (None, self.statement):
                 raise IndexError("list index out of range")
             return original(self)
 
@@ -91,7 +89,7 @@ async def test_validate_endpoint_reports_instead_of_failing(client, context, cra
 async def test_generate_repairs_sql_the_checks_could_not_analyze(
     client, context, fake, crashing_checks
 ):
-    crashing_checks(count=1)
+    crashing_checks("SELECT 1 FROM orders")
     provider = fake(ok("SELECT 1 FROM orders", [], suggestion=False), ok())
     res = await ask(client, context)
     assert res.status_code == 200
