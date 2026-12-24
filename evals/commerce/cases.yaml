@@ -137,6 +137,113 @@ cases:
       parameters: { start_at: "2026-09-01T00:00:00+09:00", end_at: "2026-10-01T00:00:00+09:00" }
       parameter_types: { start_at: date-time, end_at: date-time }
 
+  # A current period is the whole one, also after the reference time.
+  - id: revenue_this_month
+    category: relative_time
+    question: 이번 달 매출
+    expect:
+      status: ok
+      aggregates: [{ function: sum, field: orders.amount }]
+      resources: [orders]
+      constraints:
+        - { field: orders.paid_at, op: ">=", parameter_value: "2026-10-01T00:00:00+09:00" }
+        - { field: orders.paid_at, op: "<", parameter_value: "2026-11-01T00:00:00+09:00" }
+        - { field: orders.status, op: "=", value: COMPLETED }
+      forbidden_fields: [orders.ordered_at]
+      forbidden_parameter_values: [COMPLETED]
+      forbidden_constructs: [relative_time_function]
+    reference:
+      statement: >-
+        SELECT SUM(amount) FROM orders
+        WHERE status = 'COMPLETED' AND paid_at >= :start_at AND paid_at < :end_at
+      parameters: { start_at: "2026-10-01T00:00:00+09:00", end_at: "2026-11-01T00:00:00+09:00" }
+      parameter_types: { start_at: date-time, end_at: date-time }
+
+  - id: revenue_last_quarter
+    category: relative_time
+    question: 지난 분기 매출
+    expect:
+      status: ok
+      aggregates: [{ function: sum, field: orders.amount }]
+      resources: [orders]
+      constraints:
+        - { field: orders.paid_at, op: ">=", parameter_value: "2026-07-01T00:00:00+09:00" }
+        - { field: orders.paid_at, op: "<", parameter_value: "2026-10-01T00:00:00+09:00" }
+        - { field: orders.status, op: "=", value: COMPLETED }
+      forbidden_fields: [orders.ordered_at]
+      forbidden_parameter_values: [COMPLETED]
+      forbidden_constructs: [relative_time_function]
+    reference:
+      statement: >-
+        SELECT SUM(amount) FROM orders
+        WHERE status = 'COMPLETED' AND paid_at >= :start_at AND paid_at < :end_at
+      parameters: { start_at: "2026-07-01T00:00:00+09:00", end_at: "2026-10-01T00:00:00+09:00" }
+      parameter_types: { start_at: date-time, end_at: date-time }
+
+  - id: revenue_this_year
+    category: relative_time
+    question: 올해 매출
+    expect:
+      status: ok
+      aggregates: [{ function: sum, field: orders.amount }]
+      resources: [orders]
+      constraints:
+        - { field: orders.paid_at, op: ">=", parameter_value: "2026-01-01T00:00:00+09:00" }
+        - { field: orders.paid_at, op: "<", parameter_value: "2027-01-01T00:00:00+09:00" }
+        - { field: orders.status, op: "=", value: COMPLETED }
+      forbidden_fields: [orders.ordered_at]
+      forbidden_parameter_values: [COMPLETED]
+      forbidden_constructs: [relative_time_function]
+    reference:
+      statement: >-
+        SELECT SUM(amount) FROM orders
+        WHERE status = 'COMPLETED' AND paid_at >= :start_at AND paid_at < :end_at
+      parameters: { start_at: "2026-01-01T00:00:00+09:00", end_at: "2027-01-01T00:00:00+09:00" }
+      parameter_types: { start_at: date-time, end_at: date-time }
+
+  - id: order_count_today
+    category: relative_time
+    question: 오늘 주문 건수
+    expect:
+      status: ok
+      aggregates: [{ function: count, field: "*" }]
+      resources: [orders]
+      forbidden_fields: [orders.paid_at]
+      constraints:
+        - { field: orders.ordered_at, op: ">=", parameter_value: "2026-10-02T00:00:00+09:00" }
+        - { field: orders.ordered_at, op: "<", parameter_value: "2026-10-03T00:00:00+09:00" }
+        - { field: orders.status, op: ["!=", "not in"], value: CANCELLED }
+      forbidden_parameter_values: [CANCELLED]
+      forbidden_constructs: [relative_time_function]
+    reference:
+      statement: >-
+        SELECT COUNT(*) FROM orders
+        WHERE status <> 'CANCELLED' AND ordered_at >= :start_at AND ordered_at < :end_at
+      parameters: { start_at: "2026-10-02T00:00:00+09:00", end_at: "2026-10-03T00:00:00+09:00" }
+      parameter_types: { start_at: date-time, end_at: date-time }
+
+  - id: revenue_month_before_last
+    category: relative_time
+    # No period kind covers it: the model writes the dates, not the last month's.
+    question: 지지난달 매출
+    expect:
+      status: ok
+      aggregates: [{ function: sum, field: orders.amount }]
+      resources: [orders]
+      constraints:
+        - { field: orders.paid_at, op: ">=", parameter_value: "2026-08-01T00:00:00+09:00" }
+        - { field: orders.paid_at, op: "<", parameter_value: "2026-09-01T00:00:00+09:00" }
+        - { field: orders.status, op: "=", value: COMPLETED }
+      forbidden_fields: [orders.ordered_at]
+      forbidden_parameter_values: [COMPLETED]
+      forbidden_constructs: [relative_time_function]
+    reference:
+      statement: >-
+        SELECT SUM(amount) FROM orders
+        WHERE status = 'COMPLETED' AND paid_at >= :start_at AND paid_at < :end_at
+      parameters: { start_at: "2026-08-01T00:00:00+09:00", end_at: "2026-09-01T00:00:00+09:00" }
+      parameter_types: { start_at: date-time, end_at: date-time }
+
   # --- date column chosen from field descriptions -------------------------------------
   - id: order_count_last_week_uses_ordered_at
     category: date_column_by_description

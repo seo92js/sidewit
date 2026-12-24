@@ -208,6 +208,130 @@
       }
     },
     {
+      "id": "fees_last_quarter",
+      "category": "metric_contract",
+      "question": "지난 분기 대여료 합계",
+      "expect": {
+        "status": "ok",
+        "resources": [
+          "rentals"
+        ],
+        "aggregates": [
+          {
+            "function": "sum",
+            "field": "rentals.fee"
+          }
+        ],
+        "constraints": [
+          {
+            "field": "rentals.state",
+            "op": "=",
+            "value": "SETTLED"
+          },
+          {
+            "field": "rentals.settled_at",
+            "op": ">=",
+            "parameter_value": "2026-07-01T00:00:00+09:00"
+          },
+          {
+            "field": "rentals.settled_at",
+            "op": "<",
+            "parameter_value": "2026-10-01T00:00:00+09:00"
+          }
+        ],
+        "forbidden_fields": [
+          "rentals.opened_at"
+        ],
+        "forbidden_parameter_values": [
+          "SETTLED"
+        ],
+        "forbidden_constructs": [
+          "relative_time_function"
+        ]
+      },
+      "reference": {
+        "statement": "SELECT SUM(fee) FROM rentals WHERE state = 'SETTLED' AND settled_at >= :start_at AND settled_at < :end_at",
+        "parameters": {
+          "start_at": "2026-07-01T00:00:00+09:00",
+          "end_at": "2026-10-01T00:00:00+09:00"
+        },
+        "parameter_types": {
+          "start_at": "date-time",
+          "end_at": "date-time"
+        }
+      }
+    },
+    {
+      "id": "fees_year_to_date",
+      "category": "metric_contract",
+      "question": "올해 지금까지 대여료 합계",
+      "expect": {
+        "status": "ok",
+        "resources": [
+          "rentals"
+        ],
+        "aggregates": [
+          {
+            "function": "sum",
+            "field": "rentals.fee"
+          }
+        ],
+        "constraints": [
+          {
+            "field": "rentals.state",
+            "op": "=",
+            "value": "SETTLED"
+          },
+          {
+            "field": "rentals.settled_at",
+            "op": ">=",
+            "parameter_value": "2026-01-01T00:00:00+09:00"
+          },
+          {
+            "field": "rentals.settled_at",
+            "op": "<",
+            "parameter_value": "2026-10-02T09:00:00+09:00"
+          }
+        ],
+        "forbidden_fields": [
+          "rentals.opened_at"
+        ],
+        "forbidden_parameter_values": [
+          "SETTLED"
+        ],
+        "forbidden_constructs": [
+          "relative_time_function"
+        ]
+      },
+      "reference": {
+        "statement": "SELECT SUM(fee) FROM rentals WHERE state = 'SETTLED' AND settled_at >= :start_at AND settled_at < :end_at",
+        "parameters": {
+          "start_at": "2026-01-01T00:00:00+09:00",
+          "end_at": "2026-10-02T09:00:00+09:00"
+        },
+        "parameter_types": {
+          "start_at": "date-time",
+          "end_at": "date-time"
+        }
+      }
+    },
+    {
+      "id": "fees_month_before_last_unsupported",
+      "category": "metric_contract",
+      "question": "지지난달 대여료 합계",
+      "expect": {
+        "status": "unanswerable"
+      }
+    },
+    {
+      "id": "fees_last_fiscal_year_unsupported",
+      "category": "metric_contract",
+      "question": "지난 회계연도 대여료 합계",
+      "expect": {
+        "status": "unanswerable"
+      }
+    },
+    {
       "id": "parcels_ambiguous_date",
       "category": "supplemental_low_cost_regression",
       "question": "최근 14일 배송 건수",

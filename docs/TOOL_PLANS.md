@@ -72,8 +72,9 @@ Each plan operation contains:
 | metric_binding | Metric binding for a bound Tool or compiled metric step; otherwise null |
 
 All operations must pass validation before the response is returned. Two calls with the same
-Tool and identical validated arguments are rejected. The limit is five total operations; a one-call
-plan still uses the operations array. Each operation owns its parameters: do not merge
+Tool, identical validated arguments and the same named periods are rejected. Different periods
+are allowed even when their dates coincide, as this month and this year so far do in January.
+The limit is five total operations; a one-call plan still uses the operations array. Each operation owns its parameters: do not merge
 parameter maps or concatenate SQL statements.
 
 ## Application integration
@@ -89,12 +90,14 @@ Multiple steps require an explicit ID. Saved Tool steps cannot be drafted again.
 4. Execute the operations against your own database, retaining step IDs with their results.
 5. Present or compare the results in your application.
 
-Relative periods on a saved Tool's date inputs (the last N days, yesterday, the last calendar
-week or month) are computed by the server, not the model. The Tool catalog lists as
-`period_inputs` the input pairs used only as `field >= :start` and `field < :end`; a Tool
-without them, such as one with an inclusive end, is not used for a relative period, and that
-part becomes a generated task. A call naming any other pair, such as the start of one listed
-pair with the end of another, returns `422 invalid_tool_arguments`.
+Relative periods on a saved Tool's date inputs (the last N days, or a
+[calendar day, week, month, quarter or year](METRIC_CONTRACTS.md#period-selection)) are
+computed by the server, not the model. The Tool catalog lists as `period_inputs` the input
+pairs used only as `field >= :start` and `field < :end`; a Tool without them, such as one with
+an inclusive end, is not used for a relative period, and that part is generated instead. So is
+any other relative period, such as the month before last or a fiscal year. A call naming any
+other pair, such as the start of one listed pair with the end of another, returns
+`422 invalid_tool_arguments`.
 
 Independent means there are no step-output bindings or required result dependencies.
 Your application can choose its execution order, concurrency, transaction policy and handling

@@ -84,7 +84,7 @@ async def test_metric_route_is_contract_built(client, hybrid_context):
     assert body["operations"][0]["operation"]["parameters"]["region"] == "서울"
     assert "metric_contract" in body["operations"][0]["validation"]["checks"]
     record = await detail(client, body["generation_id"])
-    assert (record["prompt_version"], record["source"]) == ("hybrid_v6", "metric")
+    assert (record["prompt_version"], record["source"]) == ("hybrid_v7", "metric")
 
     system = provider.calls[0][0]
     assert "# SQL rules for `ok`" in system, "the SQL route rules are included"
@@ -171,7 +171,7 @@ async def test_require_metric_uses_the_metric_planner(client, hybrid_context):
     assert res.status_code == 200, res.text
     assert res.json()["source"] == "metric"
     record = await detail(client, res.json()["generation_id"])
-    assert record["prompt_version"] == "metric_plan_v3"
+    assert record["prompt_version"] == "metric_plan_v4"
 
 
 async def test_metrics_only_context_never_routes_to_sql(client, hybrid_context):
@@ -181,7 +181,7 @@ async def test_metrics_only_context_never_routes_to_sql(client, hybrid_context):
     install(plan("orders_count"))
     res = await ask(client, hybrid_context)
     assert (await detail(client, res.json()["generation_id"]))["prompt_version"] == (
-        "metric_plan_v3"
+        "metric_plan_v4"
     )
 
 
@@ -194,7 +194,7 @@ async def test_context_without_metrics_uses_the_sql_planner(client):
     install(ok("SELECT 1", []))
     res = await ask(client, context)
     assert res.json()["source"] == "generated_sql"
-    assert (await detail(client, res.json()["generation_id"]))["prompt_version"] == "generate_v11"
+    assert (await detail(client, res.json()["generation_id"]))["prompt_version"] == "generate_v12"
 
 
 async def test_tool_drafts_keep_the_route(client, hybrid_context):

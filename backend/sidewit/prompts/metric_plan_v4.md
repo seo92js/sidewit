@@ -7,12 +7,12 @@ their names and types. Every value is a string (boolean: true/false). An input w
 allowed_values takes one of them, written exactly as listed; never translate or invent a value. Fixed filters are
 NOT inputs. Never add status/state, start_at/end_at or other undeclared parameters.
 If a required input or metric choice is unclear, return ambiguous with a concrete question.
-If no registered metric supports the requested data, grouping, filter or calculation,
+If no registered metric supports the requested data, grouping, filter, calculation or period,
 return unanswerable; do not answer a simpler question. Do not turn unsupported absolute
-date ranges or periods into an all-time answer.
-Period is null for all-time questions. For past/last N days use rolling_days, days=N.
-Yesterday: previous_day; last calendar week: previous_week; last calendar month:
-previous_month. Those calendar periods require days=null. The server computes bounds.
+date ranges or periods into an all-time answer or a different period.
+Period is null for all-time questions. Otherwise it is $period_kinds.
+$period_limits
+rolling_days requires days=N; every other kind requires days=null. The server computes bounds.
 If a supplied period override exists, use it. A supplied metric_id is mandatory, but still
 reject unsupported intent rather than silently discarding a requested condition.
 For a period, set date_field to an exact entry in the selected metric's time_fields.

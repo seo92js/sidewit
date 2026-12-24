@@ -21,7 +21,46 @@ def is_timezone(name: str) -> bool:
     return True
 
 
-PeriodKind = Literal["rolling_days", "previous_day", "previous_week", "previous_month"]
+PeriodKind = Literal[
+    "rolling_days",
+    "current_day",
+    "previous_day",
+    "day_to_date",
+    "current_week",
+    "previous_week",
+    "week_to_date",
+    "current_month",
+    "previous_month",
+    "month_to_date",
+    "current_quarter",
+    "previous_quarter",
+    "quarter_to_date",
+    "current_year",
+    "previous_year",
+    "year_to_date",
+]
+CalendarUnit = Literal["day", "week", "month", "quarter", "year"]
+# Whole calendar periods: the unit and its offset from the current one.
+_WHOLE: dict[PeriodKind, tuple[CalendarUnit, int]] = {
+    "current_day": ("day", 0),
+    "previous_day": ("day", -1),
+    "current_week": ("week", 0),
+    "previous_week": ("week", -1),
+    "current_month": ("month", 0),
+    "previous_month": ("month", -1),
+    "current_quarter": ("quarter", 0),
+    "previous_quarter": ("quarter", -1),
+    "current_year": ("year", 0),
+    "previous_year": ("year", -1),
+}
+# The current unit from its start only up to the reference time.
+_TO_DATE: dict[PeriodKind, CalendarUnit] = {
+    "day_to_date": "day",
+    "week_to_date": "week",
+    "month_to_date": "month",
+    "quarter_to_date": "quarter",
+    "year_to_date": "year",
+}
 MAX_ROLLING_DAYS = 3660
 PERIOD_RULE = f"rolling_days takes days from 1 to {MAX_ROLLING_DAYS}; other kinds take null."
 
@@ -46,25 +85,36 @@ class Period(BaseModel):
 def period_bounds(
     period: Period, reference_time: datetime, timezone: str, param_type: ParamType
 ) -> tuple[str, str]:
-    """Half-open [start, end) in the Context timezone. Weeks start on Monday."""
+    """Half-open [start, end) in the Context timezone. A current_* period is the whole one, also
+    after the reference time; a *_to_date period stops there (a date column includes today)."""
     if reference_time.utcoffset() is None:
         raise ValueError("reference_time must be timezone aware.")
     now = reference_time.astimezone(ZoneInfo(timezone))
     # fold=0: where DST ends at midnight (America/Havana), 00:00 occurs twice and the day
-    # starts at the first one; keeping a reference time's fold=1 would end it an hour late.
+    # starts at the first one; keeping a reference time's fold=1 would move it an hour late.
     # A skipped midnight with fold=0 resolves to the instant the day actually starts.
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
     if period.kind == "rolling_days":
-        end = midnight if param_type == "date" else now
-        start = end - timedelta(days=period.days)
-    elif period.kind == "previous_day":
-        end, start = midnight, midnight - timedelta(days=1)
-    elif period.kind == "previous_week":
-        end = midnight - timedelta(days=midnight.weekday())
-        start = end - timedelta(days=7)
+        start, end = now - timedelta(days=period.days), now
+    elif period.kind in _TO_DATE:
+        start = _unit_start(midnight, _TO_DATE[period.kind], 0)
+        end = _unit_start(midnight, "day", 1) if param_type == "date" else now
     else:
-        end = midnight.replace(day=1)
-        start = (end - timedelta(days=1)).replace(day=1)
+        unit, offset = _WHOLE[period.kind]
+        start, end = (_unit_start(midnight, unit, n) for n in (offset, offset + 1))
     if param_type == "date":
         return start.date().isoformat(), end.date().isoformat()
     return start.isoformat(), end.isoformat()
+
+
+def _unit_start(midnight: datetime, unit: CalendarUnit, offset: int) -> datetime:
+    """First midnight of the unit `offset` units away from the one containing `midnight`.
+    Weeks start on Monday; quarters start in January, April, July and October."""
+    if unit == "day":
+        return midnight + timedelta(days=offset)
+    if unit == "week":
+        return midnight + timedelta(days=7 * offset - midnight.weekday())
+    size = {"month": 1, "quarter": 3, "year": 12}[unit]
+    months = midnight.year * 12 + midnight.month - 1
+    months += offset * size - months % size
+    return midnight.replace(year=months // 12, month=months % 12 + 1, day=1)
